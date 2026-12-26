@@ -4,42 +4,35 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 
 ## Current phase and task
 
-- **Phase:** Phase 0 — Foundation and setup
-- **Active task:** SA-001 — Documentation and agent foundation
+- **Phase:** Phase 0 — Foundation and setup (M0 complete; M1 starting)
+- **Active task:** SA-002 — Rust Core Foundation
 - **Current agent:** Codex (primary implementation agent)
-- **Current branch:** Not available; `.git/` is a mounted, empty directory and Git does not recognize the workspace.
-- **Latest commit:** Not available
-- **Remote synchronization:** Not synchronized. GitHub DNS resolution failed on the last check; remote refs remain unknown.
-- **Owner approval:** SA-001 documentation/local bootstrap authorized. Git initialization and push remain blocked by the mounted `.git/` condition and DNS failure; no workaround is authorized.
+- **Current branch:** `task/SA-002-rust-core-foundation` (from `main`)
+- **Latest commit:** `05409b1 chore: establish Sanad Arc documentation foundation`
+- **Remote synchronization:** Synchronized with `origin/main` (0 ahead, 0 behind); remote `https://github.com/osamasanad2/sanad-arc.git` reachable.
+- **Owner approval:** SA-001 complete. SA-002 file creation proceeded on owner go-ahead ("ابدأ فورا"); commit/push and Rust toolchain installation await explicit approval.
 
 ## Completed work
 
-- Existing scaffold placeholders verified in `apps/ai-service/`, `apps/desktop/`, `apps/web/`, `crates/sanad-core/`, `crates/sanad-server/`, and `docs/`.
-- Initial `.gitignore` and README exist; `/.aws/` is ignored.
-- Created and reviewed the 21 SA-001 documentation files listed in `docs/development/tasks/SA-001.md`.
-- `.gitignore` already contained `/.aws/`; it was preserved unchanged during this documentation pass.
-- The six original `.gitkeep` files remain present and unchanged.
+- SA-001 documentation bootstrap: 21 files present, links and ADR statuses verified.
+- SA-002 branch `task/SA-002-rust-core-foundation` created from `main` at `05409b1`.
+- SA-002 source files created: root `Cargo.toml`, `crates/sanad-core/{Cargo.toml,src/lib.rs,src/units.rs,src/model.rs,src/command.rs}`, tests `crates/sanad-core/tests/{model_tests.rs,command_tests.rs}`, task record `docs/development/tasks/SA-002.md`.
 
 ## In progress
 
-- No documentation work remains in this task; source-control bootstrap is blocked pending safe resolution of the `.git/` mount and DNS.
+- SA-002 Rust core foundation implementation (files created, not yet built/tested).
 
 ## Blockers and risks
 
-- `.git/` is an empty `tmpfs` mountpoint, owned by the current user, mode `0555`; do not chmod or initialize it as part of this handoff without resolving the mount condition and owner authorization.
-- DNS lookup for `github.com` failed. The remote branch state is not known; do not call it empty.
-- No application source, manifests, or implemented product functionality exist.
+- Rust toolchain (`cargo`, `rustc`, `rustup`) not installed; `cargo check`/`cargo test` cannot run. Installation requires owner approval.
+- Crates.io network access needed to fetch `uuid`, `serde`, `serde_json`; not yet verified.
 
 ## Tests and actual results
 
-- Application tests: Not run; no application source or manifests exist.
-- Documentation files: 21 required files present.
-- Relative Markdown links: no broken links found.
-- ADR statuses: all five decision ADRs have explicit statuses; the index matches them.
-- `git diff --check`: Not available because the workspace is not a Git repository.
-- Git checks: `git rev-parse` failed because the workspace is not recognized as a repository.
-- Remote check: `git ls-remote` failed with DNS resolution error.
+- Application tests: Not run (no Rust toolchain).
+- `git status`: clean except new untracked SA-002 files on `task/SA-002-rust-core-foundation`.
+- `git rev-parse` / `git log` / `git remote -v`: all succeed; workspace is a recognized Git repository.
 
 ## Next exact action
 
-The owner must resolve why `.git/` is a separate read-only `tmpfs` mount and restore GitHub DNS connectivity. After that, re-inspect `.git/`, verify the remote refs, and continue only if the explicit initialization and empty-remote conditions are satisfied. Do not chmod or initialize the mounted directory as a workaround.
+Install Rust toolchain (with approval), run `cargo check` and `cargo test`, then commit SA-002 files on the task branch, push to `origin`, open a PR to `main`, and update this file and SA-002.md with results.
