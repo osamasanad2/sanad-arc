@@ -6,7 +6,7 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 ### M0 — Repository and documentation foundation
 
-**Status:** In Progress
+**Status:** Complete
 
 **Scope:** Establish shared project rules, repository documentation, agent handoff records, and a safe source-control baseline.
 
@@ -19,7 +19,7 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 ### M1 — Rust core and unified project model
 
-**Status:** Planned
+**Status:** Complete (prototype implemented and tested; deterministic calculations not yet implemented)
 
 **Scope:** Define and implement the initial project model, stable UUIDs, documented SI units, and deterministic core boundaries.
 
