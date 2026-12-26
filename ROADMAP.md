@@ -1,0 +1,146 @@
+# Sanad Arc Roadmap
+
+This roadmap is milestone-based, not a fixed-date promise to complete the entire platform. Milestones move through `Planned`, `In Progress`, `Blocked`, and `Complete`. A design being documented is not equivalent to functionality being implemented or verified.
+
+## Milestones
+
+### M0 — Repository and documentation foundation
+
+**Status:** In Progress
+
+**Scope:** Establish shared project rules, repository documentation, agent handoff records, and a safe source-control baseline.
+
+**Acceptance criteria:**
+
+- The project constitution and agent entry points agree on the authoritative rules.
+- Root handoff and SA-001 task record state actual branch, synchronization, and validation status.
+- The initial commit contains only approved docs, ignore rules, and existing scaffold placeholders.
+- `main` is established as primary; subsequent work is branch/PR based.
+
+### M1 — Rust core and unified project model
+
+**Status:** Planned
+
+**Scope:** Define and implement the initial project model, stable UUIDs, documented SI units, and deterministic core boundaries.
+
+**Acceptance criteria:**
+
+- Core model types have documented invariants and unit conventions.
+- Element identifiers are stable UUIDs.
+- Unit tests cover implemented model invariants and serialization boundaries.
+- No AI component owns authoritative model or calculation state.
+
+### M2 — Command Bus and Undo/Redo
+
+**Status:** Planned
+
+**Scope:** Typed commands, validation, deterministic application, history, and undo/redo.
+
+**Acceptance criteria:**
+
+- The same command schema and validation path serves UI and agent callers.
+- Invalid commands produce explicit validation failures without mutating the project.
+- Tests demonstrate deterministic command application and undo/redo for the implemented command set.
+
+### M3 — First engineering calculation vertical slice
+
+**Status:** Planned
+
+**Scope:** Implement one selected calculation only after its authoritative source, applicability, and verification approach are established.
+
+**Acceptance criteria:**
+
+- The selected clause/source and applicability limits are documented and reviewed.
+- The implementation has reference cases and automated tests.
+- Results include inputs, units, provenance, engine/version, and validation status, plus formula/code reference where applicable.
+- Unsupported cases return `NotImplemented`; no AI-generated equation substitutes for missing implementation.
+
+### M4 — Manual 2D editor
+
+**Status:** Planned
+
+**Scope:** Initial 2D web editing workflow connected to the Rust command path.
+
+**Acceptance criteria:**
+
+- A user can create, modify, and inspect the implemented project entities without AI.
+- UI edits dispatch validated commands and show validation outcomes.
+- Browser-level checks cover the implemented editing path.
+
+### M5 — Project persistence and backend
+
+**Status:** Planned
+
+**Scope:** Project persistence, Rust backend services where appropriate, PostgreSQL direction, and explicit tenant/project authorization.
+
+**Acceptance criteria:**
+
+- Persistence behavior and schema decisions are documented before implementation.
+- Automated tests demonstrate tenant/project scoping and reject unauthorized access.
+- Migration and recovery behavior is documented and exercised for the implemented schema.
+
+### M6 — AI orchestration
+
+**Status:** Planned
+
+**Scope:** Python/FastAPI orchestration with provider adapter and command proposal workflow.
+
+**Acceptance criteria:**
+
+- The selected model/provider integration has verified name, API, availability, license, and operational requirements.
+- AI proposals use the same typed command validation as the UI.
+- Consequential changes require human approval.
+- Engineering math remains in deterministic core or an explicitly integrated specialist solver.
+
+### M7 — SEVC design and implementation
+
+**Status:** Planned
+
+**Scope:** Detailed design followed by incremental engineering history, branches, semantic diffs, merge requests, conflict review, and restoration.
+
+**Acceptance criteria:**
+
+- Storage, semantic diff, merge, conflict policy, and audit model are approved in ADRs before implementation.
+- Tests demonstrate history and restoration for the implemented model.
+- Conflict outcomes are explainable and human-reviewed where required.
+- Product documentation distinguishes SEVC from Git/GitHub.
+
+### M8 — Desktop and 3D foundations
+
+**Status:** Planned
+
+**Scope:** Tauri 2 packaging and Three.js visualization after stable project/command interfaces exist.
+
+**Acceptance criteria:**
+
+- Desktop application uses the shared web/core command path.
+- Supported operating systems and packaging are explicitly verified.
+- 3D views represent persisted project state and do not bypass command validation for edits.
+
+### M9 — Collaboration and multi-discipline expansion
+
+**Status:** Planned
+
+**Scope:** Collaboration workflows and incremental discipline coverage.
+
+**Acceptance criteria:**
+
+- Collaboration authorization and conflict behavior have tested acceptance cases.
+- Each added discipline has documented model boundaries and verified workflows.
+- No discipline capability is marked complete without implementation and verification evidence.
+
+### M10 — Interoperability and advanced simulation
+
+**Status:** Planned
+
+**Scope:** Open exchange formats and evaluated external geometry, CAD, and simulation integrations.
+
+**Acceptance criteria:**
+
+- Each format/solver has a documented adapter, version, units, provenance, and validation boundary.
+- Round-trip or exchange behavior is tested for supported subsets.
+- Candidate technologies remain Proposed until evaluated and accepted through ADRs.
+
+## Status policy
+
+`Planned` means not started. `In Progress` means work exists but acceptance criteria are incomplete. `Blocked` requires a recorded dependency or decision. `Complete` requires evidence for all listed acceptance criteria. Architectural readiness, implementation, and verification are reported separately.
