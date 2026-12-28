@@ -32,9 +32,9 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 ### M2 — Command Bus and Undo/Redo
 
-**Status:** Planned
+**Status:** In Progress (design recorded in SA-005; implementation not started)
 
-**Scope:** Typed commands, validation, deterministic application, history, and undo/redo.
+**Scope:** History and undo/redo on the existing typed Command Bus (typed commands, validation, and deterministic application were delivered in M1).
 
 **Acceptance criteria:**
 
