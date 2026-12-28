@@ -25,17 +25,32 @@ pub struct Angle;
 /// A typed quantity carrying a numeric value and its internal SI unit tag.
 /// The value must be finite; `U` tags the dimension so lengths, masses, times,
 /// forces, and angles cannot be mixed at compile time.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Quantity<U> {
     value: f64,
     unit: std::marker::PhantomData<U>,
 }
 
 impl<U> Quantity<U> {
-    /// Create a quantity. Panics in debug if the value is not finite.
-    pub fn new(value: f64) -> Self {
-        debug_assert!(value.is_finite(), "quantity value must be finite");
-        Self { value, unit: std::marker::PhantomData }
+    /// Create a quantity. Returns an error if the value is not finite
+    /// (NaN or +/- infinity). Active in all build profiles.
+    pub fn try_new(value: f64) -> Result<Self, String> {
+        if !value.is_finite() {
+            return Err(format!("quantity value must be finite, got {}", value));
+        }
+        Ok(Self {
+            value,
+            unit: std::marker::PhantomData,
+        })
+    }
+
+    /// Create a quantity without a finiteness check.
+    /// Use only when the value is known to be finite.
+    pub fn new_unchecked(value: f64) -> Self {
+        Self {
+            value,
+            unit: std::marker::PhantomData,
+        }
     }
 
     pub fn value(&self) -> f64 {
@@ -44,5 +59,15 @@ impl<U> Quantity<U> {
 
     pub fn is_finite(&self) -> bool {
         self.value.is_finite()
+    }
+}
+
+impl<'de, U> serde::Deserialize<'de> for Quantity<U> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = f64::deserialize(deserializer)?;
+        Quantity::try_new(value).map_err(serde::de::Error::custom)
     }
 }

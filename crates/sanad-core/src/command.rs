@@ -15,8 +15,15 @@ pub enum ValidationResult {
 /// same command on the same state is deterministic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
-    CreateProject { id: Uuid, name: String },
-    AddElement { id: ElementId, project_id: Uuid, name: String },
+    CreateProject {
+        id: Uuid,
+        name: String,
+    },
+    AddElement {
+        id: ElementId,
+        project_id: Uuid,
+        name: String,
+    },
 }
 
 impl Command {
@@ -32,15 +39,29 @@ impl Command {
                 }
                 ValidationResult::Ok
             }
-            Command::AddElement { project_id, name, .. } => {
+            Command::AddElement {
+                project_id,
+                name,
+                id,
+                ..
+            } => {
                 if !project.is_initialized() {
                     return ValidationResult::Invalid("project not initialized".into());
                 }
                 if project.id() != *project_id {
                     return ValidationResult::Invalid("project id mismatch".into());
                 }
-                if name.is_empty() {
+                if name.is_empty() || name.trim().is_empty() {
                     return ValidationResult::Invalid("element name must not be empty".into());
+                }
+                // Element UUID uniqueness: a new UUID adds one element.
+                // Replaying the same AddElement (same id + same name) is idempotent.
+                // Reusing an existing UUID with different data is rejected.
+                if let Some(existing) = project.elements().iter().find(|e| e.id() == *id) {
+                    if existing.name() == name {
+                        return ValidationResult::Ok;
+                    }
+                    return ValidationResult::Invalid("element id already exists".into());
                 }
                 ValidationResult::Ok
             }
@@ -67,6 +88,11 @@ impl CommandBus {
                 ValidationResult::Ok
             }
             Command::AddElement { id, name, .. } => {
+                // Idempotency: replaying the same AddElement must not duplicate.
+                // If this id already exists, validation guaranteed the name matches.
+                if project.elements().iter().any(|e| e.id() == *id) {
+                    return ValidationResult::Ok;
+                }
                 project.add_element(Element::new(*id, name.clone()));
                 ValidationResult::Ok
             }

@@ -5,7 +5,10 @@ use uuid::Uuid;
 #[test]
 fn invalid_create_project_does_not_mutate() {
     let mut project = Project::empty();
-    let cmd = Command::CreateProject { id: Uuid::new_v4(), name: "".into() };
+    let cmd = Command::CreateProject {
+        id: Uuid::new_v4(),
+        name: "".into(),
+    };
     let result = CommandBus::apply(&cmd, &mut project);
     assert_eq!(
         result,
@@ -19,7 +22,10 @@ fn invalid_create_project_does_not_mutate() {
 fn valid_create_project_initializes_once() {
     let mut project = Project::empty();
     let id = Uuid::new_v4();
-    let cmd = Command::CreateProject { id, name: "new".into() };
+    let cmd = Command::CreateProject {
+        id,
+        name: "new".into(),
+    };
     let result = CommandBus::apply(&cmd, &mut project);
     assert_eq!(result, ValidationResult::Ok);
     assert!(project.is_initialized());
@@ -32,11 +38,17 @@ fn valid_create_project_initializes_once() {
 fn create_project_on_initialized_project_rejected_without_mutation() {
     let mut project = Project::empty();
     let id = Uuid::new_v4();
-    let cmd = Command::CreateProject { id, name: "first".into() };
+    let cmd = Command::CreateProject {
+        id,
+        name: "first".into(),
+    };
     assert_eq!(CommandBus::apply(&cmd, &mut project), ValidationResult::Ok);
 
     let second_id = Uuid::new_v4();
-    let cmd2 = Command::CreateProject { id: second_id, name: "second".into() };
+    let cmd2 = Command::CreateProject {
+        id: second_id,
+        name: "second".into(),
+    };
     let result = CommandBus::apply(&cmd2, &mut project);
     assert_eq!(
         result,
@@ -53,11 +65,18 @@ fn add_element_increments_count() {
     let mut project = Project::empty();
     let pid = Uuid::new_v4();
     CommandBus::apply(
-        &Command::CreateProject { id: pid, name: "P".into() },
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
         &mut project,
     );
     let eid = ElementId::new(Uuid::new_v4());
-    let cmd = Command::AddElement { id: eid, project_id: pid, name: "e1".into() };
+    let cmd = Command::AddElement {
+        id: eid,
+        project_id: pid,
+        name: "e1".into(),
+    };
     let result = CommandBus::apply(&cmd, &mut project);
     assert_eq!(result, ValidationResult::Ok);
     assert_eq!(project.element_count(), 1);
@@ -69,7 +88,10 @@ fn add_element_wrong_project_id_rejected_without_mutation() {
     let mut project = Project::empty();
     let pid = Uuid::new_v4();
     CommandBus::apply(
-        &Command::CreateProject { id: pid, name: "P".into() },
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
         &mut project,
     );
     let cmd = Command::AddElement {
@@ -90,7 +112,10 @@ fn add_element_empty_name_rejected_without_mutation() {
     let mut project = Project::empty();
     let pid = Uuid::new_v4();
     CommandBus::apply(
-        &Command::CreateProject { id: pid, name: "P".into() },
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
         &mut project,
     );
     let cmd = Command::AddElement {
@@ -123,22 +148,104 @@ fn add_element_before_init_rejected_without_mutation() {
 }
 
 #[test]
-fn deterministic_same_command_twice_yields_same_state() {
+fn deterministic_command_applied_to_identical_projects_yields_identical_state() {
+    let pid = Uuid::new_v4();
+    let eid = ElementId::new(Uuid::new_v4());
+    let cmd = Command::AddElement {
+        id: eid,
+        project_id: pid,
+        name: "e1".into(),
+    };
+
+    let make_project = || {
+        let mut p = Project::empty();
+        CommandBus::apply(
+            &Command::CreateProject {
+                id: pid,
+                name: "P".into(),
+            },
+            &mut p,
+        );
+        p
+    };
+
+    let mut first = make_project();
+    let mut second = make_project();
+
+    let r1 = CommandBus::apply(&cmd, &mut first);
+    let r2 = CommandBus::apply(&cmd, &mut second);
+
+    assert_eq!(r1, ValidationResult::Ok);
+    assert_eq!(r2, ValidationResult::Ok);
+    assert_eq!(first.element_count(), second.element_count());
+    assert_eq!(first.elements()[0].id(), second.elements()[0].id());
+    assert_eq!(first.elements()[0].name(), second.elements()[0].name());
+}
+
+#[test]
+fn replaying_add_element_is_idempotent() {
     let mut project = Project::empty();
     let pid = Uuid::new_v4();
     CommandBus::apply(
-        &Command::CreateProject { id: pid, name: "P".into() },
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
         &mut project,
     );
     let eid = ElementId::new(Uuid::new_v4());
-    let cmd = Command::AddElement { id: eid, project_id: pid, name: "e1".into() };
+    let cmd = Command::AddElement {
+        id: eid,
+        project_id: pid,
+        name: "e1".into(),
+    };
 
     let first = CommandBus::apply(&cmd, &mut project);
     assert_eq!(first, ValidationResult::Ok);
-    let count_after_first = project.element_count();
+    assert_eq!(project.element_count(), 1);
 
-    // Re-applying the same command adds another element (deterministic count growth).
     let second = CommandBus::apply(&cmd, &mut project);
     assert_eq!(second, ValidationResult::Ok);
-    assert_eq!(project.element_count(), count_after_first + 1);
+    assert_eq!(project.element_count(), 1);
+    assert_eq!(project.elements()[0].id(), eid);
+}
+
+#[test]
+fn reusing_element_id_with_different_name_rejected_without_mutation() {
+    let mut project = Project::empty();
+    let pid = Uuid::new_v4();
+    CommandBus::apply(
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
+        &mut project,
+    );
+    let eid = ElementId::new(Uuid::new_v4());
+
+    let first = CommandBus::apply(
+        &Command::AddElement {
+            id: eid,
+            project_id: pid,
+            name: "alpha".into(),
+        },
+        &mut project,
+    );
+    assert_eq!(first, ValidationResult::Ok);
+    assert_eq!(project.element_count(), 1);
+
+    let second = CommandBus::apply(
+        &Command::AddElement {
+            id: eid,
+            project_id: pid,
+            name: "beta".into(),
+        },
+        &mut project,
+    );
+    assert_eq!(
+        second,
+        ValidationResult::Invalid("element id already exists".into())
+    );
+    assert_eq!(project.element_count(), 1);
+    assert_eq!(project.elements()[0].name(), "alpha");
 }
