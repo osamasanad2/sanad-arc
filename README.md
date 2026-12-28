@@ -2,7 +2,9 @@
 
 Sanad Arc is a planned unified, AI-native engineering platform for the built environment. Its long-term goal is to connect design, engineering, coordination, collaboration, construction documentation, and asset lifecycle work through one project model.
 
-> **Development status:** Sanad Arc is currently at the initial repository and documentation foundation stage. No production engineering functionality has been implemented.
+> **Development status:** M0 (foundation) and M1 (Rust core prototype) are complete; a static web shell preview is published via GitHub Pages. No production engineering functionality has been implemented.
+>
+> Preview (static shell only, not connected to the Rust core): https://osamasanad2.github.io/sanad-arc/
 
 ## Disciplines
 
@@ -33,7 +35,7 @@ These are project principles and goals, not claims that corresponding product ca
 | --- | --- | --- |
 | Engineering core | Rust, unified project model, typed Command Bus, deterministic calculations | Prototype implemented (project model + command bus); deterministic calculations not yet implemented |
 | Backend | Rust services where appropriate | Planned; not implemented |
-| Web application | React, TypeScript, Vite, Tailwind CSS | Planned; not implemented |
+| Web application | React, TypeScript, Vite, Tailwind CSS | Static shell preview implemented and published (SA-003); engineering editor not implemented; not connected to the Rust core |
 | Desktop application | Tauri 2 wrapping the web application | Planned; not implemented |
 | AI service | Python and FastAPI behind a provider-independent adapter | Planned; not implemented; model integration requires verification |
 | Persistence | PostgreSQL; PostGIS is a candidate for spatial data | Planned; not implemented |
@@ -54,7 +56,7 @@ SEVC is for engineering projects inside Sanad Arc. Git and GitHub manage Sanad A
 apps/
   ai-service/   Planned Python/FastAPI orchestration service
   desktop/      Planned Tauri 2 desktop application
-  web/          Planned React/TypeScript/Vite application
+  web/          Static React/TypeScript/Vite/Tailwind shell preview (no engineering functionality)
 crates/
   sanad-core/   Rust project model and command bus prototype (calculation core not yet implemented)
   sanad-server/ Planned Rust backend services
@@ -65,7 +67,7 @@ docs/
   engineering/  Engineering reference guidance
 ```
 
-The application directories currently contain scaffold placeholders only.
+`apps/ai-service/` and `apps/desktop/` currently contain scaffold placeholders only; `apps/web/` contains the static shell preview described above.
 
 ## Documentation
 
@@ -78,8 +80,8 @@ The application directories currently contain scaffold placeholders only.
 - [Architecture decisions](docs/adr/README.md)
 - [Engineering references](docs/engineering/README.md)
 - [API guidance](docs/api/README.md)
-- [SA-001 task record](docs/development/tasks/SA-001.md)
+- [Task records](docs/development/tasks/)
 
 ## Current implementation status
 
-This repository is at the initial bootstrap stage. The Rust engineering core prototype (`crates/sanad-core`) is implemented: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation and unit tests. No production engineering calculations, application source code, APIs, AI workflows, desktop features, or database integrations have been implemented.
+M0 and M1 are complete. The Rust engineering core prototype (`crates/sanad-core`) is implemented: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus (`CreateProject` and `AddElement` only) with validation-before-mutation and 39 unit tests. A static web shell preview (`apps/web`) is published via GitHub Pages; it does not connect to the core. No production engineering calculations, engineering editor, APIs, AI workflows, desktop features, or database integrations have been implemented.

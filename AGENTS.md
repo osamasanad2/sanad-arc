@@ -1,6 +1,6 @@
 # Sanad Arc — Agent Constitution
 
-This file is the authoritative project instruction source for Codex, Gemini, Claude Code, GitHub Copilot, and future agents. Agent-specific entry points must refer to this file rather than define competing rules.
+This file is the authoritative project instruction source for Muse (chief project coordinator), Codex, Gemini, Claude Code, GitHub Copilot, and future agents. Agent-specific entry points must refer to this file rather than define competing rules.
 
 ## Mission
 
@@ -36,7 +36,7 @@ Sanad Arc is a long-term, unified, AI-native engineering platform for architectu
 
 - LLMs do not perform authoritative engineering calculations.
 - Sanad Core owns deterministic Rust calculations implemented by the project. Verified specialist solvers may be integrated through explicit adapters.
-- Every calculation requires a verified implementation and tests. Unsupported calculations or clauses return `NotImplemented`; never invent equations, standards, or code clauses.
+- Every calculation requires a verified implementation and tests. When a calculation API exists, unsupported calculations or clauses must return `NotImplemented`; never invent equations, standards, or code clauses.
 - Retain provenance, engine/version, inputs, units, and validation status for every result. Also retain formula, substituted values, and code reference where applicable.
 - Do not present an AI proposal as a certified engineering approval.
 - Document internal units consistently and use stable UUIDs for engineering elements.
@@ -54,13 +54,13 @@ SEVC means **Sanad Engineering Version Control**; its user-facing name is **Sana
 - Before work, inspect the current branch and working tree, read this file, `HANDOFF.md`, and the relevant task record, then continue existing work instead of recreating it.
 - Root `HANDOFF.md` is maintained by the project-level coordinator. Assigned agents maintain their individual task records. Update both at handoff.
 - Different tasks use dedicated branches. Parallel work uses isolated worktrees where appropriate. Never allow two agents to push to the same branch simultaneously. Sequential agents preserve the existing task branch and record.
-- After the initial owner-approved baseline push, never push directly to `main`; integrate through Pull Requests. Never merge without owner approval and never force push.
+- Never push directly to `main`; integrate through Pull Requests. Merge only under the owner's delegation after quality gates (diff review, required checks, complete task record, no conflicts), or with explicit owner approval. Never force push.
 - Report tests actually run and their actual results. Do not claim unrun checks passed.
 
 ## Approval gate
 
-Before future file changes or consequential commands, state the intended changes, exact files, commands, branch strategy, commit contents, push destination, and material risks. Wait for explicit owner approval. Never invent approval. The owner explicitly authorized SA-001 documentation bootstrap and its conditional initial GitHub baseline push; this authorization does not waive stop conditions in the task instructions.
+The owner has delegated day-to-day execution to the chief project coordinator: task branches, code and documentation edits, checks, pull requests, and merges after quality gates (diff review, required checks, complete task record, no conflicts) are authorized. Never push directly to `main`, never force push, and never store secrets. Changes to repository visibility, branch protection, secrets, billing, account settings, production deployment, or paid services still require explicit owner approval. Never invent approval beyond this delegation.
 
 ## Current status
 
-At the initial repository and documentation foundation stage. No production engineering functionality is implemented. See [HANDOFF.md](HANDOFF.md) for current task and blockers.
+M0 and M1 are complete (Rust core prototype tested; static web shell preview published via GitHub Pages, not connected to the core). No production engineering functionality is implemented. See [HANDOFF.md](HANDOFF.md) for current task and blockers.
