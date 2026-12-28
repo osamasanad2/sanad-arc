@@ -8,7 +8,7 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 - **Active task:** SA-002 — Rust Core Foundation (remediation complete; pending PR to main)
 - **Current agent:** Codex (primary implementation agent)
 - **Current branch:** `task/SA-002-rust-core-foundation` (pushed to origin)
-- **Latest commit:** `b9e8e59 fix(core): enforce validated deterministic state transitions` (implementation `03b626b`, manager-review fixes `5f802ac`)
+- **Latest commit:** `7579fc0 fix(core): restrict unchecked quantity and validate nil UUIDs at command boundary` (implementation `03b626b`, manager-review fixes `5f802ac` + `b9e8e59`)
 - **Remote synchronization:** Branch `task/SA-002-rust-core-foundation` pushed to `origin`; `main` at `05409b1` synchronized (0 ahead, 0 behind).
 - **Owner approval:** SA-002 implementation complete on owner go-ahead; manager review fixes applied. Additional remediation applied: `Quantity::new_unchecked` removed (only `try_new` remains); nil project/element UUIDs rejected at `CommandBus` validation boundary; `Project::empty()` confirmed serializable and tested. PR to `main` awaits owner approval; no direct push/merge to main performed.
 
@@ -33,7 +33,7 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 - `cargo test --release`: 39/39 passed, 0 failed (validates finite-value guards active in release).
 - `cargo fmt --check`: clean.
 - `git diff --check`: clean.
-- Commits `03b626b` + `5f802ac` on `task/SA-002-rust-core-foundation`; branch pushed to `origin` at `b9e8e59`.
+- Commits `03b626b` + `5f802ac` + `7579fc0` on `task/SA-002-rust-core-foundation`; branch pushed to `origin` at `7579fc0`.
 
 ## In progress
 
@@ -52,4 +52,4 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 - `cargo fmt --check`: clean.
 - `git diff --check`: clean.
 - `git status`: clean after commit on `task/SA-002-rust-core-foundation`.
-- `git rev-parse` / `git log` / `git remote -v`: all succeed; branch pushed to origin at `b9e8e59`.
+- `git rev-parse` / `git log` / `git remote -v`: all succeed; branch pushed to origin at `7579fc0`.
