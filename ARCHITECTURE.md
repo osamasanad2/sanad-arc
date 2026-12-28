@@ -1,6 +1,6 @@
 # Sanad Arc Architecture
 
-This document separates approved direction from proposed design and implementation. The repository is at the documentation/bootstrap stage; none of the product components described below are implemented.
+This document separates approved direction from proposed design and implementation. The Rust engineering core prototype (`crates/sanad-core`) exists: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation. Production engineering calculations and the other application components remain unimplemented.
 
 ## System boundaries
 
@@ -16,7 +16,7 @@ The diagram is a conceptual target, not an existing runtime topology.
 
 ## Monorepo responsibilities
 
-- `crates/sanad-core/` — planned unified project model, command validation/application, history, undo/redo, and deterministic calculations implemented by Sanad Arc.
+- `crates/sanad-core/` — prototype: unified project model, command validation/application, deterministic SI units; history, undo/redo, and deterministic calculations planned, not implemented.
 - `crates/sanad-server/` — planned backend services, authorization, tenant isolation, persistence, and collaboration.
 - `apps/web/` — planned React/TypeScript/Vite/Tailwind editor.
 - `apps/desktop/` — planned Tauri 2 packaging of the web experience.
@@ -28,6 +28,8 @@ The marketing website is separate and deferred. The main engineering app uses Vi
 ## Unified project model and Command Bus
 
 **Approved direction:** human UI actions and AI agent calls use the same typed command system, validated by Rust. The model is the shared project state across disciplines. Engineering elements use stable UUIDs and explicit, consistent internal SI units.
+
+**Implementation status:** the project model, stable UUIDs, SI units, and typed Command Bus with validation-before-mutation are implemented as a prototype in `crates/sanad-core` (see `README.md` and `ROADMAP.md`). History, undo/redo, and deterministic calculations remain planned.
 
 **Future design work:** concrete schemas, serialization, event/history representations, and command versioning. No API contract or schema is claimed implemented.
 

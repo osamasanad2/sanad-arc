@@ -1,0 +1,12 @@
+[package]
+name = "sanad-core"
+description = "Sanad Arc deterministic Rust engineering core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+uuid = { version = "1", features = ["v4", "serde"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

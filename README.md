@@ -31,7 +31,7 @@ These are project principles and goals, not claims that corresponding product ca
 
 | Area | Direction | Status |
 | --- | --- | --- |
-| Engineering core | Rust, unified project model, typed Command Bus, deterministic calculations | Planned; not implemented |
+| Engineering core | Rust, unified project model, typed Command Bus, deterministic calculations | Prototype implemented (project model + command bus); deterministic calculations not yet implemented |
 | Backend | Rust services where appropriate | Planned; not implemented |
 | Web application | React, TypeScript, Vite, Tailwind CSS | Planned; not implemented |
 | Desktop application | Tauri 2 wrapping the web application | Planned; not implemented |
@@ -56,7 +56,7 @@ apps/
   desktop/      Planned Tauri 2 desktop application
   web/          Planned React/TypeScript/Vite application
 crates/
-  sanad-core/   Planned Rust project model, command bus, and calculation core
+  sanad-core/   Rust project model and command bus prototype (calculation core not yet implemented)
   sanad-server/ Planned Rust backend services
 docs/
   adr/          Architecture Decision Records
@@ -82,4 +82,4 @@ The application directories currently contain scaffold placeholders only.
 
 ## Current implementation status
 
-This repository is at the initial bootstrap stage. It contains repository scaffolding and project documentation only. No production engineering functionality, application source code, APIs, calculations, AI workflows, desktop features, or database integrations have been implemented.
+This repository is at the initial bootstrap stage. The Rust engineering core prototype (`crates/sanad-core`) is implemented: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation and unit tests. No production engineering calculations, application source code, APIs, AI workflows, desktop features, or database integrations have been implemented.

@@ -4,42 +4,52 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 
 ## Current phase and task
 
-- **Phase:** Phase 0 — Foundation and setup
-- **Active task:** SA-001 — Documentation and agent foundation
+- **Phase:** Phase 0 — Foundation and setup (M0 Complete; M1 Complete — prototype tested)
+- **Active task:** SA-002 — Rust Core Foundation (remediation complete; pending PR to main)
 - **Current agent:** Codex (primary implementation agent)
-- **Current branch:** Not available; `.git/` is a mounted, empty directory and Git does not recognize the workspace.
-- **Latest commit:** Not available
-- **Remote synchronization:** Not synchronized. GitHub DNS resolution failed on the last check; remote refs remain unknown.
-- **Owner approval:** SA-001 documentation/local bootstrap authorized. Git initialization and push remain blocked by the mounted `.git/` condition and DNS failure; no workaround is authorized.
+- **Current branch:** `task/SA-002-rust-core-foundation` (pushed to origin)
+- **Latest commit:** `7579fc0 fix(core): restrict unchecked quantity and validate nil UUIDs at command boundary` (implementation `03b626b`, manager-review fixes `5f802ac` + `b9e8e59`)
+- **Remote synchronization:** Branch `task/SA-002-rust-core-foundation` pushed to `origin`; `main` at `05409b1` synchronized (0 ahead, 0 behind).
+- **Owner approval:** SA-002 implementation complete on owner go-ahead; manager review fixes applied. Additional remediation applied: `Quantity::new_unchecked` removed (only `try_new` remains); nil project/element UUIDs rejected at `CommandBus` validation boundary; `Project::empty()` confirmed serializable and tested. PR to `main` awaits owner approval; no direct push/merge to main performed.
 
 ## Completed work
 
-- Existing scaffold placeholders verified in `apps/ai-service/`, `apps/desktop/`, `apps/web/`, `crates/sanad-core/`, `crates/sanad-server/`, and `docs/`.
-- Initial `.gitignore` and README exist; `/.aws/` is ignored.
-- Created and reviewed the 21 SA-001 documentation files listed in `docs/development/tasks/SA-001.md`.
-- `.gitignore` already contained `/.aws/`; it was preserved unchanged during this documentation pass.
-- The six original `.gitkeep` files remain present and unchanged.
+- SA-001 documentation bootstrap: 21 files present, links and ADR statuses verified.
+- SA-002 branch `task/SA-002-rust-core-foundation` created from `main` at `05409b1`.
+- SA-002 source files created and committed: root `Cargo.toml`/`Cargo.lock`, `crates/sanad-core/{Cargo.toml,src/lib.rs,src/units.rs,src/model.rs,src/command.rs}`, tests `crates/sanad-core/tests/{model_tests.rs,command_tests.rs}`, task record `docs/development/tasks/SA-002.md`.
+- Manager review fixes applied: commands carry explicit stable UUIDs (deterministic re-apply); `CreateProject` rejected on already-initialized project (no silent replacement); `Project`/`Element` fields private, mutation only via `CommandBus`; fixed UUID stability test; `Quantity<U>` tied to dimension markers with finite-value guard.
+- SA-002 review remediation applied:
+  - `Quantity::try_new` returns `Result`, active in all build profiles (replaces `debug_assert!`); custom `Deserialize` rejects NaN/±Infinity.
+  - `Quantity::new_unchecked` removed; public callers cannot bypass finite-value validation.
+  - Custom `Deserialize` for `Project` and `Element` rejects nil initialized-project ID, uninitialized project with populated data, empty/whitespace names, nil element IDs, duplicate element UUIDs.
+  - `CommandBus::apply` enforces element UUID uniqueness: new UUID adds one element; same-id/same-name replay is idempotent (no duplicate); same ID with different data returns validation error without mutation.
+  - `CommandBus::validate` rejects nil project ID in `CreateProject`, and nil element ID / nil project ID in `AddElement`, without mutating state.
+  - Determinism test now clones identical starting projects, applies the same command to both, and compares resulting states; separate idempotency and duplicate-ID tests added.
+  - `Project::empty()` confirmed serializable (round-trip preserves uninitialized state with nil id, empty name, zero elements); added tests for empty() serialization and rejection of uninitialized projects with populated id/elements.
+- Documentation synced: `README.md` (engineering core status, repository map, implementation status), `ROADMAP.md` (M0 Complete, M1 Complete prototype tested), `ARCHITECTURE.md` (core prototype exists; calculations and other components unimplemented).
+- Rust toolchain installed (cargo 1.101.0, rustc 1.101.0); crates.io dependencies fetched (`uuid`, `serde`, `serde_json`).
+- `cargo check`: clean (no warnings/errors).
+- `cargo test`: 39/39 passed (13 command_tests, 26 model_tests), 0 failed.
+- `cargo test --release`: 39/39 passed, 0 failed (validates finite-value guards active in release).
+- `cargo fmt --check`: clean.
+- `git diff --check`: clean.
+- Commits `03b626b` + `5f802ac` + `7579fc0` on `task/SA-002-rust-core-foundation`; branch pushed to `origin` at `7579fc0`.
 
 ## In progress
 
-- No documentation work remains in this task; source-control bootstrap is blocked pending safe resolution of the `.git/` mount and DNS.
+- PR to `main` not yet opened (awaits owner approval; no direct push/merge to main).
 
 ## Blockers and risks
 
-- `.git/` is an empty `tmpfs` mountpoint, owned by the current user, mode `0555`; do not chmod or initialize it as part of this handoff without resolving the mount condition and owner authorization.
-- DNS lookup for `github.com` failed. The remote branch state is not known; do not call it empty.
-- No application source, manifests, or implemented product functionality exist.
+- No engineering calculations implemented yet (per scope); Undo/Redo not yet implemented (M2).
+- Command Bus remains a prototype; production calculations require authoritative source and verification (M3).
 
 ## Tests and actual results
 
-- Application tests: Not run; no application source or manifests exist.
-- Documentation files: 21 required files present.
-- Relative Markdown links: no broken links found.
-- ADR statuses: all five decision ADRs have explicit statuses; the index matches them.
-- `git diff --check`: Not available because the workspace is not a Git repository.
-- Git checks: `git rev-parse` failed because the workspace is not recognized as a repository.
-- Remote check: `git ls-remote` failed with DNS resolution error.
-
-## Next exact action
-
-The owner must resolve why `.git/` is a separate read-only `tmpfs` mount and restore GitHub DNS connectivity. After that, re-inspect `.git/`, verify the remote refs, and continue only if the explicit initialization and empty-remote conditions are satisfied. Do not chmod or initialize the mounted directory as a workaround.
+- `cargo check`: clean.
+- `cargo test`: 39 passed, 0 failed (command_tests: 13; model_tests: 26).
+- `cargo test --release`: 39 passed, 0 failed.
+- `cargo fmt --check`: clean.
+- `git diff --check`: clean.
+- `git status`: clean after commit on `task/SA-002-rust-core-foundation`.
+- `git rev-parse` / `git log` / `git remote -v`: all succeed; branch pushed to origin at `7579fc0`.
