@@ -5,17 +5,17 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 ## Current phase and task
 
 - **Phase:** Phase 0 — Foundation and setup (M0 Complete; M1 Complete — prototype tested)
-- **Active task:** SA-002 — Rust Core Foundation (remediation complete; pending PR to main)
-- **Current agent:** Codex (primary implementation agent)
-- **Current branch:** `task/SA-002-rust-core-foundation` (pushed to origin)
-- **Latest commit:** `7579fc0 fix(core): restrict unchecked quantity and validate nil UUIDs at command boundary` (implementation `03b626b`, manager-review fixes `5f802ac` + `b9e8e59`)
-- **Remote synchronization:** Branch `task/SA-002-rust-core-foundation` pushed to `origin`; `main` at `05409b1` synchronized (0 ahead, 0 behind).
-- **Owner approval:** SA-002 implementation complete on owner go-ahead; manager review fixes applied. Additional remediation applied: `Quantity::new_unchecked` removed (only `try_new` remains); nil project/element UUIDs rejected at `CommandBus` validation boundary; `Project::empty()` confirmed serializable and tested. PR to `main` awaits owner approval; no direct push/merge to main performed.
+- **Active task:** SA-004 — Handoff sync and M2 planning (closes when PR #3 merges; SA-002 and SA-003 already merged to main)
+- **Current agent:** Muse (chief project coordinator; owns this handoff)
+- **Current branch:** `task/SA-004-handoff-and-M2-planning` via PR #3 (from `main` at `c088998`); after PR #3 merges, no task branch is active until SA-005 opens
+- **Latest commit:** `c08899803a663b7cbbdc517610b9a2be6b139b18 Merge pull request #1 from osamasanad2/task/SA-003-web-shell-pages` (main HEAD after SA-002 PR #2 and SA-003 PR #1 merges)
+- **Remote synchronization:** Before PR #3 merges, `main` is at `c088998` and the SA-004 branch carries PR #3. PR #3 reported 0 check runs at review time; the only workflow is Pages deploy on push to `main`, so no PR CI exists yet.
+- **Owner approval:** SA-002 implementation complete on owner go-ahead; PR #2 merged. SA-003 web shell + GitHub Pages complete; PR #1 merged. GitHub Pages enabled (`build_type: workflow`), published at `https://osamasanad2.github.io/sanad-arc/`. Deployment workflow #52401690629 succeeded.
 
 ## Completed work
 
 - SA-001 documentation bootstrap: 21 files present, links and ADR statuses verified.
-- SA-002 branch `task/SA-002-rust-core-foundation` created from `main` at `05409b1`.
+- SA-002 branch `task/SA-002-rust-core-foundation` created from `main` at `05409b1`; PR #2 merged to `main` (merge commit `5787f882225133326db304b4fcb7e583bc02bfb2`).
 - SA-002 source files created and committed: root `Cargo.toml`/`Cargo.lock`, `crates/sanad-core/{Cargo.toml,src/lib.rs,src/units.rs,src/model.rs,src/command.rs}`, tests `crates/sanad-core/tests/{model_tests.rs,command_tests.rs}`, task record `docs/development/tasks/SA-002.md`.
 - Manager review fixes applied: commands carry explicit stable UUIDs (deterministic re-apply); `CreateProject` rejected on already-initialized project (no silent replacement); `Project`/`Element` fields private, mutation only via `CommandBus`; fixed UUID stability test; `Quantity<U>` tied to dimension markers with finite-value guard.
 - SA-002 review remediation applied:
@@ -26,30 +26,39 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
   - `CommandBus::validate` rejects nil project ID in `CreateProject`, and nil element ID / nil project ID in `AddElement`, without mutating state.
   - Determinism test now clones identical starting projects, applies the same command to both, and compares resulting states; separate idempotency and duplicate-ID tests added.
   - `Project::empty()` confirmed serializable (round-trip preserves uninitialized state with nil id, empty name, zero elements); added tests for empty() serialization and rejection of uninitialized projects with populated id/elements.
-- Documentation synced: `README.md` (engineering core status, repository map, implementation status), `ROADMAP.md` (M0 Complete, M1 Complete prototype tested), `ARCHITECTURE.md` (core prototype exists; calculations and other components unimplemented).
-- Rust toolchain installed (cargo 1.101.0, rustc 1.101.0); crates.io dependencies fetched (`uuid`, `serde`, `serde_json`).
-- `cargo check`: clean (no warnings/errors).
-- `cargo test`: 39/39 passed (13 command_tests, 26 model_tests), 0 failed.
-- `cargo test --release`: 39/39 passed, 0 failed (validates finite-value guards active in release).
-- `cargo fmt --check`: clean.
-- `git diff --check`: clean.
-- Commits `03b626b` + `5f802ac` + `7579fc0` on `task/SA-002-rust-core-foundation`; branch pushed to `origin` at `7579fc0`.
+- SA-003 branch `task/SA-003-web-shell-pages` created from `main`; PR #1 merged to `main` (merge commit `c08899803a663b7cbbdc517610b9a2be6b139b18`).
+- SA-003 web shell created: React/TypeScript/Vite/Tailwind static preview under `apps/web/`; GitHub Pages workflow `.github/workflows/pages.yml` created; Vite base path `/sanad-arc/`.
+- GitHub Pages enabled (`build_type: workflow`), published at `https://osamasanad2.github.io/sanad-arc/`. Deployment workflow #52401690629 succeeded.
+- `ROADMAP.md` records M0 Complete and M1 Complete (prototype tested). `README.md`/`ARCHITECTURE.md` still contain SA-001/SA-002-era status text (e.g. web app described as planned); a documentation-sync task is queued after SA-004 — do not treat those status lines as current.
+- Commits `03b626b` + `5f802ac` + `b9e8e59` + `7579fc0` + `f2baa14` (docs sync) on `task/SA-002-rust-core-foundation`; branch tip on `origin` is `f2baa14`, merged via PR #2.
+- Branch `task/SA-003-web-shell-pages` pushed to `origin` at `2819d60`; both branches merged to `main` via PRs.
 
 ## In progress
 
-- PR to `main` not yet opened (awaits owner approval; no direct push/merge to main).
+- SA-004 closes when PR #3 merges under the owner's delegation (diff review, required checks, complete task record, no conflicts). No direct push to `main`; no force push.
+- M2 (Command Bus Undo/Redo) is **Planned**, not started. Current core commands are only `CreateProject` and `AddElement` (`crates/sanad-core/src/command.rs`); there is no history type yet.
+
+## Exact Next Step
+
+1. After PR #3 merges, verify `main` and the Pages workflow result for the merge commit.
+2. Open SA-005 (M2 design only, no implementation): decide where history lives, snapshot vs inverse-command semantics, invalid/no-op/replay behavior, undo/redo boundaries, and redo invalidation on a new command. Record the design in the SA-005 task record (and an ADR only if the decision is architectural and durable).
+3. Only after SA-005 is accepted, open SA-006 to implement Undo/Redo for the existing commands with the required tests. Do not add `UpdateElement`/`RemoveElement` to SA-006 without a separate scope decision.
+4. Queue in parallel (separate branches/writers): a documentation-sync task for README/ARCHITECTURE/AGENTS status text, and a PR CI task (Rust fmt/check/test + web typecheck/build) so merges are gated by checks, not only local records.
 
 ## Blockers and risks
 
 - No engineering calculations implemented yet (per scope); Undo/Redo not yet implemented (M2).
 - Command Bus remains a prototype; production calculations require authoritative source and verification (M3).
+- GitHub Pages site is publicly reachable (repository is currently public); keep it a clearly-labeled static preview until a real manual workflow exists.
 
 ## Tests and actual results
 
-- `cargo check`: clean.
-- `cargo test`: 39 passed, 0 failed (command_tests: 13; model_tests: 26).
-- `cargo test --release`: 39 passed, 0 failed.
-- `cargo fmt --check`: clean.
-- `git diff --check`: clean.
-- `git status`: clean after commit on `task/SA-002-rust-core-foundation`.
-- `git rev-parse` / `git log` / `git remote -v`: all succeed; branch pushed to origin at `7579fc0`.
+Results below are the SA-002/SA-003 results recorded by the implementing agent and in PR #3's description; they were not re-run by the coordinator during SA-004 (no Rust toolchain in the coordinator environment at review time). SA-004 itself is documentation-only.
+
+- `cargo check`: clean (SA-002 record).
+- `cargo test`: 39 passed, 0 failed (command_tests: 13; model_tests: 26) (SA-002 record / PR #3 description).
+- `cargo test --release`: 39 passed, 0 failed (SA-002 record).
+- `cargo fmt --check`: clean (SA-002 record).
+- `git diff --check`: clean (re-verified by coordinator for PR #3 diff against `main`).
+- GitHub Pages: workflow run `52401690629` on `main` at `c088998` completed with conclusion `success`; `https://osamasanad2.github.io/sanad-arc/` returned HTTP 200 at coordinator review time. The site is a static preview shell, not an engineering product.
+- PR #3 at review time: mergeable (`clean`), 0 check runs reported on head `113282e`. Independent read-only review of the SA-004 diff found no factual errors in merge SHAs/PR data and no M2 scope creep; its wording findings were addressed before merge.
