@@ -245,3 +245,28 @@ fn deserialized_project_round_trip_preserves_state() {
     assert_eq!(project, restored);
     assert_eq!(restored.elements()[0].id(), eid);
 }
+
+#[test]
+fn project_empty_is_serializable() {
+    let empty = Project::empty();
+    let json = serde_json::to_string(&empty).unwrap();
+    let restored: Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(empty, restored);
+    assert!(!restored.is_initialized());
+    assert_eq!(restored.id(), Uuid::nil());
+    assert_eq!(restored.element_count(), 0);
+}
+
+#[test]
+fn deserialized_uninitialized_project_rejects_populated_id() {
+    let json = r#"{"id":"550e8400-e29b-41d4-a716-446655440000","name":"","elements":[],"initialized":false}"#;
+    let result: Result<Project, _> = serde_json::from_str(json);
+    assert!(result.is_err());
+}
+
+#[test]
+fn deserialized_uninitialized_project_rejects_elements() {
+    let json = r#"{"id":"00000000-0000-0000-0000-000000000000","name":"","elements":[{"id":"550e8400-e29b-41d4-a716-446655440000","name":"e1"}],"initialized":false}"#;
+    let result: Result<Project, _> = serde_json::from_str(json);
+    assert!(result.is_err());
+}

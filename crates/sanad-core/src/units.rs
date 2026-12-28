@@ -44,15 +44,6 @@ impl<U> Quantity<U> {
         })
     }
 
-    /// Create a quantity without a finiteness check.
-    /// Use only when the value is known to be finite.
-    pub fn new_unchecked(value: f64) -> Self {
-        Self {
-            value,
-            unit: std::marker::PhantomData,
-        }
-    }
-
     pub fn value(&self) -> f64 {
         self.value
     }

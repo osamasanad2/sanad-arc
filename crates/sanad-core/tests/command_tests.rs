@@ -35,6 +35,70 @@ fn valid_create_project_initializes_once() {
 }
 
 #[test]
+fn create_project_with_nil_id_rejected_without_mutation() {
+    let mut project = Project::empty();
+    let cmd = Command::CreateProject {
+        id: Uuid::nil(),
+        name: "new".into(),
+    };
+    let result = CommandBus::apply(&cmd, &mut project);
+    assert_eq!(
+        result,
+        ValidationResult::Invalid("project id must not be nil".into())
+    );
+    assert!(!project.is_initialized());
+    assert_eq!(project.element_count(), 0);
+}
+
+#[test]
+fn add_element_with_nil_element_id_rejected_without_mutation() {
+    let mut project = Project::empty();
+    let pid = Uuid::new_v4();
+    CommandBus::apply(
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
+        &mut project,
+    );
+    let cmd = Command::AddElement {
+        id: ElementId::new(Uuid::nil()),
+        project_id: pid,
+        name: "e1".into(),
+    };
+    let result = CommandBus::apply(&cmd, &mut project);
+    assert_eq!(
+        result,
+        ValidationResult::Invalid("element id must not be nil".into())
+    );
+    assert_eq!(project.element_count(), 0);
+}
+
+#[test]
+fn add_element_with_nil_project_id_rejected_without_mutation() {
+    let mut project = Project::empty();
+    let pid = Uuid::new_v4();
+    CommandBus::apply(
+        &Command::CreateProject {
+            id: pid,
+            name: "P".into(),
+        },
+        &mut project,
+    );
+    let cmd = Command::AddElement {
+        id: ElementId::new(Uuid::new_v4()),
+        project_id: Uuid::nil(),
+        name: "e1".into(),
+    };
+    let result = CommandBus::apply(&cmd, &mut project);
+    assert_eq!(
+        result,
+        ValidationResult::Invalid("project id must not be nil".into())
+    );
+    assert_eq!(project.element_count(), 0);
+}
+
+#[test]
 fn create_project_on_initialized_project_rejected_without_mutation() {
     let mut project = Project::empty();
     let id = Uuid::new_v4();

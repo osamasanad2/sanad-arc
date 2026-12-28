@@ -30,7 +30,10 @@ impl Command {
     /// Validate the command without mutating any project state.
     pub fn validate(&self, project: &Project) -> ValidationResult {
         match self {
-            Command::CreateProject { name, .. } => {
+            Command::CreateProject { id, name } => {
+                if *id == Uuid::nil() {
+                    return ValidationResult::Invalid("project id must not be nil".into());
+                }
                 if project.is_initialized() {
                     return ValidationResult::Invalid("project already initialized".into());
                 }
@@ -45,6 +48,12 @@ impl Command {
                 id,
                 ..
             } => {
+                if id.is_nil() {
+                    return ValidationResult::Invalid("element id must not be nil".into());
+                }
+                if *project_id == Uuid::nil() {
+                    return ValidationResult::Invalid("project id must not be nil".into());
+                }
                 if !project.is_initialized() {
                     return ValidationResult::Invalid("project not initialized".into());
                 }

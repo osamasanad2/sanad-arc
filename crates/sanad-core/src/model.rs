@@ -96,12 +96,6 @@ impl<'de> serde::Deserialize<'de> for Project {
 
         let raw = ProjectRaw::deserialize(deserializer)?;
 
-        if raw.name.trim().is_empty() {
-            return Err(serde::de::Error::custom(
-                "project name must not be empty or whitespace",
-            ));
-        }
-
         let mut seen_ids = std::collections::HashSet::new();
         for element in &raw.elements {
             if element.id.is_nil() {
@@ -113,15 +107,24 @@ impl<'de> serde::Deserialize<'de> for Project {
         }
 
         if raw.initialized {
+            if raw.name.trim().is_empty() {
+                return Err(serde::de::Error::custom(
+                    "project name must not be empty or whitespace",
+                ));
+            }
             if raw.id == Uuid::nil() {
                 return Err(serde::de::Error::custom(
                     "initialized project id must not be nil",
                 ));
             }
-        } else if raw.id != Uuid::nil() || !raw.name.is_empty() || !raw.elements.is_empty() {
-            return Err(serde::de::Error::custom(
-                "uninitialized project must not have populated identity, name, or elements",
-            ));
+        } else {
+            // Uninitialized project: id must be nil and elements empty.
+            // Name may be empty (matches Project::empty()).
+            if raw.id != Uuid::nil() || !raw.elements.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "uninitialized project must not have populated identity or elements",
+                ));
+            }
         }
 
         Ok(Project {
