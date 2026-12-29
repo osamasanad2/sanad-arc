@@ -31,11 +31,12 @@ interface Props {
 }
 
 // Owner: no gray frame — theme-matched subtle border only.
+// Flush with the app edge: no floating margin, no outer frame — the
+// gray band the owner saw was the app-root gray showing through the
+// panel margin around this frame. Theme surface + one divider only.
 const frame: React.CSSProperties = {
   background: 'var(--sa-surface)',
-  border: '1px solid var(--sa-border)',
-  borderRadius: 16,
-  boxShadow: 'var(--sa-shadow-md)',
+  borderInlineStart: '1px solid var(--sa-border)',
 };
 const card: React.CSSProperties = {
   background: 'var(--sa-surface)',
@@ -186,9 +187,9 @@ export default function PropertiesPalette(p: Props): JSX.Element {
   }
 
   return (
-    <aside className="m-2 flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
+    <aside className="flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
       <div className="sa-accent-gradient sticky top-0 z-10 px-4 pb-3 pt-3.5 shadow-md"
-        style={{ borderStartStartRadius: 15, borderStartEndRadius: 15 }}>
+        >
         <div className="text-[11px] font-bold uppercase tracking-[0.2em] opacity-80">
           {s.properties}
         </div>

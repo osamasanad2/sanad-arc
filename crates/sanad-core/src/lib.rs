@@ -19,3 +19,4 @@ pub mod rooms;
 pub mod sevc;
 pub mod sheets;
 pub mod units;
+pub mod warnings;

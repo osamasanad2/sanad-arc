@@ -283,6 +283,11 @@ enum CommandDto {
         id: Uuid,
         kind: TypeKind,
     },
+    SetTypeParameter {
+        type_id: Uuid,
+        key: String,
+        value: Option<ParameterValue>,
+    },
     // Additive within contract v1 (SA-037 Sanad Flow bake).
     BakeFlow {
         graph: FlowGraph,
@@ -563,6 +568,15 @@ impl From<CommandDto> for Command {
                 id: TypeId::new(id),
                 kind,
             },
+            CommandDto::SetTypeParameter {
+                type_id,
+                key,
+                value,
+            } => Command::SetTypeParameter {
+                type_id: TypeId::new(type_id),
+                key,
+                value,
+            },
             CommandDto::BakeFlow {
                 graph,
                 ids,
@@ -636,6 +650,8 @@ struct StateDto {
     /// SA-035 discipline catalog + computed instances.
     discipline_catalog: Vec<DisciplineCatalogEntry>,
     disciplines: Vec<DisciplineComputed>,
+    /// SA-047 engineering warnings (execute-but-warn).
+    warnings: Vec<sanad_core::warnings::EngineeringWarning>,
 }
 
 #[derive(Serialize)]
@@ -1128,6 +1144,7 @@ impl SessionCore {
                 meshes: project.meshes_computed(),
                 discipline_catalog: discipline_catalog(),
                 disciplines: project.disciplines_computed(),
+                warnings: project.engineering_warnings(),
                 room_tags: project.room_tags().to_vec(),
             },
             takeoff: project_takeoff(project),

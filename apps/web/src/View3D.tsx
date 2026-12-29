@@ -97,7 +97,8 @@ export type View3DState = {
   roofs?: { element_id: string; ridge_height_m: number }[];
   components?: { element_id: string; key: string;
     parts: { shape: string; center: [number, number, number];
-      size: [number, number, number]; role: string }[] }[];
+      size: [number, number, number]; role: string; rotation?: number[];
+      color?: string; profile?: [number, number][] }[] }[];
   meshes?: { element_id: string; edges: [number, number][] }[];
   disciplines?: { element_id: string; discipline: string; item: string;
     footprint: Point[]; terrain_triangles: [number, number, number][] }[];
@@ -2091,23 +2092,54 @@ function buildModel(
         const [cx, cy, cz] = part.center;
         const [sx, sy, sz] = part.size;
         let mesh: THREE.Mesh;
-        if (part.shape === 'cylinder' || part.shape === 'wheel') {
+        const partMat = material(part.role, selected);
+        if (part.color) partMat.color.set(part.color);
+        if (part.shape === 'cone') {
+          mesh = new THREE.Mesh(
+            new THREE.ConeGeometry(Math.max(sx, sy) / 2, sz, 20), partMat);
+        } else if (part.shape === 'torus') {
+          mesh = new THREE.Mesh(
+            new THREE.TorusGeometry(Math.max(sx, sy) / 2 - sz / 4, sz / 4, 12, 28), partMat);
+          mesh.rotation.x = Math.PI / 2;
+        } else if (part.shape === 'wedge') {
+          const g = new THREE.BufferGeometry();
+          const v = [[-sx/2,-sz/2,-sy/2],[sx/2,-sz/2,-sy/2],[sx/2,-sz/2,sy/2],
+            [-sx/2,-sz/2,sy/2],[-sx/2,sz/2,-sy/2],[sx/2,sz/2,-sy/2]];
+          const idx = [0,1,2,0,2,3, 0,4,5,0,5,1, 3,2,5,3,5,4, 0,3,4, 1,5,2];
+          g.setAttribute('position', new THREE.Float32BufferAttribute(
+            idx.flatMap((i) => v[i]), 3));
+          g.computeVertexNormals();
+          mesh = new THREE.Mesh(g, partMat);
+        } else if (part.shape === 'prism' && part.profile?.length) {
+          const shape = new THREE.Shape(part.profile.map(
+            ([px, py]) => new THREE.Vector2(px * sx, py * sy)));
+          const g = new THREE.ExtrudeGeometry(shape, { depth: sz, bevelEnabled: false });
+          g.translate(0, 0, -sz / 2); g.rotateX(-Math.PI / 2);
+          mesh = new THREE.Mesh(g, partMat);
+        } else if (part.shape === 'lathe' && part.profile?.length) {
+          const pts = part.profile.map(([r, y]) =>
+            new THREE.Vector2(Math.max(0.001, r * sx / 2), (y - 0.5) * sz));
+          mesh = new THREE.Mesh(new THREE.LatheGeometry(pts, 24), partMat);
+        } else if (part.shape === 'cylinder' || part.shape === 'wheel') {
           const radius = part.shape === 'wheel' ? sz / 2 : Math.max(sx, sy) / 2;
           const height = part.shape === 'wheel' ? sy : sz;
           mesh = new THREE.Mesh(
             new THREE.CylinderGeometry(radius, radius, height, 18),
-            material(part.role, selected));
+            partMat);
           if (part.shape === 'wheel') mesh.rotation.x = Math.PI / 2;
         } else if (part.shape === 'sphere') {
-          mesh = new THREE.Mesh(new THREE.SphereGeometry(0.5, 18, 14),
-            material(part.role, selected));
+          mesh = new THREE.Mesh(new THREE.SphereGeometry(0.5, 18, 14), partMat);
           mesh.scale.set(sx, sz, sy);
         } else {
-          mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sz, sy),
-            material(part.role, selected));
+          mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sz, sy), partMat);
         }
         // Local plan (x right, y depth) -> three (x, up, -y).
         mesh.position.set(cx, cz, -cy);
+        if (part.rotation?.length === 3) {
+          mesh.rotation.x += part.rotation[0];
+          mesh.rotation.z += -part.rotation[1];
+          mesh.rotation.y += part.rotation[2];
+        }
         mesh.castShadow = part.role !== 'glass';
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;

@@ -164,13 +164,16 @@ export type ProjectState = {
   meshes?: MeshComputedState[];
   discipline_catalog?: DisciplineCatalogEntry[];
   disciplines?: DisciplineComputedState[];
+  warnings?: { code: string; severity: string; element_id: string;
+    element_name: string; message: string }[];
 };
 export type ComponentCatalogEntry = {
   key: string; name: string; category: string; width_m: number; depth_m: number;
   height_m: number; elevation_offset_m: number; symbol: string;
 };
 export type ComponentPart = { shape: string; center: [number, number, number];
-  size: [number, number, number]; role: string };
+  size: [number, number, number]; role: string;
+  rotation?: number[]; color?: string; profile?: [number, number][] };
 export type ComponentComputedState = {
   element_id: string; key: string; category: string; width_m: number;
   depth_m: number; height_m: number; footprint_area_m2: number; volume_m3: number;

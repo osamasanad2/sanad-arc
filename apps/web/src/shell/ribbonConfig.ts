@@ -92,6 +92,7 @@ export const RIBBON: RibbonTab[] = [
       live('roof', 'roof', 'tool:roof', 'RF'),
       live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'ramp', 'tool:ramp', 'RP'),
       live('ceiling', 'ceiling', 'tool:ceiling', 'CE'), live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
     ] },
     { id: 'mesh', tools: [
       live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
@@ -106,6 +107,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'interior', panels: [
     { id: 'components', tools: [
       live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
       live('furniture', 'sofa', 'components:Furniture'),
       live('curtains', 'curtain', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),
@@ -124,6 +126,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'componentsTab', panels: [
     { id: 'components', tools: [
       live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
       live('furniture', 'sofa', 'components:Furniture'),
       live('curtains', 'curtain', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),

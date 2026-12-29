@@ -1047,7 +1047,24 @@ impl Project {
                     height,
                     ..
                 } => {
-                    if crate::components::catalog_entry(component).is_none() {
+                    if crate::components::is_custom_component(component) {
+                        // SA-047 studio component: definition lives in
+                        // the type parameters and must validate in core.
+                        match crate::components::studio_definition_of(&element_type.parameters) {
+                            None => {
+                                return Err(err(
+                                    "type.component_definition_missing",
+                                    format!(
+                                        "custom component '{component}' has no studio_definition"
+                                    ),
+                                ))
+                            }
+                            Some(Err(m)) => {
+                                return Err(err("type.component_definition_invalid", m))
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    } else if crate::components::catalog_entry(component).is_none() {
                         return Err(err(
                             "type.component_unknown",
                             format!("unknown Sanad Component '{component}'"),

@@ -298,6 +298,14 @@ pub enum Command {
         id: TypeId,
         kind: TypeKind,
     },
+    /// Set/clear one type parameter (SA-047 studio definition edits).
+    /// Candidate validation re-checks the whole project, so an invalid
+    /// studio definition is rejected untouched.
+    SetTypeParameter {
+        type_id: TypeId,
+        key: String,
+        value: Option<crate::bim::ParameterValue>,
+    },
     /// Bake a Sanad Flow graph into real BIM elements (SA-037): the
     /// core evaluates the graph, then creates every terminal geometry
     /// item as a wall/component element in ONE command (one
@@ -2306,6 +2314,25 @@ impl Command {
                     c.replace_type_kind(id, kind);
                 })
             }
+            Command::SetTypeParameter {
+                type_id,
+                key,
+                value,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if key.trim().is_empty() {
+                    return invalid("parameter.key_empty: parameter key is empty".into());
+                }
+                if !project.types().iter().any(|t| t.id == *type_id) {
+                    return invalid("type.not_found: type not found".into());
+                }
+                let (type_id, key, value) = (*type_id, key.clone(), value.clone());
+                validate_candidate(project, |c| {
+                    c.set_type_parameter(type_id, key, value);
+                })
+            }
         }
     }
 }
@@ -2832,6 +2859,14 @@ impl CommandBus {
             }
             Command::UpdateTypeKind { id, kind } => {
                 project.replace_type_kind(*id, kind.clone());
+                ValidationResult::Ok
+            }
+            Command::SetTypeParameter {
+                type_id,
+                key,
+                value,
+            } => {
+                project.set_type_parameter(*type_id, key.clone(), value.clone());
                 ValidationResult::Ok
             }
         }
