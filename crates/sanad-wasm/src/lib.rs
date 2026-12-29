@@ -21,6 +21,7 @@ use sanad_core::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
     MaterialId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
+use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
@@ -374,6 +375,11 @@ struct StateDto {
     /// SA-023 derived room values/boundaries.
     rooms: Vec<RoomComputed>,
     room_tags: Vec<RoomTag>,
+    /// SA-030 derived stair/roof/ramp/ceiling values + railing geometry.
+    stairs: Vec<StairComputed>,
+    roofs: Vec<RoofComputed>,
+    ramps: Vec<RampComputed>,
+    ceilings: Vec<CeilingComputed>,
 }
 
 #[derive(Serialize)]
@@ -753,6 +759,10 @@ impl SessionCore {
                     .collect(),
                 wall_footprints: wall_footprints(project),
                 rooms: project.rooms_computed(),
+                stairs: project.stairs_computed(),
+                roofs: project.roofs_computed(),
+                ramps: project.ramps_computed(),
+                ceilings: project.ceilings_computed(),
                 room_tags: project.room_tags().to_vec(),
             },
             takeoff: project_takeoff(project),

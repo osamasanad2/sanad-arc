@@ -34,7 +34,13 @@ export type ElementKind =
   | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
   | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
       limit_offset: number; boundary_location: 'finish_face' | 'centerline' }
-  | { kind: 'room_separator'; level: string; start: Point; end: Point };
+  | { kind: 'room_separator'; level: string; start: Point; end: Point }
+  | { kind: 'stair' | 'ramp'; type_id: string; start: Point; end: Point;
+      base_level: string; top_level: string | null; unconnected_height: number | null }
+  | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
+      shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
+  | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
+      elevation_offset: number };
 export type ElementState = {
   id: string;
   name: string;
@@ -57,7 +63,10 @@ export type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
   | { family: 'door'; width: number; height: number }
-  | { family: 'window'; width: number; height: number; sill_height: number };
+  | { family: 'window'; width: number; height: number; sill_height: number }
+  | { family: 'stair'; width: number; material_id: string | null }
+  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
+  | { family: 'ramp'; width: number; thickness: number; material_id: string | null };
 export type TypeState = { id: string; name: string; kind: TypeKind };
 export type Family = TypeKind['family'];
 export type RefPointState =
@@ -82,6 +91,26 @@ export type RoomComputedState = {
   segments: { element_id: string; length_m: number }[];
 };
 export type RoomTagState = { id: string; room_id: string; position: Point; level: string };
+/** SA-030 core-derived circulation values (UI renders, never computes). */
+export type Point3 = { x: number; y: number; z: number };
+export type StairComputedState = {
+  element_id: string; total_rise_m: number; run_m: number; width_m: number;
+  riser_count: number; riser_height_m: number; tread_count: number;
+  tread_depth_m: number; volume_m3: number; railing_segments: [Point3, Point3][];
+};
+export type RoofComputedState = {
+  element_id: string; shape: 'flat' | 'gable' | 'hip'; pitch_rad: number;
+  footprint_area_m2: number; surface_area_m2: number; perimeter_m: number;
+  ridge_height_m: number; volume_m3: number;
+};
+export type RampComputedState = {
+  element_id: string; total_rise_m: number; run_m: number;
+  sloped_length_m: number; slope_ratio: number; slope_percent: number;
+  width_m: number; surface_area_m2: number; volume_m3: number;
+};
+export type CeilingComputedState = {
+  element_id: string; area_m2: number; perimeter_m: number; volume_m3: number;
+};
 export type ProjectState = {
   initialized: boolean;
   id: string | null;
@@ -95,6 +124,10 @@ export type ProjectState = {
   wall_footprints?: WallFootprintState[];
   rooms?: RoomComputedState[];
   room_tags?: RoomTagState[];
+  stairs?: StairComputedState[];
+  roofs?: RoofComputedState[];
+  ramps?: RampComputedState[];
+  ceilings?: CeilingComputedState[];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -147,7 +180,8 @@ export type CoreResponse = {
 };
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
-  | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag';
+  | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
+  | 'stair' | 'roof' | 'ramp' | 'ceiling';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

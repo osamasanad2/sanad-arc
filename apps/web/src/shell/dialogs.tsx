@@ -330,13 +330,17 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
         density_kg_m3: densityRaw === '' ? null : Number(densityRaw) };
     } else {
       const kindPayload =
-        family === 'wall' || family === 'floor'
+        family === 'wall' || family === 'floor' || family === 'roof' || family === 'ceiling'
           ? { family, thickness: num('thickness'), material_id: null }
           : family === 'column' || family === 'beam'
             ? { family, width: num('width'), depth: num('depth'), material_id: null }
-            : family === 'door'
-              ? { family, width: num('width'), height: num('height') }
-              : { family, width: num('width'), height: num('height'), sill_height: num('sill') };
+            : family === 'stair'
+              ? { family, width: num('width'), material_id: null }
+              : family === 'ramp'
+                ? { family, width: num('width'), thickness: num('thickness'), material_id: null }
+                : family === 'door'
+                  ? { family, width: num('width'), height: num('height') }
+                  : { family, width: num('width'), height: num('height'), sill_height: num('sill') };
       command = { type: 'CreateType', id: crypto.randomUUID(), name, kind: kindPayload };
     }
     const res = execute(command);
@@ -404,17 +408,17 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
           <>
             <Field label={s.family}>
               <select value={family} onChange={(e) => setFamily(e.target.value as Family)} className={inputCls}>
-                {(['wall', 'floor', 'column', 'beam', 'door', 'window'] as Family[]).map((f) => (
+                {(['wall', 'floor', 'column', 'beam', 'door', 'window', 'stair', 'roof', 'ramp', 'ceiling'] as Family[]).map((f) => (
                   <option key={f} value={f}>{t.kinds[f]}</option>
                 ))}
               </select>
             </Field>
-            {(family === 'wall' || family === 'floor') && (
+            {(family === 'wall' || family === 'floor' || family === 'roof' || family === 'ceiling' || family === 'ramp') && (
               <Field label={s.thicknessM}>
                 <input name="thickness" type="number" step="0.01" min="0.01" required defaultValue={0.2} className={inputCls} dir="ltr" />
               </Field>
             )}
-            {(family === 'column' || family === 'beam' || family === 'door' || family === 'window') && (
+            {(family === 'column' || family === 'beam' || family === 'door' || family === 'window' || family === 'stair' || family === 'ramp') && (
               <Field label={s.widthM}>
                 <input name="width" type="number" step="0.01" min="0.01" required defaultValue={0.9} className={inputCls} dir="ltr" />
               </Field>

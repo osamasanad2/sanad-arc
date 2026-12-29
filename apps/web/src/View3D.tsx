@@ -43,13 +43,22 @@ type ElementKind =
   | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
   | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
       limit_offset: number; boundary_location: string }
-  | { kind: 'room_separator'; level: string; start: Point; end: Point };
+  | { kind: 'room_separator'; level: string; start: Point; end: Point }
+  | { kind: 'stair' | 'ramp'; type_id: string; start: Point; end: Point;
+      base_level: string; top_level: string | null; unconnected_height: number | null }
+  | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
+      shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
+  | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
+      elevation_offset: number };
 type ElementState = { id: string; name: string; kind: ElementKind };
 type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
   | { family: 'door'; width: number; height: number }
-  | { family: 'window'; width: number; height: number; sill_height: number };
+  | { family: 'window'; width: number; height: number; sill_height: number }
+  | { family: 'stair'; width: number; material_id: string | null }
+  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
+  | { family: 'ramp'; width: number; thickness: number; material_id: string | null };
 export type View3DState = {
   id: string | null;
   elements: ElementState[];
@@ -59,6 +68,13 @@ export type View3DState = {
     element_id: string; area_m2: number | null; volume_m3: number | null;
     boundary: { outer: Point[]; holes: Point[][] } | null;
   }[];
+  stairs?: {
+    element_id: string; riser_count: number; riser_height_m: number;
+    tread_count: number; tread_depth_m: number; width_m: number;
+    railing_segments: [{ x: number; y: number; z: number },
+                        { x: number; y: number; z: number }][];
+  }[];
+  roofs?: { element_id: string; ridge_height_m: number }[];
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -80,6 +96,11 @@ const MATERIAL_SPECS: Record<string, {
     color: 0x9fd0ee, roughness: 0.08, metalness: 0.1,
     transparent: true, opacity: 0.42,
   },
+  stair: { color: 0xd8c7a8, roughness: 0.85, metalness: 0 },
+  railing: { color: 0x475569, roughness: 0.4, metalness: 0.6 },
+  roof: { color: 0xb4532e, roughness: 0.9, metalness: 0 },
+  ramp: { color: 0xaeb6ad, roughness: 0.95, metalness: 0 },
+  ceiling: { color: 0xf5f5f4, roughness: 0.95, metalness: 0 },
 };
 // Studio backdrop + presentation plinth palette (SA-023 owner pass:
 // compact plinth fitted to the model, no infinite ground/grid).
@@ -925,6 +946,114 @@ function buildModel(model: THREE.Group, state: View3DState, selectedId: string |
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
       model.add(group);
       box(group, el.id, 'beam', selected, length, depth, width, length / 2, -depth / 2, 0);
+    } else if (k.kind === 'stair') {
+      const computed = (state.stairs ?? []).find((c) => c.element_id === el.id);
+      const { baseY } = spanHeight(k.base_level, k.top_level, k.unconnected_height);
+      const group = new THREE.Group();
+      group.position.set(k.start.x, baseY, -k.start.y);
+      group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
+      model.add(group);
+      if (computed) {
+        for (let i = 0; i < computed.tread_count; i++) {
+          const h = (i + 1) * computed.riser_height_m;
+          box(group, el.id, 'stair', selected, computed.tread_depth_m, h, computed.width_m,
+            (i + 0.5) * computed.tread_depth_m, h / 2, 0);
+        }
+        // Railing placeholder from core segments (world -> three.js).
+        for (const [a, b] of computed.railing_segments) {
+          const from = new THREE.Vector3(a.x, a.z, -a.y);
+          const to = new THREE.Vector3(b.x, b.z, -b.y);
+          const len = from.distanceTo(to);
+          if (len < 0.001) continue;
+          const rail = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.025, 0.025, len, 8),
+            material('railing', selected));
+          rail.position.copy(from).add(to).multiplyScalar(0.5);
+          rail.quaternion.setFromUnitVectors(
+            new THREE.Vector3(0, 1, 0), to.clone().sub(from).normalize());
+          rail.castShadow = true;
+          rail.userData.elementId = el.id;
+          model.add(rail);
+        }
+      }
+    } else if (k.kind === 'ramp') {
+      const type = typeById(k.type_id);
+      const width = type && 'width' in type.kind ? type.kind.width : 1.2;
+      const thickness = type && 'thickness' in type.kind ? type.kind.thickness : 0.15;
+      const { baseY, height } = spanHeight(k.base_level, k.top_level, k.unconnected_height);
+      const run = Math.hypot(k.end.x - k.start.x, k.end.y - k.start.y);
+      const group = new THREE.Group();
+      group.position.set(k.start.x, baseY, -k.start.y);
+      group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
+      model.add(group);
+      const sloped = Math.hypot(run, height);
+      const slab = new THREE.Mesh(
+        new THREE.BoxGeometry(sloped, thickness, width), material('ramp', selected));
+      slab.position.set(run / 2, height / 2 - thickness / 2, 0);
+      slab.rotation.z = Math.atan2(height, run);
+      slab.castShadow = true;
+      slab.receiveShadow = true;
+      slab.userData.elementId = el.id;
+      group.add(slab);
+    } else if (k.kind === 'roof' || k.kind === 'ceiling') {
+      const type = typeById(k.type_id);
+      const thickness = type && 'thickness' in type.kind ? type.kind.thickness : 0.2;
+      if (k.boundary.length < 3) continue;
+      const baseY = elevation(k.level) + k.elevation_offset;
+      if (k.kind === 'ceiling' || k.shape === 'flat') {
+        const shape = new THREE.Shape();
+        k.boundary.forEach((p, i) => (i === 0 ? shape.moveTo(p.x, p.y) : shape.lineTo(p.x, p.y)));
+        shape.closePath();
+        const geometry = new THREE.ExtrudeGeometry(shape, {
+          depth: thickness, bevelEnabled: false,
+        });
+        const mesh = new THREE.Mesh(geometry, material(k.kind, selected));
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.y = k.kind === 'ceiling' ? baseY - thickness : baseY;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
+      } else {
+        // Gable/hip prism over the footprint bounding box; ridge
+        // height from the core, hip ridge shortened by half the
+        // short span at each end.
+        const xs = k.boundary.map((p) => p.x);
+        const ys = k.boundary.map((p) => p.y);
+        const minX = Math.min(...xs); const maxX = Math.max(...xs);
+        const minY = Math.min(...ys); const maxY = Math.max(...ys);
+        const ridge = (state.roofs ?? []).find((r) => r.element_id === el.id)
+          ?.ridge_height_m ?? 1;
+        const dx = maxX - minX;
+        const dy = maxY - minY;
+        const inset = k.shape === 'hip' ? Math.min(dx, dy) / 2 : 0;
+        // Corners in plan (x, y-plan) + ridge ends; three.js z = -y.
+        const v = (x: number, y: number, z: number) => [x, baseY + z, -y];
+        const A = v(minX, minY, 0); const B = v(maxX, minY, 0);
+        const C = v(maxX, maxY, 0); const D = v(minX, maxY, 0);
+        const longX = dx >= dy;
+        const R1 = longX ? v(minX + inset, (minY + maxY) / 2, ridge)
+          : v((minX + maxX) / 2, minY + inset, ridge);
+        const R2 = longX ? v(maxX - inset, (minY + maxY) / 2, ridge)
+          : v((minX + maxX) / 2, maxY - inset, ridge);
+        const tris = longX
+          ? [A, B, R2, A, R2, R1, C, D, R1, C, R1, R2, B, C, R2, D, A, R1,
+             A, D, C, A, C, B]
+          : [B, C, R2, B, R2, R1, D, A, R1, D, R1, R2, C, D, R2, A, B, R1,
+             A, D, C, A, C, B];
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position',
+          new THREE.Float32BufferAttribute(tris.flat(), 3));
+        geometry.computeVertexNormals();
+        const mat = material('roof', selected);
+        mat.side = THREE.DoubleSide;
+        mat.flatShading = true;
+        const mesh = new THREE.Mesh(geometry, mat);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
+      }
     }
     // door/window render inside their host wall decomposition; generic: none.
   }

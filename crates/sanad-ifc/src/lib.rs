@@ -39,7 +39,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sanad_core::bim::{polygon_signed_area, ElementKind, ParameterValue, Parameters, TypeKind};
+use sanad_core::bim::{
+    polygon_signed_area, ElementKind, ParameterValue, Parameters, RoofShape, TypeKind,
+};
 use sanad_core::model::{Element, Project};
 use uuid::Uuid;
 
@@ -604,13 +606,28 @@ impl Writer {
                     "IFCWINDOWTYPE",
                     format!("{head},$,$,.WINDOW.,.SINGLE_PANEL.,.T.,$"),
                 ),
+                TypeKind::Stair { .. } => {
+                    self.add("IFCSTAIRTYPE", format!("{head},$,$,.STRAIGHT_RUN_STAIR."))
+                }
+                TypeKind::Roof { .. } => {
+                    self.add("IFCROOFTYPE", format!("{head},$,$,.NOTDEFINED."))
+                }
+                TypeKind::Ramp { .. } => {
+                    self.add("IFCRAMPTYPE", format!("{head},$,$,.STRAIGHT_RUN_RAMP."))
+                }
+                TypeKind::Ceiling { .. } => {
+                    self.add("IFCCOVERINGTYPE", format!("{head},$,$,.CEILING."))
+                }
             };
             type_entities.insert(element_type.id.value().to_string(), entity);
 
             if let Some(material_id) = element_type.kind.material_id() {
                 if let Some(&material) = material_entities.get(&material_id.value().to_string()) {
                     let relating = match &element_type.kind {
-                        TypeKind::Wall { thickness, .. } | TypeKind::Floor { thickness, .. } => {
+                        TypeKind::Wall { thickness, .. }
+                        | TypeKind::Floor { thickness, .. }
+                        | TypeKind::Roof { thickness, .. }
+                        | TypeKind::Ceiling { thickness, .. } => {
                             let layer = self.add(
                                 "IFCMATERIALLAYER",
                                 format!(
@@ -1041,6 +1058,289 @@ impl Writer {
                     ],
                 );
                 self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                (entity, key)
+            }
+
+            ElementKind::Stair {
+                start,
+                end,
+                base_level,
+                ..
+            } => {
+                // SA-030: stepped profile extruded across the width.
+                let key = storey_key_for(Some(*base_level));
+                let storey = &storeys[&key];
+                let c = project
+                    .stairs_computed()
+                    .into_iter()
+                    .find(|c| c.element_id == element.id());
+                let (run, rise, width) =
+                    c.as_ref().map_or((start.distance_to(end), 0.0, 1.0), |c| {
+                        (c.run_m, c.total_rise_m, c.width_m)
+                    });
+                let dir = (
+                    (end.x.value() - start.x.value()) / run,
+                    (end.y.value() - start.y.value()) / run,
+                    0.0,
+                );
+                let placement = self.placement(
+                    Some(storey.placement),
+                    (start.x.value(), start.y.value(), 0.0),
+                    Some(dir),
+                );
+                let mut points = vec![(0.0, 0.0), (run, 0.0)];
+                if let Some(c) = &c {
+                    for i in (0..c.tread_count).rev() {
+                        points.push((
+                            (i + 1) as f64 * c.tread_depth_m,
+                            (i + 1) as f64 * c.riser_height_m,
+                        ));
+                        points.push((
+                            i as f64 * c.tread_depth_m,
+                            (i + 1) as f64 * c.riser_height_m,
+                        ));
+                    }
+                }
+                let profile = self.poly_profile(&points);
+                let pos = self.axis3(
+                    (0.0, width / 2.0, 0.0),
+                    Some((0.0, -1.0, 0.0)),
+                    Some((1.0, 0.0, 0.0)),
+                );
+                let shape = self.body_shape(profile, pos, width);
+                let entity = self.add(
+                    "IFCSTAIR",
+                    format!("{head},#{placement},#{shape},$,.STRAIGHT_RUN_STAIR."),
+                );
+                if let Some(c) = &c {
+                    let qto = self.quantities(
+                        id,
+                        "Qto_StairFlightBaseQuantities",
+                        &[
+                            ("Length", "length", c.run_m),
+                            ("Width", "length", c.width_m),
+                            ("Height", "length", c.total_rise_m),
+                            ("GrossVolume", "volume", c.volume_m3),
+                            ("NetVolume", "volume", c.volume_m3),
+                        ],
+                    );
+                    self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                }
+                let _ = rise;
+                (entity, key)
+            }
+            ElementKind::Roof {
+                type_id,
+                level,
+                boundary,
+                shape: roof_shape,
+                elevation_offset,
+                ..
+            } => {
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let thickness = match project.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Roof { thickness, .. }) => thickness.value(),
+                    _ => 0.0,
+                };
+                let c = project
+                    .roofs_computed()
+                    .into_iter()
+                    .find(|c| c.element_id == element.id());
+                let predefined = match roof_shape {
+                    RoofShape::Flat => ".FLAT_ROOF.",
+                    RoofShape::Gable => ".GABLE_ROOF.",
+                    RoofShape::Hip => ".HIP_ROOF.",
+                };
+                let (placement, shape) = if matches!(roof_shape, RoofShape::Flat) {
+                    let placement = self.placement(
+                        Some(storey.placement),
+                        (0.0, 0.0, elevation_offset.value()),
+                        None,
+                    );
+                    let mut points: Vec<(f64, f64)> = boundary
+                        .iter()
+                        .map(|p| (p.x.value(), p.y.value()))
+                        .collect();
+                    if polygon_signed_area(boundary) < 0.0 {
+                        points.reverse();
+                    }
+                    let profile = self.poly_profile(&points);
+                    let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                    (placement, self.body_shape(profile, pos, thickness))
+                } else {
+                    // Gable/hip: triangular prism over the footprint
+                    // bounding box, ridge along the longer span (hip
+                    // end facets are not trimmed in IFC v1).
+                    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                        (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                    for p in boundary {
+                        min_x = min_x.min(p.x.value());
+                        max_x = max_x.max(p.x.value());
+                        min_y = min_y.min(p.y.value());
+                        max_y = max_y.max(p.y.value());
+                    }
+                    let (dx, dy) = (max_x - min_x, max_y - min_y);
+                    let ridge = c.as_ref().map_or(0.0, |c| c.ridge_height_m);
+                    if dx >= dy {
+                        let placement = self.placement(
+                            Some(storey.placement),
+                            (min_x, min_y, elevation_offset.value()),
+                            Some((1.0, 0.0, 0.0)),
+                        );
+                        let profile =
+                            self.poly_profile(&[(0.0, 0.0), (dy, 0.0), (dy / 2.0, ridge)]);
+                        let pos = self.axis3(
+                            (0.0, 0.0, 0.0),
+                            Some((1.0, 0.0, 0.0)),
+                            Some((0.0, 1.0, 0.0)),
+                        );
+                        (placement, self.body_shape(profile, pos, dx))
+                    } else {
+                        let placement = self.placement(
+                            Some(storey.placement),
+                            (min_x, min_y, elevation_offset.value()),
+                            Some((0.0, 1.0, 0.0)),
+                        );
+                        let profile =
+                            self.poly_profile(&[(0.0, 0.0), (dx, 0.0), (dx / 2.0, ridge)]);
+                        let pos = self.axis3(
+                            (0.0, 0.0, 0.0),
+                            Some((0.0, 1.0, 0.0)),
+                            Some((1.0, 0.0, 0.0)),
+                        );
+                        (placement, self.body_shape(profile, pos, dy))
+                    }
+                };
+                let entity = self.add(
+                    "IFCROOF",
+                    format!("{head},#{placement},#{shape},$,{predefined}"),
+                );
+                if let Some(c) = &c {
+                    let qto = self.quantities(
+                        id,
+                        "Qto_RoofBaseQuantities",
+                        &[
+                            ("GrossArea", "area", c.surface_area_m2),
+                            ("NetArea", "area", c.surface_area_m2),
+                            ("GrossVolume", "volume", c.volume_m3),
+                            ("NetVolume", "volume", c.volume_m3),
+                        ],
+                    );
+                    self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                }
+                (entity, key)
+            }
+            ElementKind::Ramp {
+                type_id,
+                start,
+                end,
+                base_level,
+                ..
+            } => {
+                let key = storey_key_for(Some(*base_level));
+                let storey = &storeys[&key];
+                let thickness = match project.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Ramp { thickness, .. }) => thickness.value(),
+                    _ => 0.0,
+                };
+                let c = project
+                    .ramps_computed()
+                    .into_iter()
+                    .find(|c| c.element_id == element.id());
+                let (run, rise, width) =
+                    c.as_ref().map_or((start.distance_to(end), 0.0, 1.0), |c| {
+                        (c.run_m, c.total_rise_m, c.width_m)
+                    });
+                let dir = (
+                    (end.x.value() - start.x.value()) / run,
+                    (end.y.value() - start.y.value()) / run,
+                    0.0,
+                );
+                let placement = self.placement(
+                    Some(storey.placement),
+                    (start.x.value(), start.y.value(), 0.0),
+                    Some(dir),
+                );
+                let drop = thickness * (run * run + rise * rise).sqrt() / run.max(1e-9);
+                let profile =
+                    self.poly_profile(&[(0.0, -drop), (run, rise - drop), (run, rise), (0.0, 0.0)]);
+                let pos = self.axis3(
+                    (0.0, width / 2.0, 0.0),
+                    Some((0.0, -1.0, 0.0)),
+                    Some((1.0, 0.0, 0.0)),
+                );
+                let shape = self.body_shape(profile, pos, width);
+                let entity = self.add(
+                    "IFCRAMP",
+                    format!("{head},#{placement},#{shape},$,.STRAIGHT_RUN_RAMP."),
+                );
+                if let Some(c) = &c {
+                    let qto = self.quantities(
+                        id,
+                        "Qto_RampFlightBaseQuantities",
+                        &[
+                            ("Length", "length", c.sloped_length_m),
+                            ("Width", "length", c.width_m),
+                            ("GrossArea", "area", c.surface_area_m2),
+                            ("NetArea", "area", c.surface_area_m2),
+                            ("GrossVolume", "volume", c.volume_m3),
+                            ("NetVolume", "volume", c.volume_m3),
+                        ],
+                    );
+                    self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                }
+                (entity, key)
+            }
+            ElementKind::Ceiling {
+                type_id,
+                level,
+                boundary,
+                elevation_offset,
+            } => {
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let thickness = match project.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Ceiling { thickness, .. }) => thickness.value(),
+                    _ => 0.0,
+                };
+                // Ceiling top at level + offset, hanging below.
+                let placement = self.placement(
+                    Some(storey.placement),
+                    (0.0, 0.0, elevation_offset.value() - thickness),
+                    None,
+                );
+                let mut points: Vec<(f64, f64)> = boundary
+                    .iter()
+                    .map(|p| (p.x.value(), p.y.value()))
+                    .collect();
+                if polygon_signed_area(boundary) < 0.0 {
+                    points.reverse();
+                }
+                let profile = self.poly_profile(&points);
+                let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                let shape = self.body_shape(profile, pos, thickness);
+                let entity = self.add(
+                    "IFCCOVERING",
+                    format!("{head},#{placement},#{shape},$,.CEILING."),
+                );
+                if let Some(c) = project
+                    .ceilings_computed()
+                    .into_iter()
+                    .find(|c| c.element_id == element.id())
+                {
+                    let qto = self.quantities(
+                        id,
+                        "Qto_CoveringBaseQuantities",
+                        &[
+                            ("GrossArea", "area", c.area_m2),
+                            ("NetArea", "area", c.area_m2),
+                            ("GrossVolume", "volume", c.volume_m3),
+                            ("NetVolume", "volume", c.volume_m3),
+                        ],
+                    );
+                    self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                }
                 (entity, key)
             }
             ElementKind::RoomSeparator { level, .. } => {
@@ -1651,5 +1951,150 @@ mod tests {
         assert_eq!(step_real(0.2), "0.2");
         assert_eq!(step_real(1e-5), "0.00001");
         assert_eq!(step_real(1e21), "1000000000000000000000.");
+    }
+
+    #[test]
+    fn circulation_export_entities() {
+        // SA-030: stair/roof/ramp/ceiling export as their IFC classes.
+        let mut project = Project::empty();
+        let mut apply = |command: Command| {
+            assert_eq!(
+                CommandBus::apply(&command, &mut project),
+                ValidationResult::Ok,
+                "{command:?}"
+            );
+        };
+        apply(Command::CreateProject {
+            id: uuid(1),
+            name: "P".into(),
+        });
+        apply(Command::CreateLevel {
+            id: LevelId::new(uuid(10)),
+            name: "L0".into(),
+            elevation: len(0.0),
+        });
+        apply(Command::CreateLevel {
+            id: LevelId::new(uuid(11)),
+            name: "L1".into(),
+            elevation: len(3.0),
+        });
+        for (n, name, kind) in [
+            (
+                40,
+                "Stair",
+                TypeKind::Stair {
+                    width: len(1.0),
+                    material_id: None,
+                },
+            ),
+            (
+                41,
+                "Roof",
+                TypeKind::Roof {
+                    thickness: len(0.2),
+                    material_id: None,
+                },
+            ),
+            (
+                42,
+                "Ramp",
+                TypeKind::Ramp {
+                    width: len(1.2),
+                    thickness: len(0.15),
+                    material_id: None,
+                },
+            ),
+            (
+                43,
+                "Ceiling",
+                TypeKind::Ceiling {
+                    thickness: len(0.05),
+                    material_id: None,
+                },
+            ),
+        ] {
+            apply(Command::CreateType {
+                id: TypeId::new(uuid(n)),
+                name: name.into(),
+                kind,
+                parameters: Parameters::new(),
+            });
+        }
+        let rect = vec![pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 6.0), pt(0.0, 6.0)];
+        for (n, name, kind) in [
+            (
+                100,
+                "Stair",
+                ElementKind::Stair {
+                    type_id: TypeId::new(uuid(40)),
+                    start: pt(0.0, 0.0),
+                    end: pt(5.1, 0.0),
+                    base_level: LevelId::new(uuid(10)),
+                    top_level: Some(LevelId::new(uuid(11))),
+                    unconnected_height: None,
+                },
+            ),
+            (
+                101,
+                "Roof",
+                ElementKind::Roof {
+                    type_id: TypeId::new(uuid(41)),
+                    level: LevelId::new(uuid(11)),
+                    boundary: rect.clone(),
+                    shape: RoofShape::Gable,
+                    pitch: Quantity::<Angle>::try_new(0.5f64.atan()).unwrap(),
+                    elevation_offset: len(0.0),
+                },
+            ),
+            (
+                102,
+                "Ramp",
+                ElementKind::Ramp {
+                    type_id: TypeId::new(uuid(42)),
+                    start: pt(0.0, 2.0),
+                    end: pt(12.0, 2.0),
+                    base_level: LevelId::new(uuid(10)),
+                    top_level: Some(LevelId::new(uuid(11))),
+                    unconnected_height: None,
+                },
+            ),
+            (
+                103,
+                "Ceiling",
+                ElementKind::Ceiling {
+                    type_id: TypeId::new(uuid(43)),
+                    level: LevelId::new(uuid(11)),
+                    boundary: rect,
+                    elevation_offset: len(-0.3),
+                },
+            ),
+        ] {
+            apply(Command::AddBimElement {
+                id: ElementId::new(uuid(n)),
+                name: name.into(),
+                kind,
+                parameters: Parameters::new(),
+            });
+        }
+        let ifc = export_ifc(&project).unwrap();
+        for needle in [
+            "IFCSTAIR(",
+            ".STRAIGHT_RUN_STAIR.",
+            "IFCROOF(",
+            ".GABLE_ROOF.",
+            "IFCRAMP(",
+            ".STRAIGHT_RUN_RAMP.",
+            "IFCCOVERING(",
+            ".CEILING.",
+            "IFCSTAIRTYPE(",
+            "IFCROOFTYPE(",
+            "IFCRAMPTYPE(",
+            "IFCCOVERINGTYPE(",
+            "Qto_StairFlightBaseQuantities",
+            "Qto_RoofBaseQuantities",
+        ] {
+            assert!(ifc.contains(needle), "missing {needle}");
+        }
+        assert_structurally_valid(&ifc);
     }
 }
