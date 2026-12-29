@@ -75,7 +75,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
   return (
     <div className="shrink-0 border-b border-slate-300 bg-slate-50">
       <div className="flex items-end gap-0.5 overflow-x-auto px-2 pt-1" role="tablist">
-        {RIBBON.map((t) => (
+        {RIBBON.filter((t) => !['file', 'edit', 'view'].includes(t.id)).map((t) => (
           <button
             key={t.id}
             type="button"

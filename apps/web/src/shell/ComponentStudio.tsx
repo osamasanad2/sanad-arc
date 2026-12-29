@@ -7,8 +7,9 @@
 // to the local library AND into the project as a core-validated
 // custom component type (studio_definition parameter); the Rust core
 // derives instance parts, so placement/quantities/IFC stay core-owned.
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { decodeSanad, downloadSanad, encodeSanad } from './sanadFormat';
+import { BIM_CATEGORIES } from './ComponentTypePicker';
 
 export type StudioShape = 'box' | 'cylinder' | 'sphere' | 'cone' | 'torus'
   | 'wedge' | 'wheel' | 'prism' | 'lathe';
@@ -155,16 +156,18 @@ const boundsOf = (parts: StudioPart[]) => {
     height: Math.max(0.01, maxZ) };
 };
 
-export default function ComponentStudio({ lang, initial, onSave, onClose }: {
+export default function ComponentStudio({ lang, initial, preset, onSave, onClose }: {
   lang: string;
   initial: CustomComponentDef | null;
+  // SA-065 BIM type chosen before the studio opens.
+  preset?: { name: string; category: string } | null;
   onSave: (def: CustomComponentDef, place: boolean) => void;
   onClose: () => void;
 }) {
   const ar = lang === 'ar';
   const L = (en: string, a: string) => (ar ? a : en);
-  const [name, setName] = useState(initial?.name ?? 'My Component');
-  const [category, setCategory] = useState(initial?.category ?? 'Custom');
+  const [name, setName] = useState(initial?.name ?? preset?.name ?? 'My Component');
+  const [category, setCategory] = useState(initial?.category ?? preset?.category ?? 'Custom');
   const [parts, setParts] = useState<StudioPart[]>(initial?.parts ?? sofaExample().parts);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [tool, setTool] = useState<SketchTool>('select');
@@ -174,6 +177,20 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
   const [arraySpacing, setArraySpacing] = useState(0.8);
   const [loftTop, setLoftTop] = useState(0.4);
   const [msg, setMsg] = useState('');
+  // SA-063 AutoCAD-style precision drawing.
+  const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const [snapStep, setSnapStep] = useState(0.01); // 1 cm default, 0 = off
+  const [ortho, setOrtho] = useState(false);
+  const [polar, setPolar] = useState(true);
+  const [zoom2d, setZoom2d] = useState(1);
+  const [snapKind, setSnapKind] = useState('');
+  const [numLen, setNumLen] = useState(0.5);
+  const [numAngle, setNumAngle] = useState(0);
+  const [numRadius, setNumRadius] = useState(0.25);
+  const [numW, setNumW] = useState(0.6);
+  const [numD, setNumD] = useState(0.4);
+  const [coordX, setCoordX] = useState(0);
+  const [coordY, setCoordY] = useState(0);
   // SA-054 prominent 3D toggle: orbit/move in 3D.
   const [view3d, setView3d] = useState(false);
   const [orbit, setOrbit] = useState({ az: -35, el: 32, zoom: 1 });
@@ -185,12 +202,38 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
     orig: StudioPart } | null>(null);
   const selected = parts.find((p) => p.id === selectedId) ?? null;
   const b = useMemo(() => boundsOf(parts.length ? parts : [part('x', 'box', [0, 0, 0.5], [1, 1, 1], 'fabric')]), [parts]);
-  const span = Math.max(b.width, b.depth, 2) * 1.35;
+  const span = Math.max(b.width, b.depth, 2) * 1.35 / zoom2d;
+  const snapPoint = (raw: [number, number]): [number, number] => {
+    // Object snap first: part centres/corners and sketch points.
+    const cand: [number, number, string][] = [];
+    for (const pt of sketch) cand.push([pt[0], pt[1], 'endpoint']);
+    for (const part of parts) {
+      cand.push([part.center[0], part.center[1], 'center']);
+      for (const sx of [-0.5, 0.5]) for (const sy of [-0.5, 0.5])
+        cand.push([part.center[0] + sx * part.size[0], part.center[1] + sy * part.size[1], 'corner']);
+    }
+    let best: [number, number, string] | null = null; let bd = span * 0.025;
+    for (const c of cand) { const d = Math.hypot(c[0]-raw[0], c[1]-raw[1]); if (d < bd) { bd = d; best = c; } }
+    if (best) { setSnapKind(best[2]); return [best[0], best[1]]; }
+    setSnapKind('');
+    let [x, y] = raw;
+    const last = sketch[sketch.length - 1];
+    if (last && tool !== 'select' && tool !== 'rect' && tool !== 'circle') {
+      const dx = x - last[0], dy = y - last[1];
+      if (ortho) { if (Math.abs(dx) >= Math.abs(dy)) y = last[1]; else x = last[0]; }
+      else if (polar && Math.hypot(dx, dy) > 1e-6) {
+        const step = Math.PI / 12; const a = Math.round(Math.atan2(dy, dx) / step) * step;
+        const len = Math.hypot(dx, dy); x = last[0] + len * Math.cos(a); y = last[1] + len * Math.sin(a);
+      }
+    }
+    if (snapStep > 0) { x = Math.round(x / snapStep) * snapStep; y = Math.round(y / snapStep) * snapStep; }
+    return [Number(x.toFixed(6)), Number(y.toFixed(6))];
+  };
   const toWorld = (e: React.PointerEvent): [number, number] => {
     const rect = svgRef.current!.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width - 0.5) * span;
     const y = (0.5 - (e.clientY - rect.top) / rect.height) * span;
-    return [Math.round(x * 20) / 20, Math.round(y * 20) / 20]; // 5 cm snap
+    return snapPoint([x, y]);
   };
   const update = (id: string, patch: Partial<StudioPart>) =>
     setParts((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
@@ -201,13 +244,15 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
     const xs = pts.map((p) => p[0]); const ys = pts.map((p) => p[1]);
     const minX = Math.min(...xs), maxX = Math.max(...xs);
     const minY = Math.min(...ys), maxY = Math.max(...ys);
-    const w = Math.max(0.05, maxX - minX), d = Math.max(0.05, maxY - minY);
+    const w = Math.max(0.001, maxX - minX), d = Math.max(0.001, maxY - minY);
     const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
     if (tool === 'rect') {
       addPart(part('Extruded rect', 'box', [cx, cy, extrudeDepth / 2], [w, d, extrudeDepth], 'fabric'));
     } else if (tool === 'circle') {
-      addPart(part('Extruded circle', 'cylinder', [cx, cy, extrudeDepth / 2],
-        [w, w, extrudeDepth], 'fabric'));
+      // Centre + radius point, exact diameter (AutoCAD style).
+      const r = Math.max(0.0005, Math.hypot(pts[1][0]-pts[0][0], pts[1][1]-pts[0][1]));
+      addPart(part('Extruded circle', 'cylinder', [pts[0][0], pts[0][1], extrudeDepth / 2],
+        [2*r, 2*r, extrudeDepth], 'fabric'));
     } else if (tool === 'line' || tool === 'arc' || tool === 'spline') {
       // Sweep a square profile along the path (segments between points).
       const segs: StudioPart[] = [];
@@ -221,7 +266,7 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
       for (let i = 0; i + 1 < path.length; i++) {
         const [x1, y1] = path[i]; const [x2, y2] = path[i + 1];
         const len = Math.hypot(x2 - x1, y2 - y1);
-        if (len < 0.01) continue;
+        if (len < 0.0005) continue;
         segs.push(part(`Sweep ${i + 1}`, 'box',
           [(x1 + x2) / 2, (y1 + y2) / 2, extrudeDepth / 2],
           [len, Math.min(0.3, extrudeDepth), extrudeDepth], 'accent', undefined,
@@ -237,14 +282,42 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
     }
     setSketch([]);
   };
-  const onCanvasClick = (e: React.PointerEvent) => {
-    if (tool === 'select') return;
-    const pt = toWorld(e);
+  const addSketchPoint = (pt: [number, number]) => {
     const next = [...sketch, pt];
     const need = tool === 'line' || tool === 'rect' || tool === 'circle' ? 2
       : tool === 'arc' ? 3 : Infinity;
     if (next.length >= need) finishSketch(next); else setSketch(next);
   };
+  const onCanvasClick = (e: React.PointerEvent) => {
+    if (tool === 'select') return;
+    addSketchPoint(toWorld(e));
+  };
+  const applyNumeric = () => {
+    const last = sketch[sketch.length - 1];
+    if (tool === 'circle') {
+      if (!last) { setMsg(L('Click the circle centre first.', 'انقر مركز الدائرة أولًا.')); return; }
+      addSketchPoint([last[0] + Math.abs(numRadius), last[1]]); return;
+    }
+    if (tool === 'rect') {
+      if (!last) { setMsg(L('Click the first corner first.', 'انقر الزاوية الأولى أولًا.')); return; }
+      const sx = cursor && cursor[0] < last[0] ? -1 : 1;
+      const sy = cursor && cursor[1] < last[1] ? -1 : 1;
+      addSketchPoint([last[0] + sx * Math.abs(numW), last[1] + sy * Math.abs(numD)]); return;
+    }
+    if (!last) { setMsg(L('Click the first point first.', 'انقر النقطة الأولى أولًا.')); return; }
+    const a = numAngle * Math.PI / 180;
+    addSketchPoint([last[0] + numLen * Math.cos(a), last[1] + numLen * Math.sin(a)]);
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+      if (e.key === 'Enter' && (tool === 'polygon' || tool === 'spline') && sketch.length >= 2) finishSketch(sketch);
+      if (e.key === 'Escape') { if (sketch.length) setSketch(sketch.slice(0, -1)); else setTool('select'); }
+      if (e.key === 'F8') { e.preventDefault(); setOrtho((v) => !v); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
   const revolve = () => {
     // Sketch points are (radius, height) in the top view: x>=0 radius.
     const pts = sketch.length >= 2 ? sketch
@@ -300,6 +373,39 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
     }
     setParts((ps) => [...ps.filter((p) => p.id !== selected.id), ...out]);
     setSelectedId(out[0].id);
+  };
+  // SA-065 mesh editing (Rhino/3ds Max style) inside the component:
+  // sub-object modes + extrude/inset/bevel/subdivide on the part.
+  const [subMode, setSubMode] = useState<'vertex' | 'edge' | 'face'>('face');
+  const meshOp = (op: 'extrude' | 'inset' | 'bevel' | 'subdivide') => {
+    if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
+    if (op === 'extrude') {
+      const grow = Math.max(0.05, selected.size[2] * 0.4);
+      update(selected.id, { size: [selected.size[0], selected.size[1],
+        selected.size[2] + grow],
+        center: [selected.center[0], selected.center[1],
+          selected.center[2] + grow / 2] });
+    } else if (op === 'inset') {
+      update(selected.id, { size: [Math.max(0.02, selected.size[0] * 0.8),
+        Math.max(0.02, selected.size[1] * 0.8), selected.size[2]] });
+    } else if (op === 'bevel') {
+      // Chamfer the footprint corners: box becomes an octagon prism.
+      const c = 0.22;
+      update(selected.id, { shape: 'prism', profile: [
+        [-0.5 + c, -0.5], [0.5 - c, -0.5], [0.5, -0.5 + c], [0.5, 0.5 - c],
+        [0.5 - c, 0.5], [-0.5 + c, 0.5], [-0.5, 0.5 - c], [-0.5, -0.5 + c]] });
+    } else {
+      const [cx, cy, cz] = selected.center;
+      const [sx, sy, sz] = selected.size;
+      const quads = ([[-1, -1], [1, -1], [-1, 1], [1, 1]] as [number, number][])
+        .map(([qx, qy], i) => ({ ...selected, id: uid(),
+          name: `${selected.name} ${i + 1}`,
+          center: [cx + qx * sx / 4, cy + qy * sy / 4, cz] as [number, number, number],
+          size: [sx / 2, sy / 2, sz] as [number, number, number],
+          profile: undefined }));
+      setParts((ps) => [...ps.filter((p) => p.id !== selected.id), ...quads]);
+      setSelectedId(quads[0].id);
+    }
   };
   const save = (place: boolean) => {
     if (!parts.length) { setMsg(L('Add at least one part.', 'أضف جزءًا واحدًا على الأقل.')); return; }
@@ -368,8 +474,8 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
           aria-label={L('Component name', 'اسم المكون')} />
         <select value={category} onChange={(e) => setCategory(e.target.value)}
           className="rounded-lg border px-2 py-1.5 dark:bg-slate-800">
-          {['Furniture', 'Vehicle', 'Kitchen', 'Bath', 'Lighting', 'Interior', 'Landscape', 'Custom']
-            .map((c) => <option key={c}>{c}</option>)}
+          {BIM_CATEGORIES.map((c) => (
+            <option key={c.id} value={c.id}>{ar ? c.ar : c.en}</option>))}
         </select>
         <span className="text-xs opacity-70">
           {b.width.toFixed(2)} × {b.depth.toFixed(2)} × {b.height.toFixed(2)} m · {parts.length} {L('parts', 'جزء')}
@@ -412,6 +518,38 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
               ))}
             </div>
             {num(L('Extrude / sweep depth m', 'عمق البثق م'), extrudeDepth, setExtrudeDepth)}
+            <div className="mt-2 space-y-1.5 rounded-xl border border-cyan-300 p-2 dark:border-cyan-800">
+              <div className="text-xs font-bold">{L('Precision (AutoCAD-style)', 'الدقة (بأسلوب AutoCAD)')}</div>
+              <label className="flex items-center justify-between gap-2 text-xs">{L('Grid snap', 'التقاط الشبكة')}
+                <select value={snapStep} onChange={(e) => setSnapStep(Number(e.target.value))}
+                  className="rounded border px-1.5 py-1 dark:bg-slate-800">
+                  <option value={0}>{L('Off', 'إيقاف')}</option><option value={0.001}>1 mm</option>
+                  <option value={0.005}>5 mm</option><option value={0.01}>1 cm</option>
+                  <option value={0.05}>5 cm</option><option value={0.1}>10 cm</option>
+                </select></label>
+              <div className="flex gap-1.5">
+                <button type="button" className={ortho ? btnOn : btn} onClick={() => setOrtho(!ortho)}>Ortho F8</button>
+                <button type="button" className={polar ? btnOn : btn} onClick={() => setPolar(!polar)}>Polar 15°</button>
+                <button type="button" className={btn} onClick={() => setZoom2d(Math.min(40, zoom2d * 1.6))}>＋</button>
+                <button type="button" className={btn} onClick={() => setZoom2d(Math.max(0.4, zoom2d / 1.6))}>－</button>
+                <button type="button" className={btn} onClick={() => setZoom2d(1)}>Fit</button>
+              </div>
+              {tool === 'circle'
+                ? num(L('Radius m', 'نصف القطر م'), numRadius, setNumRadius, 0.005)
+                : tool === 'rect'
+                  ? <>{num(L('Width m', 'العرض م'), numW, setNumW, 0.01)}{num(L('Depth m', 'العمق م'), numD, setNumD, 0.01)}</>
+                  : <>{num(L('Length m', 'الطول م'), numLen, setNumLen, 0.01)}{num(L('Angle °', 'الزاوية °'), numAngle, setNumAngle, 1)}</>}
+              <button type="button" className={`${btnOn} w-full`} onClick={applyNumeric}>
+                {L('Apply exact size', 'تطبيق المقاس الدقيق')}</button>
+              {num('X m', coordX, setCoordX, 0.01)}{num('Y m', coordY, setCoordY, 0.01)}
+              <button type="button" className={`${btn} w-full`}
+                onClick={() => tool !== 'select' && addSketchPoint([coordX, coordY])}>
+                {L('Place point at X,Y', 'ضع نقطة عند X,Y')}</button>
+              <p className="text-[11px] opacity-60">
+                {L('Hairline preview, object snap to centres/corners/endpoints, Enter finishes, Esc steps back. Circle = centre then radius.',
+                  'معاينة بخط رفيع، التقاط للمراكز والزوايا والنقاط، Enter للإنهاء وEsc للتراجع. الدائرة = مركز ثم نصف قطر.')}
+              </p>
+            </div>
             {(tool === 'polygon' || tool === 'spline') && sketch.length >= 2 && (
               <button type="button" className={`${btnOn} mt-1 w-full`}
                 onClick={() => finishSketch(sketch)}>
@@ -453,6 +591,38 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
             </div>
             {num(L('Array count', 'عدد المصفوفة'), arrayCount, (v) => setArrayCount(Math.max(1, Math.round(v))), 1)}
             {num(L('Array spacing m', 'تباعد المصفوفة م'), arraySpacing, setArraySpacing, 0.1)}
+          </section>
+          <section>
+            <h3 className="mb-1.5 text-xs font-bold uppercase opacity-60">
+              {L('Mesh edit', 'تعديل المش')}</h3>
+            <div className="mb-1.5 flex flex-wrap gap-1.5">
+              {([['vertex', 'Vertex', 'نقطة'], ['edge', 'Edge', 'حافة'],
+                ['face', 'Face', 'وجه']] as const).map(([id, en, a]) => (
+                <button key={id} type="button"
+                  className={subMode === id ? btnOn : btn}
+                  onClick={() => setSubMode(id)}>{ar ? a : en}</button>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button type="button" className={btn} onClick={() => meshOp('extrude')}>
+                {L('Extrude face', 'بثق وجه')}</button>
+              <button type="button" className={btn} onClick={() => meshOp('inset')}>
+                {L('Inset', 'إدخال')}</button>
+              <button type="button" className={btn} onClick={() => meshOp('bevel')}>
+                {L('Bevel', 'شطف')}</button>
+              <button type="button" className={btn} onClick={() => meshOp('subdivide')}>
+                {L('Subdivide', 'تقسيم')}</button>
+            </div>
+            <p className="mt-1 text-[11px] opacity-60">
+              {subMode === 'vertex'
+                ? L('Vertex: drag amber profile points on a prism part.',
+                    'نقطة: اسحب النقاط الكهرمانية على جزء مضلع.')
+                : subMode === 'edge'
+                  ? L('Edge: drag the corner grip to resize the part.',
+                      'حافة: اسحب مقبض الزاوية لتغيير حجم الجزء.')
+                  : L('Face: extrude/inset/bevel/subdivide the selected part.',
+                      'وجه: ابثق/أدخل/اشطف/قسّم الجزء المحدد.')}
+            </p>
           </section>
           <section>
             <h3 className="mb-1.5 text-xs font-bold uppercase opacity-60">{L('Parts', 'الأجزاء')}</h3>
@@ -529,7 +699,9 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
           <svg ref={svgRef} viewBox={`${-span / 2} ${-span / 2} ${span} ${span}`}
             className="h-full w-full touch-none bg-[radial-gradient(circle,#94a3b833_1px,transparent_1px)] [background-size:24px_24px]"
             onPointerDown={onCanvasClick}
+            onWheel={(e) => setZoom2d((z) => Math.max(0.4, Math.min(40, z * (e.deltaY < 0 ? 1.15 : 0.87))))}
             onPointerMove={(e) => {
+              setCursor(toWorld(e));
               const drag = dragRef.current; if (!drag) return;
               const [x, y] = toWorld(e);
               const dx = x - drag.start[0], dy = y - drag.start[1];
@@ -553,7 +725,7 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
               const sel = p.id === selectedId;
               const common = {
                 fill: p.color, fillOpacity: sel ? 0.95 : 0.75,
-                stroke: sel ? '#0891b2' : '#334155', strokeWidth: span / (sel ? 160 : 300),
+                stroke: sel ? '#0891b2' : '#334155', strokeWidth: sel ? 1.6 : 1, vectorEffect: 'non-scaling-stroke' as const,
                 transform: `rotate(${-p.rotation[2]} ${p.center[0]} ${-p.center[1]})`,
                 onPointerDown: (e: React.PointerEvent) => {
                   if (tool !== 'select') return;
@@ -597,15 +769,40 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
             )}
             {sketch.length > 0 && (
               <>
-                <polyline fill="none" stroke="#d97706" strokeWidth={span / 220}
+                <polyline fill="none" stroke="#d97706" strokeWidth={1} vectorEffect="non-scaling-stroke"
                   points={sketch.map(([x, y]) => `${x},${-y}`).join(' ')} />
                 {sketch.map(([x, y], i) => (
-                  <circle key={i} cx={x} cy={-y} r={span / 80} fill="#d97706" />))}
+                  <circle key={i} cx={x} cy={-y} r={span / 160} fill="#d97706" />))}
               </>
+            )}
+            {cursor && tool !== 'select' && sketch.length > 0 && (() => {
+              const last = sketch[sketch.length - 1];
+              const len = Math.hypot(cursor[0]-last[0], cursor[1]-last[1]);
+              const ang = Math.atan2(cursor[1]-last[1], cursor[0]-last[0]) * 180 / Math.PI;
+              const hair = { fill: 'none', stroke: '#0891b2', strokeWidth: 1,
+                strokeDasharray: '4 3', vectorEffect: 'non-scaling-stroke' as const };
+              return (<>
+                {tool === 'circle'
+                  ? <circle cx={sketch[0][0]} cy={-sketch[0][1]} r={len} {...hair} />
+                  : tool === 'rect'
+                    ? <rect x={Math.min(sketch[0][0], cursor[0])} y={-Math.max(sketch[0][1], cursor[1])}
+                        width={Math.abs(cursor[0]-sketch[0][0])} height={Math.abs(cursor[1]-sketch[0][1])} {...hair} />
+                    : <line x1={last[0]} y1={-last[1]} x2={cursor[0]} y2={-cursor[1]} {...hair} />}
+                <text x={cursor[0] + span / 60} y={-cursor[1] - span / 60}
+                  fontSize={span / 42} fill="#0891b2" fontWeight="bold">
+                  {`${(len * 1000).toFixed(0)} mm · ${ang.toFixed(1)}°${snapKind ? ` · ${snapKind}` : ''}`}
+                </text>
+              </>);
+            })()}
+            {cursor && tool !== 'select' && (
+              <g stroke="#0891b2" strokeWidth={1} vectorEffect="non-scaling-stroke" opacity={0.7}>
+                <line x1={cursor[0] - span / 30} y1={-cursor[1]} x2={cursor[0] + span / 30} y2={-cursor[1]} />
+                <line x1={cursor[0]} y1={-cursor[1] - span / 30} x2={cursor[0]} y2={-cursor[1] + span / 30} />
+              </g>
             )}
           </svg>
           <div className="pointer-events-none absolute start-2 top-2 rounded-full bg-black/55 px-3 py-1 text-xs text-white">
-            {L('Top view — drag parts, corner grip resizes, amber points edit prism profile',
+            {cursor ? `X ${(cursor[0]*1000).toFixed(0)} · Y ${(cursor[1]*1000).toFixed(0)} mm${snapKind ? ` · ${snapKind}` : ''} — ` : ''}{L('Top view — drag parts, corner grip resizes, amber points edit prism profile',
               'مسقط علوي — اسحب الأجزاء، مقبض الزاوية يغيّر الحجم، النقاط الكهرمانية تعدّل المضلع')}
           </div>
           <svg viewBox="-170 -170 340 340"

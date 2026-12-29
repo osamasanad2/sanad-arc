@@ -84,6 +84,7 @@ export const STRINGS = {
       mirror: { label: 'Mirror', hint: 'Select element(s), then click two points for the mirror axis' },
       trim: { label: 'Trim/Extend', hint: 'Click a linear element, then click the boundary element/line' },
       component: { label: 'Sanad Component', hint: 'Click in the plan to place the chosen component; R rotates 15°' },
+      inPlace: { label: 'In-place component', hint: 'Click path/outline points in the project, Enter finishes, Esc removes last point' },
       discipline: { label: 'Discipline element', hint: 'Segment: click start then end. Point: click to place. Foundation/terrain: click points, Enter closes' },
     },
     kinds: {
@@ -198,6 +199,7 @@ export const STRINGS = {
       mirror: { label: 'انعكاس', hint: 'حدّد العناصر ثم انقر نقطتين لمحور الانعكاس' },
       trim: { label: 'قص/مد', hint: 'انقر عنصرًا خطيًا ثم انقر عنصر/خط الحد' },
       component: { label: 'مكون سند', hint: 'انقر في المسقط لوضع المكون المختار؛ R يدور 15°' },
+      inPlace: { label: 'مكون محلي', hint: 'انقر نقاط المسار/المحيط في المشروع، Enter للإنهاء، Esc لحذف آخر نقطة' },
       discipline: { label: 'عنصر تخصص', hint: 'خطي: انقر البداية ثم النهاية. نقطي: انقر للوضع. أساس/تضاريس: انقر نقاطًا وEnter للإغلاق' },
     },
     kinds: {

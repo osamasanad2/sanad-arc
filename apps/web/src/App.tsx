@@ -24,6 +24,7 @@ import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
   studioDefinitionJson, defFromStudioJson,
   type CustomComponentDef } from './shell/ComponentStudio';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
+import ComponentTypePicker, { type ComponentChoice } from './shell/ComponentTypePicker';
 import FlowPanel from './shell/FlowPanel';
 import LevelElevationPanel from './shell/LevelElevationPanel';
 import ClashPanel from './shell/ClashPanel';
@@ -35,6 +36,10 @@ import AdkPanel from './shell/AdkPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
+import {
+  SKETCH_MODES, arcPoints, chainSegments, circlePoints, rectanglePoints,
+  ringSegments, CIRCLE_WALL_SEGMENTS, type SketchMode,
+} from './shell/sketchGeometry';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
@@ -262,6 +267,32 @@ const categoryOf = (el: ElementState): Category | null =>
   : el.kind.kind === 'door' || el.kind.kind === 'window' ? 'openings'
   : null;
 
+// SA-064 sketch-mode picker shown before drawing with wall / floor
+// slab / roof / ceiling (owner: choose how to draw first, like
+// Revit/AutoCAD). EN base, AR labels; other locales fall back to EN
+// like the existing sketch bar.
+const SKETCH_MODE_LABELS: Record<SketchMode, { en: string; ar: string; glyph: string }> = {
+  line: { en: 'Line', ar: 'خط', glyph: '╱' },
+  rectangle: { en: 'Rectangle', ar: 'مستطيل', glyph: '▭' },
+  circle: { en: 'Circle', ar: 'دائرة', glyph: '○' },
+  arc: { en: 'Arc', ar: 'قوس', glyph: '◠' },
+  polyline: { en: 'Polyline', ar: 'خط متعدد', glyph: '⌁' },
+  pickWalls: { en: 'Pick Walls', ar: 'اختر جدران', glyph: '▦' },
+};
+function SketchModePicker({ mode, lang, onPick }: {
+  mode: SketchMode; lang: Lang; onPick: (m: SketchMode) => void;
+}): JSX.Element {
+  return (<>
+    {SKETCH_MODES.map((m) => (
+      <button key={m} type="button" onClick={() => onPick(m)}
+        aria-pressed={mode === m}
+        className={`rounded-lg px-2.5 py-1 font-semibold ${mode === m ? 'bg-cyan-500' : 'bg-white/15'}`}>
+        {SKETCH_MODE_LABELS[m].glyph} {lang === 'ar' ? SKETCH_MODE_LABELS[m].ar : SKETCH_MODE_LABELS[m].en}
+      </button>
+    ))}
+  </>);
+}
+
 export default function App(): JSX.Element {
   const sessionRef = useRef<SanadSession | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -291,10 +322,16 @@ export default function App(): JSX.Element {
   const [cursor, setCursor] = useState<Point | null>(null);
   const [wallStart, setWallStart] = useState<Point | null>(null);
   const [floorPoints, setFloorPoints] = useState<Point[]>([]);
-  // SA-054 roof/floor sketch modes: Line vs Smart Line (pick walls,
-  // boundary linked to wall ids like Revit), slope defines pitch.
-  const [sketchMode, setSketchMode] = useState<'line' | 'smart'>('line');
+  // SA-054/SA-064 sketch modes for every draw tool (wall, floor
+  // slab, roof, ceiling): the picker shows before drawing —
+  // Line / Rectangle / Circle / Arc / Polyline / Pick Walls.
+  // Circle/arc are segmented approximations (core stores straight
+  // segments + polygon boundaries); the hint says so honestly.
+  const [sketchMode, setSketchMode] = useState<SketchMode>('line');
   const [sketchWallIds, setSketchWallIds] = useState<string[]>([]);
+  // First click of rectangle/circle; clicks collected for arc.
+  const [sketchAnchor, setSketchAnchor] = useState<Point | null>(null);
+  const [arcClicks, setArcClicks] = useState<Point[]>([]);
   const [roofSlopeDeg, setRoofSlopeDeg] = useState(30);
   const [definesSlope, setDefinesSlope] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -389,6 +426,11 @@ export default function App(): JSX.Element {
   // SA-047 Create Component studio (null = closed).
   const [studioInitial, setStudioInitial] = useState<CustomComponentDef | null>(null);
   const [studioOpen, setStudioOpen] = useState(false);
+  // SA-065: BIM type picker first; in-place draws in the main project.
+  const [typePickerOpen, setTypePickerOpen] = useState(false);
+  const [studioPreset, setStudioPreset] = useState<{ name: string; category: string } | null>(null);
+  const [inPlace, setInPlace] = useState<ComponentChoice | null>(null);
+  const [inPlacePoints, setInPlacePoints] = useState<Point[]>([]);
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
@@ -921,6 +963,76 @@ export default function App(): JSX.Element {
     else setHint(res?.message ?? 'Could not create — check sketch is a simple closed boundary.');
   }, [floorPoints, chosenType, activeLevelId, baseLevelId, defaults, execute, tool, definesSlope, roofSlopeDeg, t, levelById]);
 
+  // SA-065 in-place component: sweep/extrude drawn in the main
+  // project, created as a categorized component type + element via
+  // the Command Bus (no studio window).
+  const finishInPlace = useCallback(() => {
+    if (!inPlace) return false;
+    const pts = inPlacePoints.filter((pt, i) => i === 0
+      || Math.hypot(pt.x - inPlacePoints[i - 1].x, pt.y - inPlacePoints[i - 1].y) > 1e-6);
+    const need = inPlace.shape === 'sweep' ? 2 : 3;
+    if (pts.length < need) {
+      setHint(lang === 'ar' ? 'أكمل النقاط ثم Enter' : 'Keep clicking points, then Enter');
+      return false;
+    }
+    const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+    if (!levelId) { setHint(t.hintDefaultsFirst); return false; }
+    const xs = pts.map((q) => q.x); const ys = pts.map((q) => q.y);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+    const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const rel = pts.map((q) => ({ x: q.x - cx, y: q.y - cy }));
+    const parts: CustomComponentDef['parts'] = [];
+    if (inPlace.shape === 'sweep') {
+      for (let i = 0; i + 1 < rel.length; i++) {
+        const a = rel[i]; const b = rel[i + 1];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        if (len < 0.01) continue;
+        parts.push({ id: `s${i}`, name: `Sweep ${i + 1}`, shape: 'box',
+          center: [(a.x + b.x) / 2, (a.y + b.y) / 2, inPlace.profileHeight / 2],
+          size: [len + inPlace.profileWidth, inPlace.profileWidth, inPlace.profileHeight],
+          rotation: [0, 0, Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI],
+          color: '#c98a2d', role: 'accent' });
+      }
+    } else {
+      const w = Math.max(0.05, Math.max(...xs) - Math.min(...xs));
+      const d = Math.max(0.05, Math.max(...ys) - Math.min(...ys));
+      parts.push({ id: 'e0', name: 'Extrusion', shape: 'prism',
+        center: [0, 0, inPlace.profileWidth / 2],
+        size: [w, d, inPlace.profileWidth], rotation: [0, 0, 0],
+        color: '#7c6aae', role: 'fabric',
+        profile: rel.map((q) => [q.x / w, q.y / d] as [number, number]) });
+    }
+    if (!parts.length) return false;
+    const width = Math.max(0.05, Math.max(...xs) - Math.min(...xs)
+      + (inPlace.shape === 'sweep' ? inPlace.profileWidth : 0));
+    const depth = Math.max(0.05, Math.max(...ys) - Math.min(...ys)
+      + (inPlace.shape === 'sweep' ? inPlace.profileWidth : 0));
+    const height = inPlace.shape === 'sweep'
+      ? inPlace.profileHeight : inPlace.profileWidth;
+    const def: CustomComponentDef = {
+      key: `inplace:${Date.now().toString(36)}`, name: inPlace.name,
+      category: inPlace.category, width, depth, height, parts };
+    const typeId = crypto.randomUUID();
+    const res = execute({ type: 'CreateType', id: typeId, name: def.name,
+      kind: { family: 'component', component: def.key, width, depth, height,
+        material_id: null },
+      parameters: { studio_definition:
+        { value_type: 'text', value: studioDefinitionJson(def) } } });
+    if (res?.status !== 'ok') return false;
+    const elId = crypto.randomUUID();
+    const placed = execute({ type: 'AddBimElement', id: elId, name: def.name,
+      kind: { kind: 'component', type_id: typeId, level: levelId,
+        position: { x: cx, y: cy }, rotation: 0, elevation_offset: 0 } });
+    if (placed?.status === 'ok') {
+      setSelectedId(elId); setInPlacePoints([]);
+      setHint(lang === 'ar'
+        ? `تم إنشاء مكون محلي: ${def.name} (${def.category}) ✓`
+        : `In-place component created: ${def.name} (${def.category}) ✓`);
+      return true;
+    }
+    return false;
+  }, [inPlace, inPlacePoints, activeLevelId, baseLevelId, defaults, execute, t, lang]);
+
   const autoBoundaryFromWalls = useCallback(() => {
     // Chain wall endpoints into a closed loop (Revit pick-walls).
     const segs = walls.filter((w) => w.kind.kind === 'wall')
@@ -942,7 +1054,7 @@ export default function App(): JSX.Element {
     }
     if (pts.length >= 4 && Math.hypot(pts[pts.length-1].x-pts[0].x, pts[pts.length-1].y-pts[0].y) < 0.01) pts.pop();
     if (pts.length < 3) { setHint('Walls do not form a closed loop yet.'); return; }
-    setFloorPoints(pts); setSketchWallIds(ids); setSketchMode('smart');
+    setFloorPoints(pts); setSketchWallIds(ids); setSketchMode('pickWalls');
     setHint(`Boundary from ${ids.length} walls — Enter / Finish to create.`);
   }, [walls]);
 
@@ -1451,6 +1563,9 @@ export default function App(): JSX.Element {
     setTool(next);
     setWallStart(null);
     setFloorPoints([]);
+    setSketchAnchor(null);
+    setArcClicks([]);
+    setSketchWallIds([]);
     setDimPicks([]);
     setGridStart(null);
     setSepStart(null);
@@ -1468,6 +1583,17 @@ export default function App(): JSX.Element {
     }
   }, [viewMode, openViews, defaults, openPlan, openSitePlan]);
   activateToolRef.current = activateTool;
+  // SA-064: switching sketch mode abandons the partial shape clicks
+  // (anchor/arc/wall chain) but keeps an already-built boundary.
+  const pickSketchMode = useCallback((m: SketchMode) => {
+    setSketchMode(m);
+    setSketchAnchor(null);
+    setArcClicks([]);
+    setWallStart(null);
+    setHint(lang === 'ar'
+      ? `وضع الرسم: ${SKETCH_MODE_LABELS[m].ar}`
+      : `Sketch mode: ${SKETCH_MODE_LABELS[m].en}`);
+  }, [lang]);
 
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
@@ -1504,7 +1630,7 @@ export default function App(): JSX.Element {
       activateTool('discipline');
       return;
     }
-    if (action === 'studio:open') { setStudioInitial(null); setStudioOpen(true); return; }
+    if (action === 'studio:open') { setTypePickerOpen(true); return; }
     if (action.startsWith('components:')) {
       const cat = action.slice(11);
       setComponentsPanel({ mode: 'library', category: cat === 'open' ? undefined : cat });
@@ -1660,7 +1786,7 @@ export default function App(): JSX.Element {
       case 'PI': dispatchAction('discipline:pipe'); break;
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
       case 'STUDIO': case 'CREATECOMPONENT': case 'CREATE':
-        setStudioInitial(null); setStudioOpen(true); break;
+        setTypePickerOpen(true); break;
       case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
@@ -1700,17 +1826,22 @@ export default function App(): JSX.Element {
   // and returns to Select (highlighted); Esc cancels the current
   // segment/step first, then returns to Select.
   const finishCommand = useCallback(() => {
-    if (floorPoints.length >= 3) { closeFloor(); }
+    if (tool === 'inPlace' && inPlacePoints.length >= 2) { finishInPlace(); }
+    else if (floorPoints.length >= 3) { closeFloor(); }
     else if (tool === 'discipline' && disciplinePoints.length >= 3) {
       if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
     }
     setWallStart(null); setFloorPoints([]); setDimPicks([]);
     setGridStart(null); setSepStart(null); setMirrorAxis(null);
-    setTrimTarget(null); setDisciplinePoints([]);
+    setTrimTarget(null); setDisciplinePoints([]); setInPlacePoints([]);
+    setSketchAnchor(null); setArcClicks([]);
     activateTool('select');
     setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
-  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang]);
+  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace]);
   const cancelStep = useCallback(() => {
+    if (arcClicks.length) { setArcClicks((pts) => pts.slice(0, -1)); return; }
+    if (sketchAnchor) { setSketchAnchor(null); return; }
+    if (inPlacePoints.length) { setInPlacePoints((pts) => pts.slice(0, -1)); return; }
     if (floorPoints.length) { setFloorPoints((pts) => pts.slice(0, -1)); return; }
     if (disciplinePoints.length) { setDisciplinePoints((pts) => pts.slice(0, -1)); return; }
     if (wallStart || gridStart || sepStart || dimPicks.length || mirrorAxis || trimTarget) {
@@ -1723,15 +1854,15 @@ export default function App(): JSX.Element {
     setSelectionBox(null); setDrag(null); setSelectedTagId(null);
     setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
     activateTool('select');
-  }, [floorPoints, disciplinePoints, wallStart, gridStart, sepStart, dimPicks,
-    mirrorAxis, trimTarget, activateTool, lang]);
+  }, [floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
+    mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       // SA-054: sketch Enter/Escape win even if command bar has focus
       // (root cause: Enter was swallowed by the input guard).
-      const inProgress = floorPoints.length > 0 || disciplinePoints.length > 0
+      const inProgress = floorPoints.length > 0 || disciplinePoints.length > 0 || inPlacePoints.length > 0
         || wallStart || gridStart || sepStart || dimPicks.length > 0 || tool !== 'select';
       if (e.type === 'keydown' && inProgress && e.key === 'Enter'
         && target.tagName !== 'TEXTAREA') {
@@ -2272,6 +2403,11 @@ export default function App(): JSX.Element {
           elevation_offset: entry.elevation_offset_m } });
       return;
     }
+    if (tool === 'inPlace') {
+      if (!inPlace) { setTypePickerOpen(true); return; }
+      setInPlacePoints((pts) => [...pts, snap(raw, e.shiftKey)]);
+      return;
+    }
     if (tool === 'discipline') {
       if (!pendingDiscipline) { setHint(t.toolsList.discipline.hint); return; }
       const p = snap(raw, e.shiftKey);
@@ -2335,10 +2471,97 @@ export default function App(): JSX.Element {
     const baseId = baseLevelId ?? defaults.l0!.id;
     const topId = topLevelId ?? defaults.l1!.id;
     if (tool === 'wall') {
+      // SA-064: wall sketch modes. Rectangle/circle/arc create real
+      // straight wall segments (circle/arc segmented — core walls
+      // are straight); Pick Walls offsets a copy of the picked wall
+      // toward the click side by the chosen type thickness.
+      const wallType = chosenType('wall')!;
+      const addWallSeg = (start: Point, end: Point): boolean => {
+        if (dist(start, end) < 0.01) return false;
+        const res = execute({
+          type: 'AddBimElement', id: crypto.randomUUID(),
+          name: `Wall ${walls.length + 1}`,
+          kind: { kind: 'wall', type_id: wallType.id, start, end,
+            base_level: baseId, top_level: topId, unconnected_height: null },
+        });
+        return res?.status === 'ok';
+      };
+      const ar = lang === 'ar';
+      if (sketchMode === 'pickWalls') {
+        const near = nearestWall(raw);
+        if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
+          setHint(ar ? 'اختر جدارًا: انقر جدارًا موجودًا لنسخه مزاحًا بسماكته'
+            : 'Pick Walls: click an existing wall to copy it offset by its thickness.');
+          return;
+        }
+        const { start, end } = near.wall.kind;
+        const len = dist(start, end) || 1;
+        const nx = -(end.y - start.y) / len, ny = (end.x - start.x) / len;
+        const thick = wallType.kind.family === 'wall' ? wallType.kind.thickness : 0.2;
+        const side = Math.sign((raw.x - start.x) * nx + (raw.y - start.y) * ny) || 1;
+        const off = { x: nx * side * thick, y: ny * side * thick };
+        if (addWallSeg({ x: start.x + off.x, y: start.y + off.y },
+          { x: end.x + off.x, y: end.y + off.y })) {
+          setHint(ar ? 'نُسخ الجدار مزاحًا بسماكته ✓'
+            : 'Wall copied, offset by its thickness ✓');
+        }
+        return;
+      }
+      if (sketchMode === 'rectangle' || sketchMode === 'circle') {
+        if (!sketchAnchor) {
+          setSketchAnchor(p);
+          setHint(sketchMode === 'rectangle'
+            ? (ar ? 'مستطيل: انقر الركن المقابل' : 'Rectangle: click the opposite corner.')
+            : (ar ? 'دائرة: انقر نقطة على المحيط (جدران مقسّمة)'
+              : 'Circle: click a point on the circumference (segmented walls).'));
+          return;
+        }
+        const pts = sketchMode === 'rectangle'
+          ? rectanglePoints(sketchAnchor, p)
+          : circlePoints(sketchAnchor, p, CIRCLE_WALL_SEGMENTS);
+        setSketchAnchor(null);
+        if (sketchMode === 'rectangle'
+            && (Math.abs(p.x - sketchAnchor.x) < 0.05
+              || Math.abs(p.y - sketchAnchor.y) < 0.05)) {
+          setHint(ar ? 'المستطيل صغير جدًا' : 'Rectangle is too small.');
+          return;
+        }
+        let made = 0;
+        for (const [a, b] of ringSegments(pts)) if (addWallSeg(a, b)) made++;
+        setHint(made
+          ? (ar ? `أُنشئ ${made} جدارًا ✓` : `${made} walls created ✓`)
+          : (ar ? 'تعذّر إنشاء الجدران' : 'Could not create the walls.'));
+        return;
+      }
+      if (sketchMode === 'arc') {
+        if (arcClicks.length < 2) {
+          setArcClicks([...arcClicks, p]);
+          setHint(arcClicks.length === 0
+            ? (ar ? 'قوس: انقر نقطة النهاية' : 'Arc: click the end point.')
+            : (ar ? 'قوس: انقر نقطة يمر بها القوس (جدران مقسّمة)'
+              : 'Arc: click a point the arc passes through (segmented walls).'));
+          return;
+        }
+        const pts = arcPoints(arcClicks[0], arcClicks[1], p);
+        setArcClicks([]);
+        if (!pts) {
+          setHint(ar ? 'النقاط على خط واحد — لا قوس' : 'Points are collinear — no arc fits.');
+          return;
+        }
+        let made = 0;
+        for (const [a, b] of chainSegments(pts)) if (addWallSeg(a, b)) made++;
+        setHint(made
+          ? (ar ? `أُنشئ قوس من ${made} جدارًا مقسّمًا ✓`
+            : `Arc created as ${made} segmented walls ✓`)
+          : (ar ? 'تعذّر إنشاء القوس' : 'Could not create the arc.'));
+        return;
+      }
+      // Line / Polyline: chained segments; Polyline clicking back
+      // near the chain start closes the loop and stops.
       if (!wallStart) { setWallStart(p); return; }
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(), name: `Wall ${walls.length + 1}`,
-        kind: { kind: 'wall', type_id: chosenType('wall')!.id, start: wallStart, end: p,
+        kind: { kind: 'wall', type_id: wallType.id, start: wallStart, end: p,
           base_level: baseId, top_level: topId, unconnected_height: null },
       });
       if (res?.status === 'ok') setWallStart(p);
@@ -2383,10 +2606,58 @@ export default function App(): JSX.Element {
       });
       if (res?.status === 'ok') setWallStart(null);
     } else if (tool === 'floor' || tool === 'roof' || tool === 'ceiling') {
-      if (sketchMode === 'smart') {
+      const ar = lang === 'ar';
+      if (sketchMode === 'rectangle' || sketchMode === 'circle') {
+        if (!sketchAnchor) {
+          setSketchAnchor(p);
+          setHint(sketchMode === 'rectangle'
+            ? (ar ? 'مستطيل: انقر الركن المقابل' : 'Rectangle: click the opposite corner.')
+            : (ar ? 'دائرة: انقر نقطة على المحيط (حدود مقسّمة)'
+              : 'Circle: click a point on the circumference (segmented boundary).'));
+          return;
+        }
+        const pts = sketchMode === 'rectangle'
+          ? rectanglePoints(sketchAnchor, p)
+          : circlePoints(sketchAnchor, p);
+        setSketchAnchor(null);
+        if (sketchMode === 'rectangle'
+            && (Math.abs(p.x - sketchAnchor.x) < 0.05
+              || Math.abs(p.y - sketchAnchor.y) < 0.05)) {
+          setHint(ar ? 'المستطيل صغير جدًا' : 'Rectangle is too small.');
+          return;
+        }
+        setFloorPoints(pts);
+        setHint(ar ? 'الحدود جاهزة — Enter / Finish للإنشاء'
+          : 'Boundary ready — Enter / Finish to create.');
+        return;
+      }
+      if (sketchMode === 'arc') {
+        if (arcClicks.length < 2) {
+          setArcClicks([...arcClicks, p]);
+          setHint(arcClicks.length === 0
+            ? (ar ? 'قوس: انقر نقطة النهاية' : 'Arc: click the end point.')
+            : (ar ? 'قوس: انقر نقطة يمر بها القوس' : 'Arc: click a point the arc passes through.'));
+          return;
+        }
+        const pts = arcPoints(arcClicks[0], arcClicks[1], p);
+        setArcClicks([]);
+        if (!pts) {
+          setHint(ar ? 'النقاط على خط واحد — لا قوس' : 'Points are collinear — no arc fits.');
+          return;
+        }
+        // Append the arc to the current boundary chain (or start one);
+        // Finish closes the boundary with the chord / chain.
+        setFloorPoints((points) => points.length
+          && dist(points[points.length - 1], pts[0]) < 0.01
+          ? [...points, ...pts.slice(1)] : [...points, ...pts]);
+        setHint(ar ? 'أُضيف القوس — أكمل أو Enter / Finish'
+          : 'Arc added — keep sketching or Enter / Finish.');
+        return;
+      }
+      if (sketchMode === 'pickWalls') {
         const near = nearestWall(raw);
         if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
-          setHint('Smart Line: click a wall to add its linked boundary line.'); return;
+          setHint(lang === 'ar' ? 'اختر جدارًا لإضافة خط حدوده المرتبط' : 'Pick Walls: click a wall to add its linked boundary line.'); return;
         }
         const { start, end } = near.wall.kind;
         setSketchWallIds((ids) => ids.includes(near.wall.id) ? ids : [...ids, near.wall.id]);
@@ -2852,6 +3123,17 @@ export default function App(): JSX.Element {
           <LogoMark size={22} />
           <span className="max-[640px]:hidden">Sanad Arc{rtl ? ' — سند آرك' : ''}</span>
         </span>
+        {/* SA-062 compact File/Edit/View beside logo, freeing ribbon */}
+        <nav className="flex shrink-0 items-center gap-0.5" aria-label="File Edit View">
+          {(['file', 'edit', 'view'] as const).map((id) => (
+            <button key={id} type="button"
+              aria-pressed={id === 'file' ? fileMenuOpen : activeTab === id}
+              onClick={() => id === 'file' ? setFileMenuOpen(!fileMenuOpen) : (setActiveTab(id), setFileMenuOpen(false))}
+              className={`rounded px-2 py-1 text-[13px] font-medium ${id === 'file' && fileMenuOpen || activeTab === id ? 'bg-sky-600 text-white' : 'text-slate-200 hover:bg-slate-700'}`}>
+              {s.tabs[id]}
+            </button>
+          ))}
+        </nav>
         <span className="min-w-0 max-w-56 truncate text-sm text-slate-300 max-[1100px]:max-w-20 max-[640px]:hidden">
           {hasProject ? state!.name : s.noProject}
         </span>
@@ -3494,10 +3776,7 @@ export default function App(): JSX.Element {
             {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
               <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
                 <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
-                <button type="button" onClick={() => setSketchMode('line')}
-                  className={`rounded-lg px-2.5 py-1 font-semibold ${sketchMode === 'line' ? 'bg-cyan-500' : 'bg-white/15'}`}>╱ Line</button>
-                <button type="button" onClick={() => setSketchMode('smart')}
-                  className={`rounded-lg px-2.5 py-1 font-semibold ${sketchMode === 'smart' ? 'bg-cyan-500' : 'bg-white/15'}`}>⌁ Smart Line · Pick Walls</button>
+                <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
                 <button type="button" onClick={autoBoundaryFromWalls}
                   className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">Auto boundary</button>
                 {tool === 'roof' && (<>
@@ -3514,6 +3793,19 @@ export default function App(): JSX.Element {
                   className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">⌫ Point (Esc)</button>
                 <button type="button" onClick={() => { setFloorPoints([]); setSketchWallIds([]); }}
                   className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
+              </div>
+            )}
+            {tool === 'wall' && viewMode !== '3d' && (
+              <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+                <span className="font-bold">{lang === 'ar' ? 'رسم جدار' : 'Wall sketch'} · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
+                <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
+                {(sketchAnchor || arcClicks.length > 0 || wallStart) && (
+                  <button type="button"
+                    onClick={() => { setSketchAnchor(null); setArcClicks([]); setWallStart(null); }}
+                    className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">
+                    {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+                  </button>
+                )}
               </div>
             )}
             <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
@@ -4180,6 +4472,50 @@ export default function App(): JSX.Element {
                           </g>
                         );
                       })}
+                  {/* SA-064 live preview: rectangle / circle / arc */}
+                  {cursor && sketchAnchor && (sketchMode === 'rectangle' || sketchMode === 'circle')
+                    && (tool === 'wall' || tool === 'floor' || tool === 'roof' || tool === 'ceiling') && (() => {
+                    const pts = sketchMode === 'rectangle'
+                      ? rectanglePoints(sketchAnchor, cursor)
+                      : circlePoints(sketchAnchor, cursor, tool === 'wall' ? CIRCLE_WALL_SEGMENTS : 48);
+                    return (
+                      <g pointerEvents="none">
+                        <polygon points={pts.map((q) => toScreen(q))
+                          .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                          fill="#93c5fd" fillOpacity={0.18} stroke="#2563eb"
+                          strokeWidth={1.8} strokeDasharray="6 3" />
+                        <circle {...circleProps(toScreen(sketchAnchor))} r={4} fill="#16a34a" />
+                        <text x={toScreen(cursor).x + 10} y={toScreen(cursor).y - 10}
+                          fontSize={12} fontWeight={600} fill="#1d4ed8">
+                          {sketchMode === 'rectangle'
+                            ? `${uLen(Math.abs(cursor.x - sketchAnchor.x))} × ${uLen(Math.abs(cursor.y - sketchAnchor.y))}`
+                            : `R ${uLen(dist(sketchAnchor, cursor))}`}
+                        </text>
+                      </g>
+                    );
+                  })()}
+                  {sketchMode === 'arc' && arcClicks.length > 0
+                    && (tool === 'wall' || tool === 'floor' || tool === 'roof' || tool === 'ceiling') && (() => {
+                    const preview = arcClicks.length === 2 && cursor
+                      ? arcPoints(arcClicks[0], arcClicks[1], cursor) : null;
+                    return (
+                      <g pointerEvents="none">
+                        {arcClicks.map((q, i) => (
+                          <circle key={i} {...circleProps(toScreen(q))} r={4} fill="#16a34a" />
+                        ))}
+                        {cursor && arcClicks.length === 1 && (
+                          <line {...lineProps(toScreen(arcClicks[0]), toScreen(cursor))}
+                            stroke="#2563eb" strokeWidth={1.4} strokeDasharray="5 3" />
+                        )}
+                        {preview && (
+                          <polyline points={preview.map((q) => toScreen(q))
+                            .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                            fill="none" stroke="#2563eb" strokeWidth={2}
+                            strokeDasharray="6 3" />
+                        )}
+                      </g>
+                    );
+                  })()}
                   {floorPoints.length > 0 && (
                     <g>
                       <polyline
@@ -4191,6 +4527,21 @@ export default function App(): JSX.Element {
                       {floorPoints.map((p, i) => (
                         <circle key={i} {...circleProps(toScreen(p))} r={i === 0 ? 6 : 4}
                           fill={i === 0 ? '#16a34a' : '#2563eb'} />
+                      ))}
+                    </g>
+                  )}
+                  {inPlacePoints.length > 0 && (
+                    <g pointerEvents="none">
+                      <polyline
+                        points={[...inPlacePoints, ...(cursor ? [cursor] : [])]
+                          .map((pt) => toScreen(pt))
+                          .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                        fill="#f59e0b" fillOpacity={0.2} stroke="#d97706"
+                        strokeWidth={Math.max(3, (inPlace?.profileWidth ?? 0.15) * view.scale)}
+                        strokeLinejoin="round" strokeLinecap="round" />
+                      {inPlacePoints.map((pt, i) => (
+                        <circle key={i} {...circleProps(toScreen(pt))} r={5}
+                          fill="#d97706" stroke="#ffffff" strokeWidth={1.5} />
                       ))}
                     </g>
                   )}
@@ -4429,7 +4780,7 @@ export default function App(): JSX.Element {
         <ComponentsPanel response={response} lang={lang} mode={componentsPanel.mode}
           initialCategory={componentsPanel.category} selectedId={selectedId}
           execute={execute}
-          onCreate={() => { setComponentsPanel(null); setStudioInitial(null); setStudioOpen(true); }}
+          onCreate={() => { setComponentsPanel(null); setTypePickerOpen(true); }}
           onEditCustom={(def) => { setComponentsPanel(null); setStudioInitial(def); setStudioOpen(true); }}
           onPlaceCustom={(def, rotationDeg) => {
             setPendingComponent({ rotationDeg, custom: def, entry: {
@@ -4450,8 +4801,29 @@ export default function App(): JSX.Element {
           }}
           onClose={() => setComponentsPanel(null)} />
       )}
+      {typePickerOpen && (
+        <ComponentTypePicker lang={lang}
+          onClose={() => setTypePickerOpen(false)}
+          onChoose={(choice) => {
+            setTypePickerOpen(false);
+            if (choice.mode === 'library') {
+              setStudioInitial(null);
+              setStudioPreset({ name: choice.name, category: choice.category });
+              setStudioOpen(true);
+            } else if (!state?.initialized) {
+              setHint(s.needProject);
+            } else {
+              setInPlace(choice); setInPlacePoints([]);
+              dispatchAction('view:2d');
+              activateTool('inPlace');
+              setHint(lang === 'ar'
+                ? `مكون محلي ${choice.name}: انقر نقاط ${choice.shape === 'sweep' ? 'المسار حول الجدار' : 'المحيط'} ثم Enter`
+                : `In-place ${choice.name}: click ${choice.shape === 'sweep' ? 'path points around the wall' : 'outline points'}, then Enter`);
+            }
+          }} />
+      )}
       {studioOpen && (
-        <ComponentStudio lang={lang} initial={studioInitial}
+        <ComponentStudio lang={lang} initial={studioInitial} preset={studioPreset}
           onClose={() => setStudioOpen(false)}
           onSave={(def, place) => {
             const lib = loadCustomLibrary().filter((d) => d.key !== def.key);
