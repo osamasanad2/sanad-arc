@@ -1,18 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-19 -15 112 112" role="img" aria-label="Sanad Arc">
   <title>Sanad Arc</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#10294D"/>
-      <stop offset="1" stop-color="#0B1F3A"/>
+    <linearGradient id="front-fav" x1="10" y1="0" x2="58" y2="90" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#38BDF8"/><stop offset="0.55" stop-color="#0EA5E9"/><stop offset="1" stop-color="#0369A1"/>
     </linearGradient>
-    <linearGradient id="arc" x1="14" y1="54" x2="50" y2="14" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#0284C7"/>
-      <stop offset="0.55" stop-color="#38BDF8"/>
-      <stop offset="1" stop-color="#2DD4BF"/>
-    </linearGradient>
+    <clipPath id="clip-fav"><polygon points="14,0 58,0 58,16 30,16 30,30 58,44 58,90 10,90 10,74 38,74 38,60 10,46"/></clipPath>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
-  <path d="M16 54V32a16 16 0 0 1 32 0v22" fill="none" stroke="url(#arc)" stroke-width="7.5" stroke-linecap="round"/>
-  <path d="M39.5 27.2c-1.9-2.7-4.8-4.2-7.8-4.2-4.5 0-7.7 2.8-7.7 6.6 0 8.8 15.8 5 15.8 13 0 4-3.5 6.8-8.2 6.8-3.4 0-6.5-1.7-8.4-4.6" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round"/>
-  <circle cx="45.3" cy="20.7" r="4.6" fill="#F59E0B" stroke="#0B1F3A" stroke-width="2"/>
+  <polygon points="14,0 58,0 71,-9 27,-9" fill="#22D3EE"/>
+  <polygon points="58,0 58,16 71,7 71,-9" fill="#0284C7"/>
+  <polygon points="58,16 30,16 43,7 71,7" fill="#F59E0B"/>
+  <polygon points="30,16 30,30 43,21 43,7" fill="#FBBF24"/>
+  <polygon points="30,30 58,44 71,35 43,21" fill="#F97316"/>
+  <polygon points="58,44 58,90 71,81 71,35" fill="#0369A1"/>
+  <polygon points="58,90 10,90 23,81 71,81" fill="#0C4A6E"/>
+  <polygon points="10,90 10,74 23,65 23,81" fill="#EA580C"/>
+  <polygon points="10,74 38,74 51,65 23,65" fill="#F59E0B"/>
+  <polygon points="38,74 38,60 51,51 51,65" fill="#FBBF24"/>
+  <polygon points="38,60 10,46 23,37 51,51" fill="#FB923C"/>
+  <polygon points="10,46 14,0 27,-9 23,37" fill="#0EA5E9"/>
+  <polygon points="14,0 58,0 58,16 30,16 30,30 58,44 58,90 10,90 10,74 38,74 38,60 10,46" fill="url(#front-fav)"/>
+  <g clip-path="url(#clip-fav)">
+  <polygon points="14,0 58,0 30,16" fill="#38BDF8" opacity="0.55"/>
+  <polygon points="14,0 30,16 12,30" fill="#0284C7" opacity="0.55"/>
+  <polygon points="30,30 58,44 38,60" fill="#0EA5E9" opacity="0.55"/>
+  <polygon points="10,46 38,60 10,74" fill="#0369A1" opacity="0.55"/>
+  <polygon points="38,74 58,74 58,90" fill="#38BDF8" opacity="0.55"/>
+  <polygon points="10,74 38,74 10,90" fill="#0284C7" opacity="0.55"/>
+  </g>
 </svg>
