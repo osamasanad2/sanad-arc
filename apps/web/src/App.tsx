@@ -492,6 +492,18 @@ export default function App(): JSX.Element {
     URL.revokeObjectURL(url);
   }, [response, state]);
 
+  // SA-022: IFC4 Reference View export via the core contract op.
+  const exportIfc = useCallback(() => {
+    const res = dispatch({ contract_version: 1, op: 'export_ifc' });
+    if (!res?.ifc || !state) return;
+    const url = URL.createObjectURL(new Blob([res.ifc], { type: 'application/x-step' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${state.name || 'sanad-project'}.ifc`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [dispatch, state]);
+
   const importFile = useCallback(
     async (file: File) => {
       try {
@@ -583,6 +595,7 @@ export default function App(): JSX.Element {
       case 'open': fileInputRef.current?.click(); break;
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
+      case 'exportIfc': exportIfc(); break;
       case 'undo': dispatch({ contract_version: 1, op: 'undo' }); break;
       case 'redo': dispatch({ contract_version: 1, op: 'redo' }); break;
       case 'delete': deleteSelected(); break;
@@ -613,7 +626,7 @@ export default function App(): JSX.Element {
       case 'help:shortcuts': setDialog('shortcuts'); break;
       default: break;
     }
-  }, [activateTool, createDefaults, newProject, saveNow, exportFile, dispatch,
+  }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
     activeLevelId, lang]);
 

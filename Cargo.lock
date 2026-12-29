@@ -125,10 +125,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sanad-ifc"
+version = "0.1.0"
+dependencies = [
+ "sanad-core",
+ "uuid",
+]
+
+[[package]]
 name = "sanad-wasm"
 version = "0.1.0"
 dependencies = [
  "sanad-core",
+ "sanad-ifc",
  "serde",
  "serde_json",
  "uuid",

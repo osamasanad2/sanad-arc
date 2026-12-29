@@ -49,7 +49,7 @@ const datumPanel: RibbonPanel = {
 export const RIBBON: RibbonTab[] = [
   { id: 'file', panels: [{ id: 'project', tools: [
     live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
-    live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'),
+    live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'), live('exportIfc', 'export', 'exportIfc'),
     live('import', 'import', 'open'),
   ] }] },
   { id: 'edit', panels: [
@@ -150,7 +150,7 @@ export const RIBBON: RibbonTab[] = [
       planned('units', 'settings', 'M4')] },
     { id: 'data', tools: [planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
-    { id: 'ifc', tools: [planned('exportIfc', 'export', 'M10'),
+    { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
       planned('importIfc', 'import', 'M10')] },
   ] },
   { id: 'ai', panels: [

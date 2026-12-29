@@ -1,0 +1,9 @@
+[package]
+name = "sanad-ifc"
+description = "Sanad Arc IFC4 Reference View STEP (Part 21) export from the BIM core model"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sanad-core = { path = "../sanad-core" }
+uuid = { version = "1", features = ["serde"] }

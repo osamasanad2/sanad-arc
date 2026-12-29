@@ -1,7 +1,7 @@
 //! Contract v1 (ADR-0006) JSON envelope over `sanad_core::history::CommandHistory`.
 //!
 //! Request:  `{ "contract_version": 1,
-//!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset",
+//!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc",
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
@@ -326,6 +326,10 @@ struct Response {
     /// for local save / `.sanad.json` export; `None` before initialization.
     /// Round-trips through `load_state`, which re-validates in the core.
     project_json: Option<String>,
+    /// Additive within contract v1 (SA-022): IFC4 STEP text, present
+    /// only on a successful `export_ifc` op.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ifc: Option<String>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -419,11 +423,26 @@ impl SessionCore {
                 }
                 self.respond("ok", None)
             }
+            // SA-022: IFC4 Reference View export of the current core
+            // state; read-only, revision unchanged.
+            "export_ifc" => match sanad_ifc::export_ifc(self.history.project()) {
+                Ok(ifc) => self.respond_ifc("ok", None, Some(ifc)),
+                Err(e) => self.respond("invalid", Some(e.to_string())),
+            },
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
         }
     }
 
     fn respond(&self, status: &'static str, message: Option<String>) -> String {
+        self.respond_ifc(status, message, None)
+    }
+
+    fn respond_ifc(
+        &self,
+        status: &'static str,
+        message: Option<String>,
+        ifc: Option<String>,
+    ) -> String {
         let project = self.history.project();
         let response = Response {
             contract_version: CONTRACT_VERSION,
@@ -468,6 +487,7 @@ impl SessionCore {
             project_json: project
                 .is_initialized()
                 .then(|| serde_json::to_string(project).unwrap_or_default()),
+            ifc,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -965,5 +985,26 @@ mod tests {
         assert_eq!(r["state"]["elements"][0]["name"], "جدار");
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"redo"}"#));
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn export_ifc_op_returns_step_and_keeps_revision() {
+        let mut s = SessionCore::new();
+        // Uninitialized: invalid, no ifc payload.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"export_ifc"}"#));
+        assert_eq!(r["status"], "invalid");
+        assert!(r.get("ifc").is_none());
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"CreateProject","id":"{pid}","name":"Tower"}}}}"#
+        )));
+        assert_eq!(r["revision"], 1);
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"export_ifc"}"#));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 1, "export is read-only");
+        let ifc = r["ifc"].as_str().unwrap();
+        assert!(ifc.contains("FILE_SCHEMA(('IFC4'));"));
+        assert!(ifc.contains("IFCPROJECT("));
+        assert!(ifc.contains("'Tower'"));
     }
 }

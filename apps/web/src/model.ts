@@ -92,6 +92,7 @@ export type CoreResponse = {
   state: ProjectState;
   takeoff_totals?: QuantityTotal[];
   project_json?: string | null;
+  ifc?: string; // SA-022: present only on export_ifc responses
   can_undo: boolean;
   can_redo: boolean;
 };
