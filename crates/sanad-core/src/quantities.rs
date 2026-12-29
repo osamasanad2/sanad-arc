@@ -337,9 +337,8 @@ fn opening_area(project: &Project, id: ElementId) -> f64 {
         .and_then(|t| project.type_by_id(t))
         .map(|t| &t.kind)
     {
-        Some(TypeKind::Door { width, height }) | Some(TypeKind::Window { width, height, .. }) => {
-            width.value() * height.value()
-        }
+        Some(TypeKind::Door { width, height, .. })
+        | Some(TypeKind::Window { width, height, .. }) => width.value() * height.value(),
         _ => 0.0,
     }
 }

@@ -1855,11 +1855,12 @@ fn opening_dimensions(project: &Project, element: &Element) -> Option<(f64, f64,
         .and_then(|t| project.type_by_id(t))
         .map(|t| &t.kind)
     {
-        Some(TypeKind::Door { width, height }) => Some((width.value(), height.value(), 0.0)),
+        Some(TypeKind::Door { width, height, .. }) => Some((width.value(), height.value(), 0.0)),
         Some(TypeKind::Window {
             width,
             height,
             sill_height,
+            ..
         }) => Some((width.value(), height.value(), sill_height.value())),
         _ => None,
     }
@@ -1958,6 +1959,7 @@ mod tests {
                 TypeKind::Door {
                     width: len(1.0),
                     height: len(2.1),
+                    material_id: None,
                 },
             ),
             (
@@ -1967,6 +1969,7 @@ mod tests {
                     width: len(1.2),
                     height: len(1.2),
                     sill_height: len(0.9),
+                    material_id: None,
                 },
             ),
         ];

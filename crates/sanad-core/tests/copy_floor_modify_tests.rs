@@ -90,6 +90,7 @@ fn setup() -> CommandHistory {
             kind: TypeKind::Door {
                 width: q(1.0),
                 height: q(2.1),
+                material_id: None,
             },
             parameters: Parameters::new(),
         },

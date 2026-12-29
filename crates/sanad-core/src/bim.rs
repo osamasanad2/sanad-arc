@@ -198,11 +198,16 @@ pub enum TypeKind {
     Door {
         width: Quantity<Length>,
         height: Quantity<Length>,
+        /// SA-042 material slot (serde default: older saves load).
+        #[serde(default)]
+        material_id: Option<MaterialId>,
     },
     Window {
         width: Quantity<Length>,
         height: Quantity<Length>,
         sill_height: Quantity<Length>,
+        #[serde(default)]
+        material_id: Option<MaterialId>,
     },
     /// SA-030 straight-run stair type; riser/tread are derived in core.
     Stair {
@@ -448,12 +453,13 @@ impl TypeKind {
             | TypeKind::Ramp { material_id, .. }
             | TypeKind::Ceiling { material_id, .. }
             | TypeKind::Component { material_id, .. }
+            | TypeKind::Door { material_id, .. }
+            | TypeKind::Window { material_id, .. }
             | TypeKind::Mesh { material_id }
             | TypeKind::Discipline { material_id, .. } => {
                 *material_id = material;
                 true
             }
-            TypeKind::Door { .. } | TypeKind::Window { .. } => false,
         }
     }
 
@@ -468,9 +474,10 @@ impl TypeKind {
             | TypeKind::Ramp { material_id, .. }
             | TypeKind::Ceiling { material_id, .. }
             | TypeKind::Component { material_id, .. }
+            | TypeKind::Door { material_id, .. }
+            | TypeKind::Window { material_id, .. }
             | TypeKind::Mesh { material_id }
             | TypeKind::Discipline { material_id, .. } => *material_id,
-            TypeKind::Door { .. } | TypeKind::Window { .. } => None,
         }
     }
 }
@@ -1085,7 +1092,7 @@ impl Project {
                         }
                     }
                 }
-                TypeKind::Door { width, height } => {
+                TypeKind::Door { width, height, .. } => {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.height_invalid", "height", *height)?;
                 }
@@ -1093,6 +1100,7 @@ impl Project {
                     width,
                     height,
                     sill_height,
+                    ..
                 } => {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.height_invalid", "height", *height)?;
@@ -1336,7 +1344,7 @@ impl Project {
             } => {
                 let element_type = self.require_type("door.type_not_found", *type_id, "door")?;
                 let (width, height) = match element_type.kind {
-                    TypeKind::Door { width, height } => (width.value(), height.value()),
+                    TypeKind::Door { width, height, .. } => (width.value(), height.value()),
                     _ => unreachable!("family checked above"),
                 };
                 self.check_opening("door", *host_wall, *offset_along_wall, width, 0.0, height)
@@ -1353,6 +1361,7 @@ impl Project {
                         width,
                         height,
                         sill_height,
+                        ..
                     } => (width.value(), height.value(), sill_height.value()),
                     _ => unreachable!("family checked above"),
                 };

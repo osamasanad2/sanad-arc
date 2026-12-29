@@ -4,6 +4,7 @@ import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
 import type { AnalysisOverlay } from './model';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { uLen } from './units';
 
 // SA-018: Three.js 3D view. Geometry is derived ONLY from core state
 // (prisms: profile + extrusion, per ADR-0007). Openings are rendered by
@@ -65,8 +66,8 @@ type ElementState = { id: string; name: string; kind: ElementKind;
 type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
-  | { family: 'door'; width: number; height: number }
-  | { family: 'window'; width: number; height: number; sill_height: number }
+  | { family: 'door'; width: number; height: number; material_id: string | null }
+  | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
@@ -236,10 +237,21 @@ export default function View3D({
   onDragOpening,
   analysisOverlay = null,
   animFrame = null,
+  selectedIds = [],
+  editTool = 'select',
+  snapEnabled = true,
+  snapEndpoint = true,
+  onEditMove,
+  onEditCopy,
+  onEditRotate,
+  onEditMirror,
+  onEditScale,
+  onWallGrip,
+  onTrimPick,
 }: {
   state: View3DState;
   selectedId: string | null;
-  onSelect: (id: string | null) => void;
+  onSelect: (id: string | null, additive?: boolean) => void;
   hint: string;
   /** SA-021 ViewCube sync: camera spherical angles (azimuth/polar). */
   onOrientation?: (azimuth: number, polar: number) => void;
@@ -262,7 +274,7 @@ export default function View3D({
     indices: number[] } | null;
   onMeshSelect?: (sel: { elementId: string; mode: 'vertex' | 'edge' | 'face';
     indices: number[] } | null) => void;
-  onMeshDrag?: (id: string, delta: { x: number; y: number; z: number }) => void;
+  onMeshDrag?: (id: string, delta: { x: number; y: number; z: number }, indices?: number[]) => void;
   /** SA-032: place hosted door/window by clicking a wall face in 3D. */
   placementTool?: 'door' | 'window' | null;
   openingSize?: { width: number; height: number; sill: number };
@@ -274,6 +286,19 @@ export default function View3D({
   animFrame?: { camera: { azimuthDeg: number; polarDeg: number; radiusScale: number } | null;
     sun: { azimuthDeg: number; altitudeDeg: number } | null;
     build01: number | null; doorDeg: number | null } | null;
+  /** SA-042 3D editing parity. */
+  selectedIds?: string[];
+  editTool?: string;
+  snapEnabled?: boolean;
+  snapEndpoint?: boolean;
+  onEditMove?: (ids: string[], delta: { x: number; y: number; z: number }) => void;
+  onEditCopy?: (ids: string[], delta: { x: number; y: number; z: number }) => void;
+  onEditRotate?: (ids: string[], pivot: Point, angleRad: number) => void;
+  onEditMirror?: (ids: string[], axisPoint: Point, axisAngleRad: number) => void;
+  onEditScale?: (id: string, pivot: Point, factor: number) => void;
+  onWallGrip?: (id: string, grip: 'start' | 'end' | 'top',
+    point: Point, height: number | null) => void;
+  onTrimPick?: (id: string | null, point: Point) => void;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -289,6 +314,13 @@ export default function View3D({
   meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId };
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
   placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
+  const editRef = useRef({ selectedIds, editTool, snapEnabled, snapEndpoint,
+    onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick });
+  editRef.current = { selectedIds, editTool, snapEnabled, snapEndpoint,
+    onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick };
+  const [readout, setReadout] = useState<string | null>(null);
+  const readoutRef = useRef(setReadout);
+  readoutRef.current = setReadout;
   const orientationRef = useRef(onOrientation);
   orientationRef.current = onOrientation;
   const lastAnglesRef = useRef<{ azimuth: number; polar: number } | null>(null);
@@ -602,7 +634,8 @@ export default function View3D({
     // Precedence: placement tool, then mesh sub-object, then opening drag.
     let downAt: { x: number; y: number } | null = null;
     let meshDrag: { id: string; planeY: number; start: THREE.Vector3;
-      current: THREE.Vector3 } | null = null;
+      current: THREE.Vector3; startClient: { x: number; y: number };
+      delta: { x: number; y: number; z: number }; indices: number[] } | null = null;
     const ghost = new THREE.Mesh(
       new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshBasicMaterial({
@@ -665,7 +698,7 @@ export default function View3D({
     };
     let dragOpening: {
       id: string; wall: ElementState; width: number; height: number;
-      sill: number; offset: number; moved: boolean;
+      sill: number; offset: number; moved: boolean; copy: boolean; startOffset: number;
     } | null = null;
     const openingDims = (opening: ElementState) => {
       if (opening.kind.kind !== 'door' && opening.kind.kind !== 'window') return null;
@@ -678,47 +711,326 @@ export default function View3D({
         sill: type.kind.family === 'window' ? type.kind.sill_height : 0,
       };
     };
-    const onDown = (e: PointerEvent) => {
-      downAt = { x: e.clientX, y: e.clientY };
-      if (placementRef.current.placementTool) return;
-      const m = meshRef.current;
-      if (m.meshMode !== 'object' && m.meshSelection?.indices.length) {
-        const { ray, hit } = pick(e);
-        if (hit && hit.object.userData.elementId === m.meshSelection.elementId) {
-          const planeY = hit.point.y;
-          const start = new THREE.Vector3();
-          if (ray.ray.intersectPlane(
-            new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY), start)) {
-            meshDrag = { id: m.meshSelection.elementId, planeY, start, current: start.clone() };
-            if (controlsRef.current) controlsRef.current.enabled = false;
-            return;
-          }
-        }
+    // ---- SA-042 3D editing parity ----
+    // Click select (Shift adds), drag move on the ground plane,
+    // Shift-drag vertical, rotate ring, scale corner grips, wall
+    // endpoint/top grips, mesh sub-object drag incl. Z, Mirror/Trim
+    // picks, live dimension readout, 0.1 m grid + endpoint snap.
+    // Preview transforms scene nodes only; release dispatches ONE
+    // core command via callbacks and core state rebuilds the model.
+    type PreviewNode = { node: THREE.Object3D; pos: THREE.Vector3;
+      rotY: number; scale: THREE.Vector3 };
+    let preview: PreviewNode[] = [];
+    const capturePreview = (ids: string[]) => {
+      preview = model.children
+        .filter((c) => ((c.userData.elementIds as string[] | undefined) ?? [])
+          .some((id) => ids.includes(id)))
+        .map((node) => ({ node, pos: node.position.clone(),
+          rotY: node.rotation.y, scale: node.scale.clone() }));
+    };
+    const restorePreview = () => {
+      for (const p of preview) {
+        p.node.position.copy(p.pos);
+        p.node.rotation.y = p.rotY;
+        p.node.scale.copy(p.scale);
       }
-      const hit = rayAt(e).intersectObjects(model.children, true)[0];
+      preview = [];
+    };
+    const snapStep = (v: number) => editRef.current.snapEnabled
+      ? Math.round(v * 10) / 10 : Math.round(v * 100) / 100;
+    const anchorPlanPoints = (exclude: string[]): Point[] => {
+      const pts: Point[] = [];
+      for (const el of placementRef.current.state.elements) {
+        if (exclude.includes(el.id)) continue;
+        const k = el.kind;
+        if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'stair'
+            || k.kind === 'ramp' || k.kind === 'room_separator') pts.push(k.start, k.end);
+        else if (k.kind === 'column' || k.kind === 'component') pts.push(k.position);
+        else if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling')
+          pts.push(...k.boundary);
+        else if (k.kind === 'mesh') pts.push(...k.vertices.map((v) => ({ x: v.x, y: v.y })));
+        else if (k.kind === 'discipline' && k.shape.shape === 'segment')
+          pts.push(k.shape.start, k.shape.end);
+        else if (k.kind === 'discipline' && k.shape.shape === 'point') pts.push(k.shape.position);
+      }
+      return pts;
+    };
+    const snapPlan = (p: Point, exclude: string[] = []): Point => {
+      if (editRef.current.snapEndpoint) {
+        let best: Point | null = null;
+        let bestD = 0.25;
+        for (const a of anchorPlanPoints(exclude)) {
+          const d = Math.hypot(a.x - p.x, a.y - p.y);
+          if (d < bestD) { bestD = d; best = a; }
+        }
+        if (best) return { ...best };
+      }
+      return { x: snapStep(p.x), y: snapStep(p.y) };
+    };
+    const groundPlan = (e: PointerEvent, planeY: number): Point | null => {
+      const pt = new THREE.Vector3();
+      if (!rayAt(e).ray.intersectPlane(
+        new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY), pt)) return null;
+      return { x: pt.x, y: -pt.z };
+    };
+    const verticalAt = (e: PointerEvent, through: THREE.Vector3): number | null => {
+      const cam = cameraRef.current ?? camera;
+      const fwd = new THREE.Vector3();
+      cam.getWorldDirection(fwd);
+      fwd.y = 0;
+      if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+      fwd.normalize();
+      const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(fwd, through);
+      const pt = new THREE.Vector3();
+      if (!rayAt(e).ray.intersectPlane(plane, pt)) return null;
+      return pt.y;
+    };
+    const idOfHit = (hit: THREE.Intersection | undefined): string | undefined => {
       let node: THREE.Object3D | null = hit?.object ?? null;
       while (node && !node.userData.elementId) node = node.parent;
-      const id = node?.userData.elementId as string | undefined;
+      return node?.userData.elementId as string | undefined;
+    };
+    const gripOfHit = (hits: THREE.Intersection[]) => {
+      for (const hit of hits.slice(0, 6)) {
+        if (hit.object.userData.editGrip) return hit;
+      }
+      return null;
+    };
+    type EditDrag = {
+      kind: 'move' | 'copy' | 'rotate' | 'scale' | 'wall-start' | 'wall-end' | 'wall-top';
+      ids: string[]; planeY: number; startPlan: Point; startClient: { x: number; y: number };
+      startPoint3: THREE.Vector3; pivot: Point; startAngle: number; startDist: number;
+      delta: { x: number; y: number; z: number }; angle: number; factor: number;
+      point: Point; height: number; startHeight: number; moved: boolean;
+      gripObject: THREE.Object3D | null; gripStartY: number;
+    };
+    let editDrag: EditDrag | null = null;
+    let mirrorFirst: Point | null = null;
+    let handledClick = false;
+    const selectionIds = () => editRef.current.selectedIds.length
+      ? editRef.current.selectedIds
+      : (meshRef.current.selectedId ? [meshRef.current.selectedId] : []);
+
+    const onDown = (e: PointerEvent) => {
+      downAt = { x: e.clientX, y: e.clientY };
+      handledClick = false;
+      if (placementRef.current.placementTool || camRef.current.mode !== 'orbit') return;
+      if (e.button !== 0) return;
+      const edit = editRef.current;
+      const hits = rayAt(e).intersectObjects(model.children, true);
+      const hit = hits[0];
+      const gripHit = gripOfHit(hits);
+      // Mirror: two ground/element clicks define the axis.
+      if (edit.editTool === 'mirror') {
+        const raw = hit ? { x: hit.point.x, y: -hit.point.z }
+          : groundPlan(e, 0);
+        if (!raw) return;
+        const p = snapPlan(raw, selectionIds());
+        if (!mirrorFirst) {
+          mirrorFirst = p;
+          readoutRef.current(`Mirror axis: ${uLen(p.x)}, ${uLen(p.y)} — pick second point`);
+        } else {
+          const angle = Math.atan2(p.y - mirrorFirst.y, p.x - mirrorFirst.x);
+          edit.onEditMirror?.(selectionIds(), mirrorFirst, angle);
+          readoutRef.current(`Mirror ${(angle * 180 / Math.PI).toFixed(1)}°`);
+          mirrorFirst = null;
+        }
+        handledClick = true;
+        return;
+      }
+      if (edit.editTool === 'trim') {
+        const raw = hit ? { x: hit.point.x, y: -hit.point.z } : groundPlan(e, 0);
+        if (raw) edit.onTrimPick?.(idOfHit(hit) ?? null, snapPlan(raw));
+        handledClick = true;
+        return;
+      }
+      // Grips first (rotate ring / scale corners / wall grips).
+      if (gripHit && meshRef.current.meshMode === 'object') {
+        const grip = gripHit.object.userData.editGrip as EditDrag['kind'];
+        const id = gripHit.object.userData.elementId as string;
+        const pivot = (gripHit.object.userData.pivot as Point | undefined)
+          ?? { x: gripHit.point.x, y: -gripHit.point.z };
+        const planeY = gripHit.point.y;
+        const startPlan = groundPlan(e, planeY) ?? pivot;
+        editDrag = {
+          kind: grip, ids: grip === 'rotate' ? selectionIds() : [id],
+          planeY, startPlan, startClient: { x: e.clientX, y: e.clientY },
+          startPoint3: gripHit.point.clone(), pivot,
+          startAngle: Math.atan2(startPlan.y - pivot.y, startPlan.x - pivot.x),
+          startDist: Math.max(0.05, Math.hypot(startPlan.x - pivot.x, startPlan.y - pivot.y)),
+          delta: { x: 0, y: 0, z: 0 }, angle: 0, factor: 1,
+          point: startPlan,
+          height: (gripHit.object.userData.wallHeight as number | undefined) ?? 0,
+          startHeight: (gripHit.object.userData.wallHeight as number | undefined) ?? 0,
+          moved: false, gripObject: gripHit.object,
+          gripStartY: gripHit.object.position.y,
+        };
+        if (grip === 'rotate' || grip === 'scale') capturePreview(editDrag.ids);
+        controls.enabled = false;
+        return;
+      }
+      // Mesh sub-object: pick (Shift adds) and drag in one gesture.
+      const m = meshRef.current;
+      if (m.meshMode !== 'object' && m.selectedId) {
+        const subKey = m.meshMode === 'vertex' ? 'meshVertex'
+          : m.meshMode === 'edge' ? 'meshEdge' : 'meshFace';
+        const subHit = hits.find((h) => typeof h.object.userData[subKey] === 'number'
+          && h.object.userData.elementId === m.selectedId);
+        if (subHit) {
+          const index = subHit.object.userData[subKey] as number;
+          const base = e.shiftKey && m.meshSelection?.elementId === m.selectedId
+            && m.meshSelection.mode === m.meshMode ? m.meshSelection.indices : [];
+          const indices = base.includes(index) ? base : [...base, index];
+          m.onMeshSelect?.({ elementId: m.selectedId, mode: m.meshMode, indices });
+          meshDrag = { id: m.selectedId, planeY: subHit.point.y,
+            start: subHit.point.clone(), current: subHit.point.clone(),
+            startClient: { x: e.clientX, y: e.clientY }, delta: { x: 0, y: 0, z: 0 },
+            indices };
+          controls.enabled = false;
+          return;
+        }
+      }
+      const id = idOfHit(hit);
       const opening = placementRef.current.state.elements.find((el) => el.id === id);
-      if (opening && (opening.kind.kind === 'door' || opening.kind.kind === 'window')) {
+      if (opening && (opening.kind.kind === 'door' || opening.kind.kind === 'window')
+          && (edit.editTool === 'select' || edit.editTool === 'move' || edit.editTool === 'copy')) {
         const wall = wallOf(opening.kind.host_wall);
         const dims = openingDims(opening);
         if (wall && dims) {
           dragOpening = {
             id: opening.id, wall, ...dims,
             offset: opening.kind.offset_along_wall, moved: false,
+            copy: edit.editTool === 'copy',
+            startOffset: opening.kind.offset_along_wall,
           };
           controls.enabled = false;
+          return;
         }
       }
+      // Element body drag: select/move/copy tools.
+      if (id && hit && (edit.editTool === 'select' || edit.editTool === 'move'
+          || edit.editTool === 'copy')) {
+        const ids = selectionIds().includes(id) ? selectionIds() : [id];
+        const startPlan = { x: hit.point.x, y: -hit.point.z };
+        editDrag = {
+          kind: edit.editTool === 'copy' ? 'copy' : 'move', ids,
+          planeY: hit.point.y, startPlan,
+          startClient: { x: e.clientX, y: e.clientY },
+          startPoint3: hit.point.clone(), pivot: startPlan,
+          startAngle: 0, startDist: 1, delta: { x: 0, y: 0, z: 0 },
+          angle: 0, factor: 1, point: startPlan, height: 0, startHeight: 0,
+          moved: false, gripObject: null, gripStartY: 0,
+        };
+        capturePreview(ids);
+        controls.enabled = false;
+      }
+    };
+    const applyPreviewMove = (d: { x: number; y: number; z: number }) => {
+      for (const p of preview)
+        p.node.position.set(p.pos.x + d.x, p.pos.y + d.z, p.pos.z - d.y);
     };
     const onDragMove = (e: PointerEvent) => {
-      if (!meshDrag) return;
-      const { ray } = pick(e);
-      const pt = new THREE.Vector3();
-      if (ray.ray.intersectPlane(
-        new THREE.Plane(new THREE.Vector3(0, 1, 0), -meshDrag.planeY), pt)) {
-        meshDrag.current = pt;
+      if (meshDrag) {
+        let delta: { x: number; y: number; z: number };
+        if (e.shiftKey) {
+          const y = verticalAt(e, meshDrag.start);
+          delta = { x: 0, y: 0, z: y === null ? 0 : snapStep(y - meshDrag.start.y) };
+        } else {
+          const p = groundPlan(e, meshDrag.planeY);
+          if (!p) return;
+          delta = { x: snapStep(p.x - meshDrag.start.x),
+            y: snapStep(p.y - (-meshDrag.start.z)), z: 0 };
+        }
+        meshDrag.delta = delta;
+        meshDrag.current = meshDrag.start.clone()
+          .add(new THREE.Vector3(delta.x, delta.z, -delta.y));
+        readoutRef.current(
+          `Mesh Δ ${uLen(delta.x)}, ${uLen(delta.y)}, ${uLen(delta.z)}`);
+        return;
+      }
+      if (!editDrag) return;
+      const d = editDrag;
+      if (Math.hypot(e.clientX - d.startClient.x, e.clientY - d.startClient.y) > 4)
+        d.moved = true;
+      if (d.kind === 'move' || d.kind === 'copy') {
+        if (e.shiftKey) {
+          const y = verticalAt(e, d.startPoint3);
+          d.delta = { ...d.delta, z: y === null ? d.delta.z : snapStep(y - d.startPoint3.y) };
+        } else {
+          const p = groundPlan(e, d.planeY);
+          if (!p) return;
+          let dx = snapStep(p.x - d.startPlan.x);
+          let dy = snapStep(p.y - d.startPlan.y);
+          // Endpoint snap: dragged anchors onto other elements' anchors.
+          if (editRef.current.snapEndpoint) {
+            outer: for (const a of anchorPlanPoints(d.ids)) {
+              for (const t of anchorPlanPoints(
+                placementRef.current.state.elements.map((el) => el.id)
+                  .filter((id) => !d.ids.includes(id)))) {
+                if (Math.hypot(a.x - (t.x + dx), a.y - (t.y + dy)) < 0.25) {
+                  dx = Math.round((a.x - t.x) * 100) / 100;
+                  dy = Math.round((a.y - t.y) * 100) / 100;
+                  break outer;
+                }
+              }
+            }
+          }
+          d.delta = { x: dx, y: dy, z: d.delta.z };
+        }
+        applyPreviewMove(d.delta);
+        readoutRef.current(
+          `${d.kind === 'copy' ? 'Copy' : 'Move'} Δ ${uLen(d.delta.x)}, ${uLen(d.delta.y)}, ${uLen(d.delta.z)}`
+          + ` · ${uLen(Math.hypot(d.delta.x, d.delta.y, d.delta.z))}`);
+      } else if (d.kind === 'rotate') {
+        const p = groundPlan(e, d.planeY);
+        if (!p) return;
+        let angle = Math.atan2(p.y - d.pivot.y, p.x - d.pivot.x) - d.startAngle;
+        if (!e.altKey && editRef.current.snapEnabled)
+          angle = Math.round(angle / (Math.PI / 36)) * (Math.PI / 36);
+        d.angle = angle;
+        for (const pv of preview) {
+          const plan = { x: pv.pos.x, y: -pv.pos.z };
+          const rx = d.pivot.x + (plan.x - d.pivot.x) * Math.cos(angle)
+            - (plan.y - d.pivot.y) * Math.sin(angle);
+          const ry = d.pivot.y + (plan.x - d.pivot.x) * Math.sin(angle)
+            + (plan.y - d.pivot.y) * Math.cos(angle);
+          pv.node.position.set(rx, pv.pos.y, -ry);
+          pv.node.rotation.y = pv.rotY + angle;
+        }
+        readoutRef.current(`Rotate ${(angle * 180 / Math.PI).toFixed(1)}°`);
+      } else if (d.kind === 'scale') {
+        const p = groundPlan(e, d.planeY);
+        if (!p) return;
+        let factor = Math.hypot(p.x - d.pivot.x, p.y - d.pivot.y) / d.startDist;
+        factor = Math.max(0.1, Math.min(10,
+          editRef.current.snapEnabled ? Math.round(factor * 20) / 20 : factor));
+        d.factor = factor;
+        for (const pv of preview) {
+          pv.node.position.set(
+            d.pivot.x + (pv.pos.x - d.pivot.x) * factor, pv.pos.y,
+            -(d.pivot.y + (-pv.pos.z - d.pivot.y) * factor));
+          pv.node.scale.set(pv.scale.x * factor, pv.scale.y * factor, pv.scale.z * factor);
+        }
+        readoutRef.current(`Scale ×${factor.toFixed(2)}`);
+      } else if (d.kind === 'wall-start' || d.kind === 'wall-end') {
+        const p = groundPlan(e, d.planeY);
+        if (!p) return;
+        d.point = snapPlan(p, d.ids);
+        const wall = placementRef.current.state.elements.find((el) => el.id === d.ids[0]);
+        if (wall?.kind.kind === 'wall') {
+          const other = d.kind === 'wall-start' ? wall.kind.end : wall.kind.start;
+          const len = Math.hypot(d.point.x - other.x, d.point.y - other.y);
+          const ang = Math.atan2(d.point.y - other.y, d.point.x - other.x) * 180 / Math.PI;
+          readoutRef.current(`Wall ${uLen(len)} · ${ang.toFixed(1)}°`);
+        }
+        if (d.gripObject) d.gripObject.position.set(
+          d.point.x, d.gripObject.position.y, -d.point.y);
+      } else if (d.kind === 'wall-top') {
+        const y = verticalAt(e, d.startPoint3);
+        if (y === null) return;
+        d.height = Math.max(0.1, snapStep(d.startHeight + (y - d.startPoint3.y)));
+        if (d.gripObject) d.gripObject.position.y = d.gripStartY + (d.height - d.startHeight);
+        readoutRef.current(`Wall height ${uLen(d.height)}`);
       }
     };
     const onMove = (e: PointerEvent) => {
@@ -736,9 +1048,12 @@ export default function View3D({
         if (rayAt(e).ray.intersectPlane(plane, point)) {
           const offset = offsetOnWall(wall, point, dragOpening.width);
           if (offset !== null) {
-            dragOpening.offset = offset;
+            dragOpening.offset = snapStep(offset);
             dragOpening.moved = true;
-            showGhost(wall, offset, dragOpening.width, dragOpening.height, dragOpening.sill);
+            showGhost(wall, dragOpening.offset, dragOpening.width,
+              dragOpening.height, dragOpening.sill);
+            readoutRef.current(
+              `${dragOpening.copy ? 'Copy' : 'Move'} opening · offset ${uLen(dragOpening.offset)}`);
           }
         }
         return;
@@ -748,64 +1063,83 @@ export default function View3D({
         return;
       }
       const hit = rayAt(e).intersectObjects(model.children, true)[0];
-      let node: THREE.Object3D | null = hit?.object ?? null;
-      while (node && !node.userData.elementId) node = node.parent;
-      const wall = wallOf(node?.userData.elementId as string | undefined);
+      const wall = wallOf(idOfHit(hit));
       if (wall && hit) {
         const offset = offsetOnWall(wall, hit.point, placement.openingSize.width);
         if (offset !== null) {
           showGhost(wall, offset, placement.openingSize.width,
             placement.openingSize.height, placement.openingSize.sill);
+          readoutRef.current(`Offset ${uLen(offset)}`);
           return;
         }
       }
       ghost.visible = false;
     };
     const onUp = (e: PointerEvent) => {
+      const edit = editRef.current;
+      if (handledClick) { handledClick = false; downAt = null; return; }
       if (meshDrag) {
-        const d = meshDrag.current.clone().sub(meshDrag.start);
-        const id = meshDrag.id;
+        const finished = meshDrag;
         meshDrag = null;
-        if (controlsRef.current && camRef.current.mode === 'orbit') {
-          controlsRef.current.enabled = true;
-        }
-        if (Math.hypot(d.x, d.z) > 0.01) {
-          // Three.js (x, up, -y-plan) -> plan delta (x, -z, 0).
-          meshRef.current.onMeshDrag?.(id, { x: d.x, y: -d.z, z: 0 });
+        controls.enabled = camRef.current.mode === 'orbit';
+        const d = finished.delta;
+        if (Math.hypot(d.x, d.y, d.z) > 0.005) {
+          meshRef.current.onMeshDrag?.(finished.id, d, finished.indices);
           downAt = null;
           return;
         }
+        downAt = null;
+        return;
+      }
+      if (editDrag) {
+        const d = editDrag;
+        editDrag = null;
+        restorePreview();
+        controls.enabled = camRef.current.mode === 'orbit';
+        if (d.moved) {
+          if ((d.kind === 'move' || d.kind === 'copy')
+              && Math.hypot(d.delta.x, d.delta.y, d.delta.z) > 0.005) {
+            if (d.kind === 'copy') edit.onEditCopy?.(d.ids, d.delta);
+            else edit.onEditMove?.(d.ids, d.delta);
+          } else if (d.kind === 'rotate' && Math.abs(d.angle) > 0.001) {
+            edit.onEditRotate?.(d.ids, d.pivot, d.angle);
+          } else if (d.kind === 'scale' && Math.abs(d.factor - 1) > 0.001) {
+            edit.onEditScale?.(d.ids[0], d.pivot, d.factor);
+          } else if (d.kind === 'wall-start' || d.kind === 'wall-end') {
+            edit.onWallGrip?.(d.ids[0], d.kind === 'wall-start' ? 'start' : 'end',
+              d.point, null);
+          } else if (d.kind === 'wall-top') {
+            edit.onWallGrip?.(d.ids[0], 'top', d.point, d.height);
+          }
+          downAt = null;
+          return;
+        }
+        // Click on a grip/body falls through to selection below.
       }
       if (dragOpening) {
         const finished = dragOpening;
         dragOpening = null;
         ghost.visible = false;
         controls.enabled = camRef.current.mode === 'orbit';
-        if (finished.moved) {
-          placementRef.current.onDragOpening?.(finished.id, finished.offset);
+        if (finished.moved
+            && Math.abs(finished.offset - finished.startOffset) > 0.005) {
+          if (finished.copy && finished.wall.kind.kind === 'wall') {
+            const { start, end } = finished.wall.kind;
+            const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+            const along = finished.offset - finished.startOffset;
+            edit.onEditCopy?.([finished.id], {
+              x: (end.x - start.x) / len * along,
+              y: (end.y - start.y) / len * along, z: 0 });
+          } else {
+            placementRef.current.onDragOpening?.(finished.id, finished.offset);
+          }
           downAt = null;
           return;
         }
       }
       if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return;
       const { hit } = pick(e);
-      const m = meshRef.current;
-      const subKey = m.meshMode === 'vertex' ? 'meshVertex'
-        : m.meshMode === 'edge' ? 'meshEdge'
-        : m.meshMode === 'face' ? 'meshFace' : null;
-      if (subKey && hit && typeof hit.object.userData[subKey] === 'number'
-          && hit.object.userData.elementId === m.selectedId) {
-        const index = hit.object.userData[subKey] as number;
-        const base = e.shiftKey && m.meshSelection?.elementId === m.selectedId
-          && m.meshSelection.mode === m.meshMode ? m.meshSelection.indices : [];
-        m.onMeshSelect?.({ elementId: m.selectedId as string,
-          mode: m.meshMode as 'vertex' | 'edge' | 'face',
-          indices: base.includes(index) ? base : [...base, index] });
-        return;
-      }
-      let node: THREE.Object3D | null = hit?.object ?? null;
-      while (node && !node.userData.elementId) node = node.parent;
-      const id = node?.userData.elementId as string | undefined;
+      const id = idOfHit(hit);
       const placement = placementRef.current;
       if (placement.placementTool && placement.openingSize && hit) {
         const wall = wallOf(id);
@@ -815,7 +1149,7 @@ export default function View3D({
           return;
         }
       }
-      selectRef.current(id ?? null);
+      selectRef.current(id ?? null, e.shiftKey);
     };
     let lookAt: { x: number; y: number } | null = null;
     const onLookDown = (e: PointerEvent) => { lookAt = { x: e.clientX, y: e.clientY }; };
@@ -863,7 +1197,7 @@ export default function View3D({
         (disposable.material as THREE.Material | undefined)?.dispose();
       });
     }
-    buildModel(model, state, selectedId, meshMode, meshSelection);
+    buildModel(model, state, selectedId, meshMode, meshSelection, selectedIds);
     // SA-041: tag each top-level node with its element base elevation
     // so construction phasing can reveal level by level.
     const elevOf = (id: string | undefined): number => {
@@ -875,8 +1209,12 @@ export default function View3D({
     };
     for (const child of model.children) {
       let id: string | undefined;
-      child.traverse((n) => { if (!id && n.userData.elementId) id = n.userData.elementId as string; });
+      const ids = new Set<string>();
+      child.traverse((n) => {
+        if (n.userData.elementId) { ids.add(n.userData.elementId as string); if (!id) id = n.userData.elementId as string; }
+      });
       child.userData.animElev = elevOf(id);
+      child.userData.elementIds = [...ids];
     }
 
     // Refit the presentation plinth to the model bounds (+ margin)
@@ -929,7 +1267,17 @@ export default function View3D({
       }
     }
     if (state.elements.length === 0) framedForRef.current = null;
-  }, [state, selectedId, meshMode, meshSelection, texturesReady]);
+    }, [state, selectedId, selectedIds, meshMode, meshSelection, texturesReady]);
+
+  // SA-042 dimension readout for the primary selection (drag updates
+  // override it live; core state change restores the measured size).
+  useEffect(() => {
+    const el = state.elements.find((e) => e.id === selectedId);
+    if (!el) { setReadout(null); return; }
+    const b = elementBounds(state, el);
+    if (!b) { setReadout(el.name); return; }
+    setReadout(`${el.name} · ${uLen(b.maxX - b.minX)} × ${uLen(b.maxY - b.minY)} × ${uLen(Math.max(0, b.topY - b.baseY))}`);
+  }, [state, selectedId]);
 
   // SA-038: deformed-shape overlay — member polylines displaced by
   // core nodal displacements x scale, coloured by |moment| or
@@ -1245,6 +1593,10 @@ export default function View3D({
       <div className="sa-hint-pill pointer-events-none absolute left-3 top-3">
         {camMode === 'orbit' ? hint : `${camMode === 'walk' ? 'Walk' : 'Fly'} · WASD move · drag look · Q/E down/up · Shift fast`}
       </div>
+      {readout && (
+        <div className="pointer-events-none absolute bottom-16 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full border border-amber-300/50 bg-[#1c1206]/85 px-3.5 py-1.5 font-mono text-[12px] font-semibold text-amber-100 shadow-xl backdrop-blur"
+          dir="ltr" role="status">{readout}</div>
+      )}
       {analysisOverlay && (
         <div className="pointer-events-none absolute bottom-3 right-3 z-10 rounded-xl border border-cyan-300/30 bg-[#061423]/85 px-3 py-2 text-[11px] text-cyan-50 shadow-xl backdrop-blur">
           <div className="font-bold">
@@ -1417,7 +1769,10 @@ function buildModel(
   meshMode: 'object' | 'vertex' | 'edge' | 'face' = 'object',
   meshSelection: { elementId: string; mode: 'vertex' | 'edge' | 'face';
     indices: number[] } | null = null,
+  selectedIds: string[] = [],
 ): void {
+  const selectedSet = new Set(selectedIds.length ? selectedIds
+    : (selectedId ? [selectedId] : []));
   const typeById = (id: string) => state.types.find((t) => t.id === id);
   // SA-039: resolve each element's material appearance via its type.
   appearanceByElement.clear();
@@ -1443,7 +1798,7 @@ function buildModel(
 
   for (const el of state.elements) {
     const k = el.kind;
-    const selected = el.id === selectedId;
+    const selected = selectedSet.has(el.id);
     if (k.kind === 'wall') {
       const type = typeById(k.type_id);
       const thickness = type && 'thickness' in type.kind ? type.kind.thickness : 0.2;
@@ -1488,16 +1843,16 @@ function buildModel(
           cursor + side / 2, height / 2, 0);
         const cx = opening.offset + opening.width / 2;
         // Sill piece below, lintel above; glazed/door leaf inset in between.
-        box(group, opening.id, wallKind, opening.id === selectedId,
+        box(group, opening.id, wallKind, selectedSet.has(opening.id),
           opening.width, opening.sill, thickness, cx, opening.sill / 2, 0);
         const lintelBase = opening.sill + opening.oHeight;
-        box(group, opening.id, wallKind, opening.id === selectedId,
+        box(group, opening.id, wallKind, selectedSet.has(opening.id),
           opening.width, height - lintelBase, thickness,
           cx, lintelBase + (height - lintelBase) / 2, 0);
         // Leaf/glass inset, framed: aluminum frame + mullion for
         // windows; wood leaf with raised panels + brass handles for
         // doors. All detail parts carry the opening's elementId.
-        const openingSelected = opening.id === selectedId;
+        const openingSelected = selectedSet.has(opening.id);
         const leafDepth = Math.min(0.05, thickness);
         const frameDepth = Math.max(leafDepth, Math.min(thickness * 0.92, 0.14));
         const frameW = 0.055;
@@ -1870,7 +2225,21 @@ function buildModel(
         });
       }
     }
+    if (k.kind === 'room_separator') {
+      const len = Math.hypot(k.end.x - k.start.x, k.end.y - k.start.y);
+      const group = new THREE.Group();
+      group.position.set(k.start.x, elevation(k.level), -k.start.y);
+      group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
+      model.add(group);
+      box(group, el.id, 'accent', selected, len, 0.08, 0.04, len / 2, 0.04, 0);
+    }
     // door/window render inside their host wall decomposition; generic: none.
+  }
+  // SA-042 edit grips for the primary selection (object mode only;
+  // mesh sub-object modes keep their vertex/edge/face picking).
+  if (selectedId && meshMode === 'object') {
+    const el = state.elements.find((e) => e.id === selectedId);
+    if (el) addEditGrips(model, state, el);
   }
   // SA-023: rooms as translucent volumes from the core-derived boundary.
   for (const room of state.rooms ?? []) {
@@ -1893,13 +2262,180 @@ function buildModel(
       depth: Math.max(0.1, height - 0.05), bevelEnabled: false,
     });
     const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-      color: room.element_id === selectedId ? 0xf59e0b : 0x38bdf8,
-      transparent: true, opacity: room.element_id === selectedId ? 0.22 : 0.1,
+      color: selectedSet.has(room.element_id) ? 0xf59e0b : 0x38bdf8,
+      transparent: true, opacity: selectedSet.has(room.element_id) ? 0.22 : 0.1,
       roughness: 0.4, depthWrite: false,
     }));
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = elevation(el.kind.level) + 0.02;
     mesh.userData.elementId = room.element_id;
     model.add(mesh);
+  }
+}
+
+/** SA-042 plan bounds + vertical span of an element, derived only
+ * from core state (types/levels/computed footprints). */
+function elementBounds(state: View3DState, el: ElementState):
+  { minX: number; maxX: number; minY: number; maxY: number;
+    baseY: number; topY: number; cx: number; cy: number } | null {
+  const elevation = (id: string) => state.levels.find((l) => l.id === id)?.elevation ?? 0;
+  const typeOf = (id: string) => state.types.find((t) => t.id === id);
+  const k = el.kind;
+  let pts: Point[] = [];
+  let baseY = 0;
+  let topY = 0;
+  const span = (base: string, top: string | null, unconnected: number | null) => {
+    baseY = elevation(base);
+    topY = top ? elevation(top) : baseY + (unconnected ?? 0);
+  };
+  switch (k.kind) {
+    case 'wall': case 'stair': case 'ramp':
+      pts = [k.start, k.end]; span(k.base_level, k.top_level, k.unconnected_height); break;
+    case 'beam': {
+      pts = [k.start, k.end];
+      const depth = (() => { const t = typeOf(k.type_id);
+        return t && 'depth' in t.kind ? t.kind.depth : 0.5; })();
+      topY = elevation(k.level) + k.elevation_offset; baseY = topY - depth; break;
+    }
+    case 'floor': {
+      pts = k.boundary;
+      const t = typeOf(k.type_id);
+      const th = t && 'thickness' in t.kind ? t.kind.thickness : 0.15;
+      topY = elevation(k.level); baseY = topY - th; break;
+    }
+    case 'roof': case 'ceiling': {
+      pts = k.boundary;
+      baseY = elevation(k.level) + k.elevation_offset;
+      const ridge = k.kind === 'roof'
+        ? ((state.roofs ?? []).find((r) => r.element_id === el.id)?.ridge_height_m ?? 0.2)
+        : 0.2;
+      topY = baseY + ridge; break;
+    }
+    case 'column': {
+      const t = typeOf(k.type_id);
+      const w = t && 'width' in t.kind ? t.kind.width : 0.3;
+      const d = t && 'depth' in t.kind ? t.kind.depth : 0.3;
+      const r = Math.max(w, d) / 2;
+      pts = [{ x: k.position.x - r, y: k.position.y - r },
+             { x: k.position.x + r, y: k.position.y + r }];
+      span(k.base_level, k.top_level, k.unconnected_height); break;
+    }
+    case 'component': {
+      const t = typeOf(k.type_id);
+      const w = t && 'width' in t.kind ? t.kind.width : 1;
+      const d = t && 'depth' in t.kind ? t.kind.depth : 1;
+      const h = t && 'height' in t.kind ? t.kind.height : 1;
+      const r = Math.max(w, d) / 2;
+      pts = [{ x: k.position.x - r, y: k.position.y - r },
+             { x: k.position.x + r, y: k.position.y + r }];
+      baseY = elevation(k.level) + k.elevation_offset; topY = baseY + h; break;
+    }
+    case 'door': case 'window': {
+      const host = state.elements.find((e) => e.id === k.host_wall);
+      const t = typeOf(k.type_id);
+      const w = t && 'width' in t.kind ? t.kind.width : 0.9;
+      const h = t && 'height' in t.kind ? t.kind.height : 2.1;
+      const sill = t?.kind.family === 'window' ? t.kind.sill_height : 0;
+      if (!host || host.kind.kind !== 'wall') return null;
+      const { start, end } = host.kind;
+      const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+      const ux = (end.x - start.x) / len; const uy = (end.y - start.y) / len;
+      pts = [
+        { x: start.x + ux * k.offset_along_wall, y: start.y + uy * k.offset_along_wall },
+        { x: start.x + ux * (k.offset_along_wall + w),
+          y: start.y + uy * (k.offset_along_wall + w) },
+      ];
+      baseY = elevation(host.kind.base_level) + sill; topY = baseY + h; break;
+    }
+    case 'mesh': {
+      if (!k.vertices.length) return null;
+      pts = k.vertices.map((v) => ({ x: v.x, y: v.y }));
+      baseY = Math.min(...k.vertices.map((v) => v.z));
+      topY = Math.max(...k.vertices.map((v) => v.z)); break;
+    }
+    case 'discipline': {
+      const computed = (state.disciplines ?? []).find((c) => c.element_id === el.id);
+      pts = computed?.footprint ?? [];
+      const t = typeOf(k.type_id);
+      const h = t && t.kind.family === 'discipline'
+        ? Math.max(t.kind.height, t.kind.depth, t.kind.diameter ?? 0) : 0.3;
+      baseY = elevation(k.level); topY = baseY + h; break;
+    }
+    case 'room': {
+      const room = (state.rooms ?? []).find((r) => r.element_id === el.id);
+      pts = room?.boundary?.outer
+        ?? [{ x: k.location.x - 1, y: k.location.y - 1 },
+            { x: k.location.x + 1, y: k.location.y + 1 }];
+      baseY = elevation(k.level); topY = baseY + 2.7; break;
+    }
+    case 'room_separator':
+      pts = [k.start, k.end];
+      baseY = elevation(k.level); topY = baseY + 0.1; break;
+    default: return null;
+  }
+  if (!pts.length) return null;
+  const minX = Math.min(...pts.map((p) => p.x));
+  const maxX = Math.max(...pts.map((p) => p.x));
+  const minY = Math.min(...pts.map((p) => p.y));
+  const maxY = Math.max(...pts.map((p) => p.y));
+  return { minX, maxX, minY, maxY, baseY, topY,
+    cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
+}
+
+/** SA-042 grips: rotate ring + handle around the selection, scale
+ * corner spheres, and wall endpoint/top grips. Grip meshes carry
+ * userData.editGrip and are raycast before element geometry. */
+function addEditGrips(model: THREE.Group, state: View3DState, el: ElementState): void {
+  const b = elementBounds(state, el);
+  if (!b) return;
+  const gripMat = (color: number) => new THREE.MeshBasicMaterial({
+    color, depthTest: false, transparent: true, opacity: 0.95 });
+  const sphere = (grip: string, x: number, y: number, z: number,
+    r: number, color: number) => {
+    const m = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), gripMat(color));
+    m.position.set(x, y, z);
+    m.renderOrder = 20;
+    m.userData.elementId = el.id;
+    m.userData.editGrip = grip;
+    model.add(m);
+    return m;
+  };
+  const radius = Math.max(0.9, Math.hypot(b.maxX - b.minX, b.maxY - b.minY) / 2 + 0.45);
+  const ringY = b.baseY + 0.03;
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(radius, 0.022, 8, 72), gripMat(0x22d3ee));
+  ring.rotation.x = Math.PI / 2;
+  ring.position.set(b.cx, ringY, -b.cy);
+  ring.renderOrder = 19;
+  ring.userData.elementId = el.id;
+  ring.userData.editGrip = 'rotate';
+  ring.userData.pivot = { x: b.cx, y: b.cy };
+  model.add(ring);
+  const handle = sphere('rotate', b.cx + radius, ringY, -b.cy, 0.11, 0x22d3ee);
+  handle.userData.pivot = { x: b.cx, y: b.cy };
+  // Scale corners (plan), slightly outside the bounds.
+  const pad = 0.18;
+  for (const [x, y] of [
+    [b.minX - pad, b.minY - pad], [b.maxX + pad, b.minY - pad],
+    [b.maxX + pad, b.maxY + pad], [b.minX - pad, b.maxY + pad],
+  ] as [number, number][]) {
+    const g = sphere('scale', x, b.baseY + 0.06, -y, 0.09, 0xf59e0b);
+    g.userData.pivot = { x: b.cx, y: b.cy };
+  }
+  if (el.kind.kind === 'wall') {
+    const { start, end } = el.kind;
+    for (const [grip, pt] of [['wall-start', start], ['wall-end', end]] as const) {
+      sphere(grip, pt.x, b.baseY + 0.12, -pt.y, 0.11, 0xffffff);
+      sphere(grip, pt.x, b.topY - 0.05, -pt.y, 0.11, 0xffffff);
+    }
+    const mid = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+    const top = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.14, 0.22), gripMat(0xa3e635));
+    top.position.set(mid.x, b.topY + 0.1, -mid.y);
+    top.renderOrder = 20;
+    top.userData.elementId = el.id;
+    top.userData.editGrip = 'wall-top';
+    top.userData.wallHeight = b.topY - b.baseY;
+    top.userData.wallBaseY = b.baseY;
+    model.add(top);
   }
 }

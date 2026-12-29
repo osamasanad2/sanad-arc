@@ -508,3 +508,71 @@ fn sa039_modifiers_and_materials() {
     );
     assert!(msg.starts_with("material.roughness_invalid"), "{msg}");
 }
+
+#[test]
+fn door_window_material_slot_sa042() {
+    // SA-042: door/window types carry a material slot like every
+    // other family; SetTypeMaterial applies and clears it.
+    use sanad_core::bim::{MaterialAppearance, MaterialCategory, MaterialId};
+    let mut h = setup();
+    for (n, kind) in [
+        (
+            41,
+            TypeKind::Door {
+                width: q(0.9),
+                height: q(2.1),
+                material_id: None,
+            },
+        ),
+        (
+            42,
+            TypeKind::Window {
+                width: q(1.2),
+                height: q(1.2),
+                sill_height: q(0.9),
+                material_id: None,
+            },
+        ),
+    ] {
+        ok(
+            &mut h,
+            &Command::CreateType {
+                id: TypeId::new(uuid(n)),
+                name: format!("T{n}"),
+                kind,
+                parameters: Parameters::new(),
+            },
+        );
+    }
+    let mat_id = MaterialId::new(uuid(501));
+    ok(
+        &mut h,
+        &Command::CreateMaterial {
+            id: mat_id,
+            name: "Oak".into(),
+            category: MaterialCategory::Timber,
+            density_kg_m3: None,
+            appearance: MaterialAppearance::default(),
+        },
+    );
+    for n in [41, 42] {
+        ok(
+            &mut h,
+            &Command::SetTypeMaterial {
+                type_id: TypeId::new(uuid(n)),
+                material_id: Some(mat_id),
+            },
+        );
+        let ty = h
+            .project()
+            .types()
+            .iter()
+            .find(|t| t.id == TypeId::new(uuid(n)))
+            .unwrap();
+        assert_eq!(ty.kind.material_id(), Some(mat_id));
+    }
+    // Older saves without material_id on door/window still load.
+    let old: TypeKind =
+        serde_json::from_str(r#"{"family":"door","width":0.9,"height":2.1}"#).unwrap();
+    assert_eq!(old.material_id(), None);
+}
