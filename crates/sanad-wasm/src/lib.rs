@@ -1,7 +1,8 @@
 //! Contract v1 (ADR-0006) JSON envelope over `sanad_core::history::CommandHistory`.
 //!
 //! Request:  `{ "contract_version": 1, "op": "execute"|"undo"|"redo"|"state",
-//!              "command": { "type": "CreateProject"|"AddElement", ... } }`
+//!              "command": { "type": "CreateProject"|"AddElement"|
+//!              "RenameProject"|"RenameElement"|"RemoveElement", ... } }`
 //! Response: `{ "contract_version": 1, "status": "ok"|"invalid"|"malformed"|
 //!              "unsupported_version", "message"?, "revision", "state",
 //!              "can_undo", "can_redo" }`
@@ -35,6 +36,17 @@ enum CommandDto {
         project_id: Uuid,
         name: String,
     },
+    // Additive within contract v1 (SA-014).
+    RenameProject {
+        name: String,
+    },
+    RenameElement {
+        id: Uuid,
+        name: String,
+    },
+    RemoveElement {
+        id: Uuid,
+    },
 }
 
 impl From<CommandDto> for Command {
@@ -49,6 +61,14 @@ impl From<CommandDto> for Command {
                 id: ElementId::new(id),
                 project_id,
                 name,
+            },
+            CommandDto::RenameProject { name } => Command::RenameProject { name },
+            CommandDto::RenameElement { id, name } => Command::RenameElement {
+                id: ElementId::new(id),
+                name,
+            },
+            CommandDto::RemoveElement { id } => Command::RemoveElement {
+                id: ElementId::new(id),
             },
         }
     }
@@ -257,5 +277,68 @@ mod tests {
             parse(&s.handle(r#"{"contract_version":1,"op":"bogus"}"#))["status"],
             "malformed"
         );
+    }
+
+    #[test]
+    fn rename_remove_contract_flow() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let eid = "22222222-2222-4222-8222-222222222222";
+        // Rename before init is invalid, state untouched.
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"execute","command":{"type":"RenameProject","name":"X"}}"#,
+        ));
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["revision"], 0);
+
+        s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"CreateProject","id":"{pid}","name":"مشروع"}}}}"#
+        ));
+        s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"AddElement","id":"{eid}","project_id":"{pid}","name":"عمود"}}}}"#
+        ));
+
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"execute","command":{"type":"RenameProject","name":"  برج  "}}"#,
+        ));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 3);
+        assert_eq!(r["state"]["name"], "برج");
+
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"RenameElement","id":"{eid}","name":"جدار"}}}}"#
+        )));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 4);
+        assert_eq!(r["state"]["elements"][0]["name"], "جدار");
+
+        // Invalid: whitespace name and missing element keep revision/state.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"RenameElement","id":"{eid}","name":"  "}}}}"#
+        )));
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["revision"], 4);
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"execute","command":{"type":"RemoveElement","id":"99999999-9999-4999-8999-999999999999"}}"#,
+        ));
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["message"], "element not found");
+        assert_eq!(r["revision"], 4);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"RemoveElement","id":"{eid}"}}}}"#
+        )));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 5);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
+
+        // Undo restores the removed element exactly; redo removes it again.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"undo"}"#));
+        assert_eq!(r["revision"], 6);
+        assert_eq!(r["state"]["elements"][0]["id"], eid);
+        assert_eq!(r["state"]["elements"][0]["name"], "جدار");
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"redo"}"#));
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
     }
 }

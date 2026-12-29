@@ -120,8 +120,34 @@ export default function App(): JSX.Element {
               </form>
             ) : (
               <>
-                <h2 className="text-lg font-medium">{state.name}</h2>
-                <p className="mb-4 font-mono text-xs text-slate-500" dir="ltr">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const name = new FormData(e.currentTarget).get('project-rename');
+                    dispatch({
+                      contract_version: 1,
+                      op: 'execute',
+                      command: { type: 'RenameProject', name: String(name ?? '') },
+                    });
+                  }}
+                >
+                  <label className="mb-2 block text-sm font-medium" htmlFor="project-rename">
+                    اسم المشروع
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      key={`project-${response.revision}`}
+                      id="project-rename"
+                      name="project-rename"
+                      className="flex-1 rounded border px-3 py-2 text-lg font-medium"
+                      defaultValue={state.name}
+                    />
+                    <button className="rounded border px-4 py-2" type="submit">
+                      إعادة تسمية
+                    </button>
+                  </div>
+                </form>
+                <p className="mb-4 mt-2 font-mono text-xs text-slate-500" dir="ltr">
                   {state.id} · revision {response.revision}
                 </p>
                 <form
@@ -163,9 +189,48 @@ export default function App(): JSX.Element {
                 ) : (
                   <ul className="divide-y">
                     {state.elements.map((el) => (
-                      <li key={el.id} className="flex justify-between py-2 text-sm">
-                        <span>{el.name}</span>
-                        <span className="font-mono text-xs text-slate-400" dir="ltr">
+                      <li key={el.id} className="py-2 text-sm">
+                        <form
+                          className="flex gap-2"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const name = new FormData(e.currentTarget).get('element-rename');
+                            dispatch({
+                              contract_version: 1,
+                              op: 'execute',
+                              command: {
+                                type: 'RenameElement',
+                                id: el.id,
+                                name: String(name ?? ''),
+                              },
+                            });
+                          }}
+                        >
+                          <input
+                            key={`${el.id}-${response.revision}`}
+                            name="element-rename"
+                            aria-label={`اسم العنصر ${el.name}`}
+                            className="min-w-0 flex-1 rounded border px-3 py-1.5"
+                            defaultValue={el.name}
+                          />
+                          <button className="rounded border px-3 py-1.5" type="submit">
+                            إعادة تسمية
+                          </button>
+                          <button
+                            className="rounded border border-red-300 px-3 py-1.5 text-red-700"
+                            type="button"
+                            onClick={() =>
+                              dispatch({
+                                contract_version: 1,
+                                op: 'execute',
+                                command: { type: 'RemoveElement', id: el.id },
+                              })
+                            }
+                          >
+                            حذف
+                          </button>
+                        </form>
+                        <span className="mt-1 block font-mono text-xs text-slate-400" dir="ltr">
                           {el.id}
                         </span>
                       </li>

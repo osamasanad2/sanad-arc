@@ -273,3 +273,103 @@ fn undo_redo_round_trip_preserves_serialized_state() {
     let restored: Project = serde_json::from_str(&serialized_after).unwrap();
     assert_eq!(&restored, history.project());
 }
+
+#[test]
+fn rename_project_undo_redo_restores_names() {
+    let mut history = history_with_project();
+    let rename = Command::RenameProject {
+        name: "برج".into()
+    };
+    assert_eq!(history.execute(&rename), ValidationResult::Ok);
+    assert_eq!(history.project().name(), "برج");
+    assert!(history.undo());
+    assert_eq!(history.project().name(), "Sanad");
+    assert!(history.redo());
+    assert_eq!(history.project().name(), "برج");
+}
+
+#[test]
+fn rename_element_and_remove_undo_restores_exact_state() {
+    let mut history = history_with_project();
+    history.execute(&add(ELEMENT_1, "Wall"));
+    history.execute(&add(ELEMENT_2, "Column"));
+    let rename = Command::RenameElement {
+        id: ElementId::new(Uuid::from_u128(ELEMENT_1)),
+        name: "جدار".into(),
+    };
+    assert_eq!(history.execute(&rename), ValidationResult::Ok);
+    assert_eq!(history.project().elements()[0].name(), "جدار");
+    let before_remove = history.project().clone();
+    let remove = Command::RemoveElement {
+        id: ElementId::new(Uuid::from_u128(ELEMENT_1)),
+    };
+    assert_eq!(history.execute(&remove), ValidationResult::Ok);
+    assert_eq!(history.project().element_count(), 1);
+    // Undo of remove restores the element with same id, name, and position.
+    assert!(history.undo());
+    assert_eq!(history.project(), &before_remove);
+    assert!(history.redo());
+    assert_eq!(history.project().element_count(), 1);
+    assert_eq!(
+        history.project().elements()[0].id().value(),
+        Uuid::from_u128(ELEMENT_2)
+    );
+    // Undo remove, then undo rename.
+    assert!(history.undo());
+    assert!(history.undo());
+    assert_eq!(history.project().elements()[0].name(), "Wall");
+}
+
+#[test]
+fn invalid_rename_and_remove_preserve_state_and_redo() {
+    let mut history = history_with_project();
+    history.execute(&add(ELEMENT_1, "Wall"));
+    history.execute(&add(ELEMENT_2, "Column"));
+    assert!(history.undo()); // redo now restores Column
+    let before = history.project().clone();
+    for invalid in [
+        Command::RenameProject { name: "  ".into() },
+        Command::RenameElement {
+            id: ElementId::new(Uuid::from_u128(999)),
+            name: "Ghost".into(),
+        },
+        Command::RemoveElement {
+            id: ElementId::new(Uuid::from_u128(999)),
+        },
+    ] {
+        assert!(matches!(
+            history.execute(&invalid),
+            ValidationResult::Invalid(_)
+        ));
+        assert_eq!(history.project(), &before);
+        assert!(history.can_redo());
+    }
+    assert!(history.redo());
+    assert_eq!(history.project().element_count(), 2);
+}
+
+#[test]
+fn rename_to_same_name_is_noop_and_preserves_redo() {
+    let mut history = history_with_project();
+    history.execute(&add(ELEMENT_1, "Wall"));
+    assert!(history.undo()); // redo restores Wall; project name is Sanad
+    assert_eq!(
+        history.execute(&Command::RenameProject {
+            name: "  Sanad  ".into()
+        }),
+        ValidationResult::Ok
+    );
+    assert!(history.can_redo());
+    assert!(history.redo());
+    assert_eq!(history.project().element_count(), 1);
+    // Same-name element rename also creates no entry: one undo removes Wall.
+    assert_eq!(
+        history.execute(&Command::RenameElement {
+            id: ElementId::new(Uuid::from_u128(ELEMENT_1)),
+            name: "Wall".into()
+        }),
+        ValidationResult::Ok
+    );
+    assert!(history.undo());
+    assert_eq!(history.project().element_count(), 0);
+}
