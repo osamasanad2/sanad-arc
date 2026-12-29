@@ -405,3 +405,44 @@ fn legacy_json_without_dimensions_loads_and_corrupt_dim_rejected() {
     corrupt["dimensions"][0]["a"]["element_id"] = serde_json::json!(uuid(4242).to_string());
     assert!(serde_json::from_value::<sanad_core::model::Project>(corrupt).is_err());
 }
+
+#[test]
+fn delete_level_rejected_while_referenced_ok_when_free() {
+    let mut h = setup();
+    // Wall spans L0..L1 in setup: deleting either must be rejected
+    // by candidate validation with state untouched.
+    for id in [L0, L1] {
+        match h.execute(&Command::DeleteLevel {
+            id: LevelId::new(uuid(id)),
+        }) {
+            ValidationResult::Invalid(_) => {}
+            ValidationResult::Ok => panic!("referenced level {id} deleted"),
+        }
+    }
+    assert_eq!(h.project().levels().len(), 2);
+    // A free level (e.g. Site ground datum) deletes cleanly; undo restores.
+    ok(
+        &mut h,
+        &Command::CreateLevel {
+            id: LevelId::new(uuid(77)),
+            name: "Site".into(),
+            elevation: q(0.0),
+        },
+    );
+    ok(
+        &mut h,
+        &Command::DeleteLevel {
+            id: LevelId::new(uuid(77)),
+        },
+    );
+    assert_eq!(h.project().levels().len(), 2);
+    assert!(h.undo());
+    assert_eq!(h.project().levels().len(), 3);
+    invalid(
+        &mut h,
+        &Command::DeleteLevel {
+            id: LevelId::new(uuid(999)),
+        },
+        "level.not_found",
+    );
+}

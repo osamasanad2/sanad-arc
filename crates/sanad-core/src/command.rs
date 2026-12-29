@@ -177,6 +177,12 @@ pub enum Command {
         name: String,
         elevation: Quantity<Length>,
     },
+    /// Delete a level datum (SA-045 elevation editor). Candidate
+    /// validation rejects deletion while any element/datum still
+    /// references the level, so nothing dangles.
+    DeleteLevel {
+        id: crate::bim::LevelId,
+    },
     /// Rename / move a grid line (SA-021). Grids are unreferenced
     /// datums, so this only re-checks name uniqueness and finiteness.
     UpdateGrid {
@@ -1886,6 +1892,20 @@ impl Command {
                     c.replace_level(level);
                 })
             }
+            Command::DeleteLevel { id } => {
+                if id.is_nil() {
+                    return invalid("id.nil: level id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if !project.levels().iter().any(|l| l.id == *id) {
+                    return invalid("level.not_found: level not found".into());
+                }
+                validate_candidate(project, |c| {
+                    c.remove_level(*id);
+                })
+            }
             Command::UpdateGrid { id, name, axis } => {
                 if !project.is_initialized() {
                     return invalid("project.not_initialized: project not initialized".into());
@@ -2561,6 +2581,11 @@ impl CommandBus {
                     elevation: *elevation,
                 });
                 debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::DeleteLevel { id } => {
+                let removed = project.remove_level(*id);
+                debug_assert!(removed);
                 ValidationResult::Ok
             }
             Command::UpdateGrid { id, name, axis } => {

@@ -18,6 +18,7 @@ import AiPanel from './shell/AiPanel';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import FlowPanel from './shell/FlowPanel';
+import LevelElevationPanel from './shell/LevelElevationPanel';
 import ClashPanel from './shell/ClashPanel';
 import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
@@ -345,6 +346,7 @@ export default function App(): JSX.Element {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
+  const [levelElevOpen, setLevelElevOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
   // SA-044 double-click inline rename target (2D / 3D / browser).
   const [renameTarget, setRenameTarget] = useState<
@@ -480,7 +482,8 @@ export default function App(): JSX.Element {
     const level = (name: string) => state.levels.find((l) => l.name === name);
     const type = (family: string) => state.types.find((ty) => ty.kind.family === family);
     return {
-      l0: level('L0') ?? state.levels[0],
+      site: level('Site'),
+      l0: level('L0') ?? state.levels.find((l) => l.name !== 'Site') ?? state.levels[0],
       l1: level('L1') ?? state.levels[1],
       wall: type('wall'), door: type('door'), window: type('window'),
       column: type('column'), floor: type('floor'), beam: type('beam'),
@@ -500,6 +503,8 @@ export default function App(): JSX.Element {
       const types = existing?.types ?? state?.types ?? [];
       const hasLevel = (name: string) => levels.some((l) => l.name === name);
       const hasType = (family: string) => types.some((ty) => ty.kind.family === family);
+      if (!hasLevel('Site'))
+        execute({ type: 'CreateLevel', id: crypto.randomUUID(), name: 'Site', elevation: 0 });
       if (!hasLevel('L0'))
         execute({ type: 'CreateLevel', id: crypto.randomUUID(), name: 'L0', elevation: 0 });
       if (!hasLevel('L1'))
@@ -616,15 +621,26 @@ export default function App(): JSX.Element {
       ? prev : [...prev, { id, kind: 'floorPlan', levelId }]));
     setActiveViewId(id);
     setBaseLevelId(levelId);
-    const levels = state?.levels ?? [];
-    const idx = levels.findIndex((l) => l.id === levelId);
-    if (levels[idx + 1]) setTopLevelId(levels[idx + 1].id);
+    const levels = [...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation);
+    const cur = levels.find((l) => l.id === levelId);
+    const above = cur && levels.find((l) => l.elevation > cur.elevation + 0.01);
+    if (above) setTopLevelId(above.id);
   }, [state?.levels]);
   const open3d = useCallback(() => {
     setOpenViews((prev) => (prev.some((v) => v.id === '3d')
       ? prev : [...prev, { id: '3d', kind: 'threeD' }]));
     setActiveViewId('3d');
   }, []);
+  // SA-045: Grid tool works in plan — open the Site (ground) plan,
+  // creating the Site level on demand for older projects.
+  const openSitePlan = useCallback(() => {
+    const site = state?.levels.find((l) => l.name === 'Site');
+    if (site) { openPlan(site.id); return; }
+    const id = crypto.randomUUID();
+    const res = execute({ type: 'CreateLevel', id, name: 'Site', elevation: 0 });
+    if (res?.status === 'ok') openPlan(id);
+    else if (defaults?.l0) openPlan(defaults.l0.id);
+  }, [state?.levels, execute, openPlan, defaults]);
   const viewName = useCallback((v: ViewDef): string => {
     if (v.kind === 'threeD') return s.model3dName;
     const level = state?.levels.find((l) => l.id === v.levelId);
@@ -1209,13 +1225,14 @@ export default function App(): JSX.Element {
     setDrag(null);
     // SA-032 door/window + SA-042 Modify parity: select/move/copy/
     // mirror/trim edit directly in 3D; creation tools return to plan.
+    if (next === 'grid') { openSitePlan(); return; }
     const edit3dTools: Tool[] = ['door', 'window', 'select', 'move', 'copy', 'mirror', 'trim', 'pan'];
     if (viewMode === '3d' && !edit3dTools.includes(next)) {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
       else if (defaults?.l0) openPlan(defaults.l0.id);
     }
-  }, [viewMode, openViews, defaults, openPlan]);
+  }, [viewMode, openViews, defaults, openPlan, openSitePlan]);
   activateToolRef.current = activateTool;
 
   const dispatchAction = useCallback((action: string) => {
@@ -1229,6 +1246,7 @@ export default function App(): JSX.Element {
     if (action.startsWith('create:')) {
       const what = action.slice(7);
       if (what === 'defaults') createDefaults();
+      else if (what === 'level') setLevelElevOpen(true);
       else setDialog(what as DialogKind);
       return;
     }
@@ -1369,7 +1387,7 @@ export default function App(): JSX.Element {
       case 'NEW': newProject(); break;
       case 'OPEN': fileInputRef.current?.click(); break;
       case 'EXPORT': exportFile(); break;
-      case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setDialog('level'); else setHint(s.needProject); break;
+      case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setLevelElevOpen(true); else setHint(s.needProject); break;
       case 'UNITS': setDialog('units'); break;
       case 'THEME': setDialog('theme'); break;
       case 'RENDER': if (Boolean(state?.initialized)) { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); } else setHint(s.needProject); break;
@@ -3775,8 +3793,12 @@ export default function App(): JSX.Element {
           onClose={() => setMaterialsOpen(false)} />
       )}
       {envOpen && (
-        <EnvironmentPanel env={env} onEnv={setEnv} dispatch={dispatch} execute={execute}
+        <EnvironmentPanel env={env} onEnv={setEnv} dispatch={dispatch} execute={execute} siteLevelId={defaults?.site?.id ?? null}
           response={response} lang={lang} onClose={() => setEnvOpen(false)} open3d={open3d} />
+      )}
+      {levelElevOpen && state && (
+        <LevelElevationPanel lang={lang} state={state} execute={execute}
+          onClose={() => setLevelElevOpen(false)} onOpenPlan={openPlan} />
       )}
       {flagship === 'flow' && (
         <FlowPanel response={response} lang={lang} dispatch={dispatch} execute={execute}

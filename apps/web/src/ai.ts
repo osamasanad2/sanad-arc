@@ -101,7 +101,7 @@ const PROPOSAL_SCHEMA = [
   'DeleteElement{id}, UpdateElement{id,kind}, ChangeType{id,type_id},',
   'CopyElement{source_id,new_id,offset:{x,y}},',
   'AddDimension{id,a,b,offset,level}, DeleteDimension{id},',
-  'UpdateLevel{id,name,elevation}, UpdateGrid{id,name,axis}, DeleteGrid{id},',
+  'UpdateLevel{id,name,elevation}, DeleteLevel{id}, UpdateGrid{id,name,axis}, DeleteGrid{id},',
   'AddRoomTag{id,room_id,position,level}, DeleteRoomTag{id}, UpdateRoomTag{id,position}.',
   'Element kind examples:',
   'wall {"kind":"wall","type_id":"<id>","start":{"x":0,"y":0},"end":{"x":5,"y":0},"base_level":"<id>","top_level":"<id>","unconnected_height":null};',
@@ -270,7 +270,7 @@ const ALLOWED_COMMANDS = new Set([
   'CreateMaterial', 'UpdateMaterialAppearance', 'SetTypeMaterial', 'CreateType', 'AddBimElement', 'SetParameter', 'DeleteElement',
   'UpdateElement', 'ChangeType', 'CopyElement', 'AddDimension', 'DeleteDimension',
   'CreateMeshPrimitive', 'EditMesh', 'BakeFlow',
-  'UpdateLevel', 'UpdateGrid', 'DeleteGrid', 'AddRoomTag', 'DeleteRoomTag', 'UpdateRoomTag',
+  'UpdateLevel', 'DeleteLevel', 'UpdateGrid', 'DeleteGrid', 'AddRoomTag', 'DeleteRoomTag', 'UpdateRoomTag',
 ]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

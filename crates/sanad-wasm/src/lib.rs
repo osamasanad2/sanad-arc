@@ -7,7 +7,7 @@
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
-//!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|"AddDimension"|"DeleteDimension"|"UpdateLevel"|"UpdateGrid"|"DeleteGrid"|
+//!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|"AddDimension"|"DeleteDimension"|"UpdateLevel"|"DeleteLevel"|"UpdateGrid"|"DeleteGrid"|
 //!              "AddBimElement"|"SetParameter"|"DeleteElement"|"UpdateElement"|"ChangeType"|"CopyElement", ... } }`
 //! BIM payloads (`kind`, `axis`, `parameters`) use the core serde shapes
 //! directly: lengths are bare SI metre numbers, ids are UUID strings.
@@ -199,6 +199,9 @@ enum CommandDto {
         id: Uuid,
         name: String,
         elevation: Quantity<Length>,
+    },
+    DeleteLevel {
+        id: Uuid,
     },
     UpdateGrid {
         id: Uuid,
@@ -436,6 +439,9 @@ impl From<CommandDto> for Command {
                 id: LevelId::new(id),
                 name,
                 elevation,
+            },
+            CommandDto::DeleteLevel { id } => Command::DeleteLevel {
+                id: LevelId::new(id),
             },
             CommandDto::UpdateGrid { id, name, axis } => Command::UpdateGrid {
                 id: sanad_core::bim::GridId::new(id),
