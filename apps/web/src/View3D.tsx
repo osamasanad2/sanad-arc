@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
+import type { AnalysisOverlay } from './model';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 // SA-018: Three.js 3D view. Geometry is derived ONLY from core state
@@ -193,6 +194,7 @@ export default function View3D({
   openingSize,
   onPlaceOpening,
   onDragOpening,
+  analysisOverlay = null,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -225,6 +227,8 @@ export default function View3D({
   openingSize?: { width: number; height: number; sill: number };
   onPlaceOpening?: (wallId: string, offsetAlongWall: number) => void;
   onDragOpening?: (openingId: string, offsetAlongWall: number) => void;
+  /** SA-038 deformed shape + colour map (core analysis results). */
+  analysisOverlay?: AnalysisOverlay | null;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -866,6 +870,73 @@ export default function View3D({
     if (state.elements.length === 0) framedForRef.current = null;
   }, [state, selectedId, meshMode, meshSelection]);
 
+  // SA-038: deformed-shape overlay — member polylines displaced by
+  // core nodal displacements x scale, coloured by |moment| or
+  // displacement; support nodes marked. World (x, elev, -y).
+  const overlayRef = useRef<THREE.Group | null>(null);
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (overlayRef.current) {
+      scene.remove(overlayRef.current);
+      overlayRef.current.traverse((node) => {
+        const disposable = node as THREE.Mesh;
+        disposable.geometry?.dispose();
+        (disposable.material as THREE.Material | undefined)?.dispose();
+      });
+      overlayRef.current = null;
+    }
+    if (!analysisOverlay) return;
+    const { report, caseIndex, scale, colorBy } = analysisOverlay;
+    const result = report.cases[Math.min(caseIndex, report.cases.length - 1)];
+    if (!result) return;
+    const group = new THREE.Group();
+    const ramp = (t: number) => new THREE.Color().setHSL(0.66 * (1 - Math.min(1, Math.max(0, t))), 0.9, 0.55);
+    const maxMoment = Math.max(1e-9, ...result.members.map((m) => m.max_abs_moment_knm));
+    const maxDisp = Math.max(1e-12, result.max_displacement_m);
+    const displaced = (nodeIndex: number) => {
+      const p = report.nodes[nodeIndex].position;
+      const d = result.nodes[nodeIndex].displacement;
+      return new THREE.Vector3(p[0] + d[0] * scale, p[2] + d[2] * scale, -(p[1] + d[1] * scale));
+    };
+    report.members.forEach((member, mi) => {
+      const a = displaced(member.n1);
+      const b = displaced(member.n2);
+      const stations = result.members[mi].stations;
+      for (let seg = 0; seg < 10; seg++) {
+        const p0 = a.clone().lerp(b, seg / 10);
+        const p1 = a.clone().lerp(b, (seg + 1) / 10);
+        const dir = p1.clone().sub(p0);
+        const len = dir.length();
+        if (len < 1e-9) continue;
+        const value = colorBy === 'moment'
+          ? Math.max(Math.abs(stations[seg].my_knm), Math.abs(stations[seg].mz_knm)) / maxMoment
+          : Math.hypot(...result.nodes[member.n1].displacement.slice(0, 3)) / maxDisp;
+        const tube = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.045, 0.045, len, 8),
+          new THREE.MeshBasicMaterial({ color: ramp(value) }),
+        );
+        tube.position.copy(p0).add(p1).multiplyScalar(0.5);
+        tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+        tube.raycast = () => undefined;
+        group.add(tube);
+      }
+    });
+    report.nodes.forEach((node) => {
+      if (!node.restrained.some(Boolean)) return;
+      const marker = new THREE.Mesh(
+        new THREE.ConeGeometry(0.16, 0.32, 4),
+        new THREE.MeshBasicMaterial({ color: 0xf59e0b }),
+      );
+      const p = node.position;
+      marker.position.set(p[0], p[2] - 0.16, -p[1]);
+      marker.raycast = () => undefined;
+      group.add(marker);
+    });
+    scene.add(group);
+    overlayRef.current = group;
+  }, [analysisOverlay, state]);
+
   // SA-027: swap perspective/orthographic preserving position+target.
   useEffect(() => {
     const controls = controlsRef.current;
@@ -1037,6 +1108,23 @@ export default function View3D({
       <div className="sa-hint-pill pointer-events-none absolute left-3 top-3">
         {camMode === 'orbit' ? hint : `${camMode === 'walk' ? 'Walk' : 'Fly'} · WASD move · drag look · Q/E down/up · Shift fast`}
       </div>
+      {analysisOverlay && (
+        <div className="pointer-events-none absolute bottom-3 right-3 z-10 rounded-xl border border-cyan-300/30 bg-[#061423]/85 px-3 py-2 text-[11px] text-cyan-50 shadow-xl backdrop-blur">
+          <div className="font-bold">
+            {analysisOverlay.report.cases[analysisOverlay.caseIndex]?.name} · deformed ×{analysisOverlay.scale}
+          </div>
+          <div className="mt-1 h-2 w-44 rounded" style={{
+            background: 'linear-gradient(90deg,#2563eb,#06b6d4,#22c55e,#eab308,#ef4444)' }} />
+          <div className="mt-0.5 flex justify-between">
+            <span>0</span>
+            <span>{analysisOverlay.colorBy === 'moment' ? '|M| kN·m' : 'disp. m'}</span>
+            <span>{analysisOverlay.colorBy === 'moment'
+              ? Math.max(...analysisOverlay.report.cases[analysisOverlay.caseIndex].members.map((m) => m.max_abs_moment_knm)).toFixed(1)
+              : analysisOverlay.report.cases[analysisOverlay.caseIndex].max_displacement_m.toFixed(4)}</span>
+          </div>
+          <div className="opacity-70">Linear-elastic analysis — not code design</div>
+        </div>
+      )}
       {camMode !== 'orbit' && joyPad('joyMove', 'MOVE', 'left-4')}
       {camMode !== 'orbit' && joyPad('joyLook', 'LOOK', 'right-4')}
       <div className="group absolute left-3 top-14 z-10 flex max-h-[calc(100%-5rem)] w-[104px] origin-top-left scale-[0.88] flex-col items-stretch gap-1.5 overflow-y-auto rounded-2xl border border-cyan-300/30 bg-[#061423]/85 px-2 py-2 text-[11px] text-cyan-50 opacity-85 shadow-xl backdrop-blur transition-all duration-300 hover:scale-100 hover:opacity-100 focus-within:scale-100 focus-within:opacity-100">

@@ -19,6 +19,7 @@ import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import FlowPanel from './shell/FlowPanel';
 import ClashPanel from './shell/ClashPanel';
+import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
 import type { AiMode } from './ai';
@@ -30,7 +31,7 @@ import {
   dist, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
-  type ProjectState, type RefPointState, type Tool, type ViewDef,
+  type ProjectState, type RefPointState, type Tool, type ViewDef, type AnalysisOverlay,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -271,7 +272,8 @@ export default function App(): JSX.Element {
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
-  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | null>(null);
+  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | null>(null);
+  const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
   const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
   const [componentsPanel, setComponentsPanel] = useState<
@@ -938,8 +940,8 @@ export default function App(): JSX.Element {
       return;
     }
     if (action.startsWith('env:')) { setEnvOpen(true); return; }
-    if (action === 'flow:open' || action === 'clash:open') {
-      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : 'clash');
+    if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open') {
+      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : 'analysis');
       else setHint(s.needProject);
       return;
     }
@@ -1058,6 +1060,7 @@ export default function App(): JSX.Element {
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
       case 'CLASH': dispatchAction('clash:open'); break;
+      case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
@@ -2524,7 +2527,7 @@ export default function App(): JSX.Element {
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings} env={env}
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
-                  meshMode={meshMode} meshSelection={meshSelection}
+                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
                   onMeshDrag={(id, delta) => {
                     if (meshSelection && meshSelection.elementId === id) {
@@ -3213,6 +3216,10 @@ export default function App(): JSX.Element {
       {flagship === 'clash' && (
         <ClashPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}
           onHighlight={(ids) => { setSelection(ids); setFlagship(null); }} />
+      )}
+      {flagship === 'analysis' && state && (
+        <AnalysisPanel lang={lang} state={state} dispatch={dispatch}
+          onClose={() => setFlagship(null)} onOverlay={setAnalysisOverlay} open3d={open3d} />
       )}
       {flagship === 'sheets' && (
         <SheetsPanel response={response} lang={lang} dispatch={dispatch}

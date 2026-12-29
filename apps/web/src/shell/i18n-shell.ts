@@ -8,7 +8,7 @@ export const SHELL = {
       file: 'File', edit: 'Edit', architecture: 'Architecture', structure: 'Structure',
       civil: 'Civil', infrastructure: 'Infrastructure', electrical: 'Electrical',
       mechanical: 'Mechanical', plumbing: 'Plumbing', interior: 'Interior Design', componentsTab: 'Components', environment: 'Environment', annotate: 'Annotate', view: 'View',
-      window: 'Window', manage: 'Manage', ai: 'AI', help: 'Help', flowTab: 'Sanad Flow',
+      window: 'Window', manage: 'Manage', ai: 'AI', help: 'Help', flowTab: 'Sanad Flow', analysisTab: 'Analysis',
     },
     panels: {
       project: 'Project', history: 'History', modify: 'Modify', build: 'Build',
@@ -57,6 +57,7 @@ export const SHELL = {
       interiorLighting: 'Lighting', ceilingDesign: 'Ceiling Design', wallPaint: 'Wall Paint',
       floorFinish: 'Floor Finish', moodBoard: 'Mood Board', paletteTool: 'Room Palette', sunTool: 'Sun & Shadows', terrainTool: 'Terrain', landscapeTool: 'Trees & Landscape', northTool: 'True North', weatherTool: 'Sky & Weather',
       flowTool: 'Sanad Flow', clashTool: 'Clash Detection', sheetTool: 'Sheets', scheduleTool: 'Schedules',
+      analysisTool: 'Sanad Analysis', loadCasesTool: 'Load Cases', combinationsTool: 'Combinations', resultsTool: 'Results',
     },
     planned: 'Planned — {milestone}. Not implemented yet; no command exists in the core.',
     needProject: 'Create or open a project first.',
@@ -139,7 +140,7 @@ export const SHELL = {
       file: 'ملف', edit: 'تحرير', architecture: 'معماري', structure: 'إنشائي',
       civil: 'مدني', infrastructure: 'بنية تحتية', electrical: 'كهرباء',
       mechanical: 'ميكانيكا', plumbing: 'صحي', interior: 'تصميم داخلي', componentsTab: 'المكونات', environment: 'البيئة', annotate: 'توثيق', view: 'عرض',
-      window: 'نافذة', manage: 'إدارة', ai: 'ذكاء اصطناعي', help: 'مساعدة', flowTab: 'سند فلو',
+      window: 'نافذة', manage: 'إدارة', ai: 'ذكاء اصطناعي', help: 'مساعدة', flowTab: 'سند فلو', analysisTab: 'التحليل',
     },
     panels: {
       project: 'المشروع', history: 'السجل', modify: 'تعديل', build: 'بناء',
@@ -188,6 +189,7 @@ export const SHELL = {
       interiorLighting: 'إضاءة', ceilingDesign: 'تصميم سقف', wallPaint: 'دهان جدران',
       floorFinish: 'تشطيب أرضية', moodBoard: 'لوحة مزاج', paletteTool: 'لوحة الغرفة', sunTool: 'الشمس والظلال', terrainTool: 'التضاريس', landscapeTool: 'أشجار وطبيعة', northTool: 'الشمال الحقيقي', weatherTool: 'السماء والطقس',
       flowTool: 'سند فلو', clashTool: 'كشف التعارضات', sheetTool: 'اللوحات', scheduleTool: 'الجداول',
+      analysisTool: 'تحليل سند', loadCasesTool: 'حالات التحميل', combinationsTool: 'التركيبات', resultsTool: 'النتائج',
     },
     planned: 'مخطط — {milestone}. غير منفذ بعد؛ لا أمر له في النواة.',
     needProject: 'أنشئ أو افتح مشروعًا أولًا.',
