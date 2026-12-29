@@ -113,13 +113,17 @@ export default function EnvironmentPanel({ env, onEnv, dispatch, execute, respon
         </div>
       </section>
       <section className="mt-5 space-y-2">
-        <h3 className="text-xs font-bold uppercase opacity-70">{ar ? 'التضاريس والطبيعة' : 'Terrain & Landscape'}</h3>
+        <h3 className="text-xs font-bold uppercase opacity-70">{ar ? 'الأرض والتضاريس والطبيعة' : 'Ground, Terrain & Landscape'}</h3>
+        <p className="rounded-xl border p-2 text-xs leading-relaxed" style={{ borderColor: 'var(--sa-accent)', background: 'var(--sa-accent-soft)' }}>
+          {ar ? 'أرض الموقع والتضاريس من هنا (Environment). أما بلاطة أرضية المبنى فمن Architecture ← Floor Slab.'
+              : 'Site ground & terrain live here (Environment). The building floor slab is Architecture → Floor Slab.'}
+        </p>
         <div className="grid grid-cols-2 gap-2">
           {num(ar ? 'حجم الأرض م' : 'Size m', terrainSize, setTerrainSize, 5)}
           {num(ar ? 'ارتفاع التلال م' : 'Hill height m', amplitude, setAmplitude, 0.5)}
         </div>
-        <button onClick={createTerrain} className="w-full rounded-xl bg-emerald-600 px-3 py-2 font-bold text-white">
-          {ar ? 'إنشاء تضاريس' : 'Create terrain'}
+        <button onClick={createTerrain} className="sa-accent-bg w-full rounded-xl px-3 py-2.5 font-bold shadow">
+          {ar ? '＋ إضافة أرض / تضاريس' : '＋ Add Ground / Terrain'}
         </button>
         <p className="text-xs opacity-70">{ar
           ? 'الأشجار والمناظر من مكتبة المكونات (Components). التضاريس عنصر Mesh قابل للتعديل بالنقاط.'

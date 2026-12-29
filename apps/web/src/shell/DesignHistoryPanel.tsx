@@ -45,18 +45,21 @@ export default function DesignHistoryPanel(props: {
   const conflicts = props.response.sevc_conflicts ?? [];
 
   return (
-    <div className="fixed inset-y-0 end-0 z-40 flex w-[min(420px,94vw)] flex-col border-s border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+    <div className="fixed inset-y-0 end-0 z-40 m-2 flex w-[min(420px,94vw)] flex-col overflow-hidden shadow-2xl"
+      style={{ background: 'var(--sa-surface)', color: 'var(--sa-text)',
+        border: '1px solid var(--sa-accent)', borderRadius: 20,
+        boxShadow: '0 0 24px var(--sa-ring), var(--sa-shadow-lg)' }}
       role="dialog" aria-label={t.title}>
-      <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
-        <strong className="text-sm">{t.title}</strong>
-        <span className="rounded bg-sky-100 px-2 py-0.5 font-mono text-xs text-sky-900 dark:bg-sky-900 dark:text-sky-100" dir="ltr">
+      <div className="sa-accent-gradient flex items-center gap-2 px-3 py-2.5">
+        <strong className="text-sm">◉ {t.title}</strong>
+        <span className="rounded-full bg-black/15 px-2 py-0.5 font-mono text-xs font-semibold" dir="ltr">
           {sevc?.current_branch ?? 'main'}
         </span>
         {sevc && sevc.pending_commands > 0 && (
           <span className="text-xs text-amber-600">{sevc.pending_commands} {t.pending}</span>
         )}
         <button type="button" onClick={props.onClose} aria-label={t.close}
-          className="ms-auto rounded px-2 py-1 text-sm hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+          className="ms-auto rounded-full bg-black/15 px-2 py-1 text-sm">✕</button>
       </div>
 
       <div className="space-y-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
@@ -69,7 +72,7 @@ export default function DesignHistoryPanel(props: {
             className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-sm dark:border-slate-600 dark:bg-slate-800" />
           <button type="button" disabled={!message.trim()}
             onClick={() => { props.dispatch({ ...base, op: 'sevc_commit', message }); setMessage(''); }}
-            className="rounded bg-sky-600 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
+            className="sa-accent-bg rounded-lg px-3 py-1 text-sm font-semibold disabled:opacity-40">
             {t.commit}
           </button>
         </div>
@@ -90,8 +93,8 @@ export default function DesignHistoryPanel(props: {
               <span key={b} className="inline-flex items-center gap-1" dir="ltr">
                 <button type="button" disabled={b === sevc.current_branch}
                   onClick={() => props.dispatch({ ...base, op: 'sevc_checkout', name: b })}
-                  className={`rounded px-2 py-0.5 font-mono ${b === sevc.current_branch
-                    ? 'bg-sky-600 text-white' : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800'}`}>
+                  className={`rounded-full px-2 py-0.5 font-mono ${b === sevc.current_branch
+                    ? 'sa-accent-bg font-semibold' : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800'}`}>
                   {b}
                 </button>
                 {b !== sevc.current_branch && (
@@ -122,18 +125,23 @@ export default function DesignHistoryPanel(props: {
         {(!sevc || sevc.commits.length === 0) && (
           <p className="text-sm text-slate-500">{t.noVersions}</p>
         )}
-        <ol className="relative space-y-1 border-s-2 border-slate-200 ps-4 dark:border-slate-700">
+        <ol className="relative space-y-2 ps-5">
+          <span aria-hidden="true" className="absolute bottom-2 start-[5px] top-2 w-0.5 rounded"
+            style={{ background: 'linear-gradient(180deg, var(--sa-accent), var(--sa-accent-soft))' }} />
           {sevc?.commits.map((c) => (
             <li key={c.id} className="relative">
-              <span className={`absolute -start-[21px] top-2 h-2.5 w-2.5 rounded-full ${
-                c.id === sevc.head ? 'bg-sky-600' : 'bg-slate-400'}`} />
+              <span className="absolute -start-5 top-3 h-3 w-3 rounded-full border-2"
+                style={{ background: c.id === sevc.head ? 'var(--sa-accent)' : 'var(--sa-surface)',
+                  borderColor: 'var(--sa-accent)',
+                  boxShadow: c.id === sevc.head ? '0 0 10px var(--sa-ring)' : undefined }} />
               <button type="button"
                 onClick={() => {
                   setSelected(c.id);
                   props.dispatch({ contract_version: 1, op: 'sevc_diff', from: c.id, target: sevc.current_branch });
                 }}
-                className={`w-full rounded px-2 py-1.5 text-start hover:bg-slate-50 dark:hover:bg-slate-800 ${
-                  selected === c.id ? 'bg-sky-50 dark:bg-sky-950' : ''}`}>
+                className="w-full rounded-xl border px-3 py-2 text-start shadow-sm"
+                style={{ borderColor: selected === c.id ? 'var(--sa-accent)' : 'var(--sa-border)',
+                  background: selected === c.id ? 'var(--sa-accent-soft)' : 'var(--sa-surface-2)' }}>
                 <span className="block text-sm font-medium">{c.message}</span>
                 <span className="block text-xs text-slate-500">
                   {c.author} · {new Date(c.timestamp_ms).toLocaleString()} ·{' '}
@@ -144,7 +152,7 @@ export default function DesignHistoryPanel(props: {
                 {(c.branches.length > 0 || c.tags.length > 0) && (
                   <span className="mt-0.5 flex flex-wrap gap-1" dir="ltr">
                     {c.branches.map((b) => (
-                      <span key={b} className="rounded bg-sky-100 px-1.5 font-mono text-[11px] text-sky-900 dark:bg-sky-900 dark:text-sky-100">{b}</span>
+                      <span key={b} className="sa-accent-bg rounded-full px-1.5 font-mono text-[11px] font-semibold">{b}</span>
                     ))}
                     {c.tags.map((tag) => (
                       <span key={tag} className="rounded bg-amber-100 px-1.5 font-mono text-[11px] text-amber-900 dark:bg-amber-900 dark:text-amber-100">{tag}</span>
