@@ -33,7 +33,11 @@ export default function MaterialsPanel({ lang, state, selectedTypeId, execute, o
   const list = useMemo(() => MATERIAL_CATALOG.filter((m) =>
     (cat === 'all' || m.category === cat)
     && m.name.toLowerCase().includes(query.toLowerCase())), [cat, query]);
-  const types = state.types.filter((t) => !['door', 'window'].includes(t.kind.family));
+  // SA-044: every type with a material slot (incl. door/window).
+  const types = state.types.filter((t) => 'material_id' in t.kind);
+  const [customName, setCustomName] = useState('');
+  const [customColor, setCustomColor] = useState('#b08968');
+  const [customCategory, setCustomCategory] = useState('paint');
 
   const choose = (m: CatalogMaterial) => {
     setPicked(m); setRough(m.roughness); setMetal(m.metalness); setRepeat(m.repeatM); setMsg(null);
@@ -60,6 +64,33 @@ export default function MaterialsPanel({ lang, state, selectedTypeId, execute, o
     const ok = execute({ type: 'SetTypeMaterial', type_id: typeId, material_id: material.id });
     setMsg(ok?.status === 'ok' ? (ar ? `طُبّقت ${picked.name}` : `Applied ${picked.name}`)
       : (ar ? 'رفضت النواة التطبيق' : 'Core rejected apply'));
+  };
+
+  // SA-044: create a brand-new material and assign it to the type.
+  const createCustom = () => {
+    const name = customName.trim();
+    if (!name || !typeId) {
+      setMsg(ar ? 'اكتب اسم الخامة واختر نوع العنصر' : 'Name the material and pick an element type');
+      return;
+    }
+    if (state.materials.some((m) => m.name === name)) {
+      setMsg(ar ? 'يوجد خامة بهذا الاسم' : 'A material with this name already exists');
+      return;
+    }
+    const id = crypto.randomUUID();
+    const ok = execute({ type: 'CreateMaterial', id, name,
+      category: customCategory, density_kg_m3: null,
+      appearance: { color: customColor, roughness: rough, metalness: metal,
+        opacity: null, texture_key: null, texture_repeat_m: repeat } });
+    if (ok?.status !== 'ok') {
+      setMsg(ar ? 'رفضت النواة إنشاء الخامة' : 'Core rejected material creation');
+      return;
+    }
+    const applied = execute({ type: 'SetTypeMaterial', type_id: typeId, material_id: id });
+    setMsg(applied?.status === 'ok'
+      ? (ar ? `أُنشئت وطُبّقت ${name}` : `Created and applied ${name}`)
+      : (ar ? 'رفضت النواة التطبيق' : 'Core rejected apply'));
+    if (applied?.status === 'ok') setCustomName('');
   };
 
   return (
@@ -120,6 +151,42 @@ export default function MaterialsPanel({ lang, state, selectedTypeId, execute, o
           {msg && <p className="text-xs">{msg}</p>}
         </div>
       )}
+      <div className="mt-4 space-y-2 rounded-xl border p-3">
+        <div className="text-sm font-bold">
+          {ar ? 'إنشاء خامة جديدة' : 'Create a new material'}
+        </div>
+        <input value={customName} onChange={(e) => setCustomName(e.target.value)}
+          placeholder={ar ? 'اسم الخامة…' : 'Material name…'}
+          aria-label={ar ? 'اسم الخامة' : 'Material name'}
+          className="w-full rounded-lg border px-2 py-1.5 text-sm" />
+        <div className="flex items-center gap-2">
+          <input type="color" value={customColor}
+            onChange={(e) => setCustomColor(e.target.value)}
+            aria-label={ar ? 'لون الخامة' : 'Material color'}
+            className="h-9 w-14 shrink-0 cursor-pointer rounded-lg border bg-transparent" />
+          <span aria-hidden="true" className="h-9 w-9 shrink-0 rounded-lg border shadow-inner"
+            style={{ background: customColor }} />
+          <select value={customCategory} onChange={(e) => setCustomCategory(e.target.value)}
+            aria-label={ar ? 'فئة الخامة' : 'Material category'}
+            className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-sm capitalize">
+            {['concrete', 'masonry', 'stone', 'timber', 'metal', 'glass', 'ceramic',
+              'paint', 'plaster', 'asphalt', 'ground', 'fabric', 'plastic', 'other']
+              .map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+        </div>
+        <label className="block text-xs">{ar ? 'تطبيق على نوع' : 'Apply to type'}
+          <select value={typeId} onChange={(e) => setTypeId(e.target.value)}
+            className="mt-1 w-full rounded-lg border px-2 py-1.5">
+            <option value="">{ar ? '— اختر —' : '— choose —'}</option>
+            {types.map((t) => <option key={t.id} value={t.id}>{t.name} ({t.kind.family})</option>)}
+          </select>
+        </label>
+        <button onClick={createCustom}
+          className="w-full rounded-lg bg-sky-600 px-3 py-2 text-sm font-bold text-white">
+          {ar ? '+ إنشاء وتطبيق الخامة' : '+ Create and apply material'}
+        </button>
+        {msg && !picked && <p className="text-xs">{msg}</p>}
+      </div>
       <p className="mt-3 text-[10px] opacity-60">
         {ar ? 'صور الخامات من Poly Haven برخصة CC0.' : 'Photo textures: Poly Haven, CC0.'}
       </p>

@@ -248,6 +248,7 @@ export default function View3D({
   onEditScale,
   onWallGrip,
   onTrimPick,
+  onDoubleClickElement,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -299,6 +300,8 @@ export default function View3D({
   onWallGrip?: (id: string, grip: 'start' | 'end' | 'top',
     point: Point, height: number | null) => void;
   onTrimPick?: (id: string | null, point: Point) => void;
+  /** SA-044: double-click an element to rename it inline. */
+  onDoubleClickElement?: (id: string, x: number, y: number) => void;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -310,6 +313,8 @@ export default function View3D({
   const framedForRef = useRef<string | null>(null);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
+  const dblClickRef = useRef(onDoubleClickElement);
+  dblClickRef.current = onDoubleClickElement;
   const meshRef = useRef({ meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId });
   meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId };
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
@@ -1167,6 +1172,14 @@ export default function View3D({
     renderer.domElement.addEventListener('pointerdown', onLookDown);
     renderer.domElement.addEventListener('pointermove', onLookMove);
     renderer.domElement.addEventListener('pointermove', onDragMove);
+    // SA-044: double-click an element -> inline rename in App.
+    const onDblClick = (e: MouseEvent) => {
+      if (placementRef.current.placementTool || camRef.current.mode !== 'orbit') return;
+      const { hit } = pick(e as unknown as PointerEvent);
+      const id = idOfHit(hit);
+      if (id) dblClickRef.current?.(id, e.clientX, e.clientY);
+    };
+    renderer.domElement.addEventListener('dblclick', onDblClick);
 
     return () => {
       cancelAnimationFrame(frame);
@@ -1177,6 +1190,7 @@ export default function View3D({
       renderer.domElement.removeEventListener('pointerdown', onLookDown);
       renderer.domElement.removeEventListener('pointermove', onLookMove);
       renderer.domElement.removeEventListener('pointermove', onDragMove);
+      renderer.domElement.removeEventListener('dblclick', onDblClick);
       controls.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);

@@ -20,6 +20,7 @@ import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/En
 import FlowPanel from './shell/FlowPanel';
 import ClashPanel from './shell/ClashPanel';
 import MaterialsPanel from './shell/MaterialsPanel';
+import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
@@ -345,6 +346,9 @@ export default function App(): JSX.Element {
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
+  // SA-044 double-click inline rename target (2D / 3D / browser).
+  const [renameTarget, setRenameTarget] = useState<
+    { id: string; name: string; x: number; y: number } | null>(null);
   const [animPreset, setAnimPreset] = useState<AnimPreset | null>(null);
   const [animFrame, setAnimFrame] = useState<AnimSunFrame | null>(null);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
@@ -632,6 +636,14 @@ export default function App(): JSX.Element {
     [state],
   );
   const selected = state?.elements.find((e) => e.id === selectedId) ?? null;
+  // SA-044: double-click (2D/3D/browser) opens inline rename.
+  const startRename = useCallback((id: string, x: number, y: number) => {
+    const el = state?.elements.find((e) => e.id === id);
+    if (!el) return;
+    setSelection([id]);
+    setSelectedDimensionId(null);
+    setRenameTarget({ id, name: el.name, x, y });
+  }, [state, setSelection]);
   const typeById = useCallback((id: string) => state?.types.find((ty) => ty.id === id), [state]);
   const levelById = useCallback((id: string) => state?.levels.find((l) => l.id === id), [state]);
   const chosenType = useCallback((family: Family) => {
@@ -2880,6 +2892,7 @@ export default function App(): JSX.Element {
             onEditGrid={(grid) => { setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
             onDeleteGrid={(grid) => execute({ type: 'DeleteGrid', id: grid.id })}
             onSelect={(id) => { setSelectedId(id); setSelectedDimensionId(null); }}
+            onRenameElement={startRename}
             onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
             onOpen3d={() => { open3d(); setBrowserOpen(false); }}
             activeLevelId={activeLevelId} viewMode={viewMode} />
@@ -2972,6 +2985,7 @@ export default function App(): JSX.Element {
                         ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
                     } else setSelection(id ? [id] : []);
                   }}
+                  onDoubleClickElement={startRename}
                   onEditMove={edit3dMove}
                   onEditCopy={(ids, d) => {
                     const count = Math.max(1, Math.floor(modifyOpts.copyCount));
@@ -3034,7 +3048,15 @@ export default function App(): JSX.Element {
             {hasProject && activeView && viewMode === '2d' && (
               <>
                 <svg ref={svgRef} className="h-full w-full cursor-crosshair touch-none bg-white"
-                  onClick={onPlanClick} onPointerDown={onMouseDown} onPointerMove={onMouseMove}
+                  onClick={onPlanClick}
+                  onDoubleClick={(e) => {
+                    // SA-044: double-click an element in plan = rename.
+                    if (tool !== 'select' && tool !== 'move') return;
+                    const { px, py } = eventPoint(e);
+                    const hit = hitTest(toPlan(px, py));
+                    if (hit) startRename(hit.id, e.clientX, e.clientY);
+                  }}
+                  onPointerDown={onMouseDown} onPointerMove={onMouseMove}
                   onPointerUp={onMouseUp} onPointerCancel={onMouseUp}
                   onMouseLeave={() => setCursor(null)} onWheel={onWheel}>
                   {/* Infinite screen-space grid (SA-031): SVG patterns
@@ -3602,6 +3624,7 @@ export default function App(): JSX.Element {
           onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
           onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
           onRenameProject={(name) => execute({ type: 'RenameProject', name })}
+          onAddMaterial={() => setMaterialsOpen(true)}
           activeViewName={activeView ? viewName(activeView) : s.none}
           scaleLabel={scalePreset.label} />
         </div>
@@ -3736,6 +3759,15 @@ export default function App(): JSX.Element {
             setHint(entry.name);
           }}
           onClose={() => setComponentsPanel(null)} />
+      )}
+      {renameTarget && (
+        <InlineRename key={renameTarget.id} initial={renameTarget.name}
+          x={renameTarget.x} y={renameTarget.y} label={t.rename}
+          onCommit={(name) => {
+            execute({ type: 'RenameElement', id: renameTarget.id, name });
+            setRenameTarget(null);
+          }}
+          onCancel={() => setRenameTarget(null)} />
       )}
       {materialsOpen && state && (
         <MaterialsPanel lang={lang} state={state} execute={execute}
