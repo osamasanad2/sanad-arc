@@ -23,6 +23,7 @@ Keep owner-approved strategic direction distinct from proposed technical design,
 | [0003](0003-sanad-engineering-version-control.md) | Sanad Engineering Version Control | Accepted (conceptual direction) |
 | [0004](0004-ai-provider-abstraction.md) | Provider-Independent AI Service | Accepted (adapter direction) |
 | [0005](0005-data-and-multitenancy.md) | Data Storage and Multi-Tenancy | Proposed |
+| [0006](0006-wasm-first-command-contract.md) | WASM-First Command Contract for the Manual Web Path | Proposed |
 
 ## Adding an ADR
 
