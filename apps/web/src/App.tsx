@@ -3428,8 +3428,18 @@ export default function App(): JSX.Element {
             })}
           </div>
         )}
-          {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
-            <div style={{ left: sketchAnchorX ?? '50%' }} className="absolute top-full z-40 mt-1 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+      </div>
+
+      {/* SA-068: dedicated empty sketch row directly below the ribbon.
+          In normal flow, so it pushes Modify/canvas down instead of
+          overlapping them (owner screenshot); the bar inside stays
+          horizontally under the active tool via sketchAnchorX. */}
+      {((tool === 'roof' || tool === 'floor' || tool === 'ceiling' || tool === 'wall')
+        && viewMode !== '3d') && (
+        <div className="relative shrink-0 overflow-x-clip border-b border-slate-300 bg-slate-100 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-900"
+          role="toolbar" aria-label={lang === 'ar' ? 'أشكال الرسم' : 'Sketch modes'}>
+          {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && (
+            <div style={{ left: sketchAnchorX ?? '50%' }} className="relative flex w-fit max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-lg">
               <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
               <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
               <button type="button" onClick={autoBoundaryFromWalls}
@@ -3450,8 +3460,8 @@ export default function App(): JSX.Element {
                 className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
             </div>
           )}
-          {tool === 'wall' && viewMode !== '3d' && (
-            <div style={{ left: sketchAnchorX ?? '50%' }} className="absolute top-full z-40 mt-1 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+          {tool === 'wall' && (
+            <div style={{ left: sketchAnchorX ?? '50%' }} className="relative flex w-fit max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-lg">
               <span className="font-bold">{lang === 'ar' ? 'رسم جدار' : 'Wall sketch'} · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
               <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
               {(sketchAnchor || arcClicks.length > 0 || wallStart) && (
@@ -3463,8 +3473,8 @@ export default function App(): JSX.Element {
               )}
             </div>
           )}
-      </div>
-
+        </div>
+      )}
 
       {/* SA-032 Modify strip: full-length bar directly under the
           ribbon, always visible (owner layout). */}
