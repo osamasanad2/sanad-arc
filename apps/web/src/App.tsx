@@ -30,6 +30,7 @@ import PlanningPanel from './shell/PlanningPanel';
 import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
+import AdkPanel from './shell/AdkPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
@@ -374,7 +375,7 @@ export default function App(): JSX.Element {
   const [animPreset, setAnimPreset] = useState<AnimPreset | null>(null);
   const [animFrame, setAnimFrame] = useState<AnimSunFrame | null>(null);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
-  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | 'planning' | null>(null);
+  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | 'planning' | 'adk' | null>(null);
   const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
   const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
@@ -1499,8 +1500,8 @@ export default function App(): JSX.Element {
       return;
     }
     if (action === 'materials:open') { if (state?.initialized) setMaterialsOpen(true); else setHint(s.needProject); return; }
-    if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open' || action === 'planning:open') {
-      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : action === 'planning:open' ? 'planning' : 'analysis');
+    if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open' || action === 'planning:open' || action === 'adk:open') {
+      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : action === 'planning:open' ? 'planning' : action === 'adk:open' ? 'adk' : 'analysis');
       else setHint(s.needProject);
       return;
     }
@@ -1648,6 +1649,7 @@ export default function App(): JSX.Element {
       case 'COST': case 'BOQ': case 'PLAN4D': case 'SIM': dispatchAction('planning:open'); break;
       case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
       case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
+      case 'ADK': case 'CODECHECK': dispatchAction('adk:open'); break;
       case 'ANIM': case 'ANIMATION': dispatchAction('anim:showcase'); break;
       case 'TOUR': case 'CLIENTTOUR': dispatchAction('tour:export'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
@@ -4493,6 +4495,9 @@ export default function App(): JSX.Element {
       {flagship === 'analysis' && state && (
         <AnalysisPanel lang={lang} state={state} dispatch={dispatch}
           onClose={() => setFlagship(null)} onOverlay={setAnalysisOverlay} open3d={open3d} />
+      )}
+      {flagship === 'adk' && (
+        <AdkPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)} />
       )}
       {flagship === 'planning' && (
         <PlanningPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}

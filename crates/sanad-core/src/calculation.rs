@@ -202,7 +202,47 @@ impl CalculationRegistry {
                 });
             }
         }
-        let _ = discipline;
+        // SA-058: first registered implementation — AD K stair checks,
+        // England only. Any other jurisdiction/id stays NotImplemented.
+        if calculation_id == crate::adk::ADK_CALCULATION_ID
+            && discipline == Discipline::Architecture
+            && matches!(&jurisdiction, Jurisdiction::Britain { nation } if nation == "England")
+        {
+            let get = |name: &str| inputs.iter().find(|i| i.name() == name).map(|i| i.value());
+            let (Some(rise_mm), Some(going_mm)) = (get("rise_mm"), get("going_mm")) else {
+                return Err(CalculationError::InvalidInput {
+                    calculation_id: calculation_id.to_string(),
+                    message: "uk.england.adk.stair requires rise_mm and going_mm inputs".into(),
+                });
+            };
+            let category = match get("category_code").unwrap_or(0.0) as i64 {
+                0 => crate::adk::StairCategory::Private,
+                1 => crate::adk::StairCategory::Utility,
+                2 => crate::adk::StairCategory::GeneralAccess,
+                other => return Err(CalculationError::InvalidInput {
+                    calculation_id: calculation_id.to_string(),
+                    message: format!(
+                        "category_code must be 0 private, 1 utility, 2 general access; got {other}"
+                    ),
+                }),
+            };
+            let input = crate::adk::AdkStairInput {
+                category,
+                rise_mm,
+                going_mm,
+                headroom_mm: get("headroom_mm"),
+                loft_conversion: get("loft_conversion").unwrap_or(0.0) != 0.0,
+                handrail_height_mm: get("handrail_height_mm"),
+                guarding_height_mm: get("guarding_height_mm"),
+                risers_per_flight: get("risers_per_flight").map(|v| v as u32),
+            };
+            return crate::adk::adk_stair_check(&input)
+                .map(|r| r.record)
+                .map_err(|message| CalculationError::InvalidInput {
+                    calculation_id: calculation_id.to_string(),
+                    message,
+                });
+        }
         Err(CalculationError::NotImplemented {
             calculation_id: calculation_id.to_string(),
             jurisdiction,

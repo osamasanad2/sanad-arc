@@ -269,6 +269,7 @@ export type CoreResponse = {
   /** SA-048 import report (import_file only). */
   import_report?: ImportReport;
   planning?: PlanningReport;
+  adk?: AdkStairReport[];
   can_undo: boolean;
   can_redo: boolean;
 };
@@ -395,3 +396,11 @@ export type PlanningReport = {
     distance_m: number | null; path: [number, number][] }[];
   method_labels: string[];
 };
+
+/** SA-058 AD K stair report (core-computed verdicts). */
+export type AdkCheck = { id: string; clause: string; requirement: string;
+  actual: number | null; unit: string; limit: string;
+  status: 'pass' | 'fail' | 'not_checked' };
+export type AdkStairReport = { element_id: string | null;
+  element_name: string | null; category: string; pitch_deg: number;
+  two_r_plus_g_mm: number; checks: AdkCheck[]; record: unknown };
