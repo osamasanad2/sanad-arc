@@ -100,26 +100,33 @@ impl Project {
             RefPoint::ElementStart { element_id } => match self.element(*element_id)?.kind() {
                 ElementKind::Wall { start, .. }
                 | ElementKind::Beam { start, .. }
-                | ElementKind::RoomSeparator { start, .. } => Some(*start),
+                | ElementKind::RoomSeparator { start, .. }
+                | ElementKind::Stair { start, .. }
+                | ElementKind::Ramp { start, .. } => Some(*start),
                 _ => None,
             },
             RefPoint::ElementEnd { element_id } => match self.element(*element_id)?.kind() {
                 ElementKind::Wall { end, .. }
                 | ElementKind::Beam { end, .. }
-                | ElementKind::RoomSeparator { end, .. } => Some(*end),
+                | ElementKind::RoomSeparator { end, .. }
+                | ElementKind::Stair { end, .. }
+                | ElementKind::Ramp { end, .. } => Some(*end),
                 _ => None,
             },
             RefPoint::ElementCenter { element_id } => {
                 let element = self.element(*element_id)?;
                 match element.kind() {
-                    ElementKind::Wall { start, end, .. } | ElementKind::Beam { start, end, .. } => {
-                        point(
-                            (start.x.value() + end.x.value()) / 2.0,
-                            (start.y.value() + end.y.value()) / 2.0,
-                        )
-                    }
+                    ElementKind::Wall { start, end, .. }
+                    | ElementKind::Beam { start, end, .. }
+                    | ElementKind::Stair { start, end, .. }
+                    | ElementKind::Ramp { start, end, .. } => point(
+                        (start.x.value() + end.x.value()) / 2.0,
+                        (start.y.value() + end.y.value()) / 2.0,
+                    ),
                     ElementKind::Column { position, .. } => Some(*position),
-                    ElementKind::Floor { boundary, .. } => {
+                    ElementKind::Floor { boundary, .. }
+                    | ElementKind::Roof { boundary, .. }
+                    | ElementKind::Ceiling { boundary, .. } => {
                         if boundary.is_empty() {
                             return None;
                         }

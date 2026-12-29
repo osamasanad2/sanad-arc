@@ -45,11 +45,12 @@ const SCALE_PRESETS = [
 ];
 const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
   wall: 'wall', floor: 'floor', column: 'column', beam: 'beam', door: 'door', window: 'window',
+  stair: 'stair', roof: 'roof', ramp: 'ramp', ceiling: 'ceiling',
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
   se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
-  rm: 'room', rs: 'roomSeparator', tg: 'roomTag',
+  rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -77,7 +78,10 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
   switch (kind.kind) {
     case 'wall': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'beam': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
-    case 'floor': return { ...kind, boundary: kind.boundary.map((pt) => addPt(pt, offset)) };
+    case 'floor': case 'roof': case 'ceiling':
+      return { ...kind, boundary: kind.boundary.map((pt) => addPt(pt, offset)) };
+    case 'stair': case 'ramp':
+      return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'column': return { ...kind, position: addPt(kind.position, offset) };
     case 'room': return { ...kind, location: addPt(kind.location, offset) };
     case 'room_separator':
@@ -96,17 +100,19 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
   }
 }
 function endpointKind(kind: ElementKind, which: 'start' | 'end', p: Point): ElementKind {
-  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator')
+  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator'
+      || kind.kind === 'stair' || kind.kind === 'ramp')
     return { ...kind, [which]: p };
   return kind;
 }
 /** Snap anchor points of a kind (for endpoint-snap while dragging). */
 function anchorPoints(kind: ElementKind): Point[] {
-  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator')
+  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator'
+      || kind.kind === 'stair' || kind.kind === 'ramp')
     return [kind.start, kind.end];
   if (kind.kind === 'column') return [kind.position];
   if (kind.kind === 'room') return [kind.location];
-  if (kind.kind === 'floor') return kind.boundary;
+  if (kind.kind === 'floor' || kind.kind === 'roof' || kind.kind === 'ceiling') return kind.boundary;
   return [];
 }
 
@@ -331,11 +337,13 @@ export default function App(): JSX.Element {
       l1: level('L1') ?? state.levels[1],
       wall: type('wall'), door: type('door'), window: type('window'),
       column: type('column'), floor: type('floor'), beam: type('beam'),
+      stair: type('stair'), roof: type('roof'), ramp: type('ramp'), ceiling: type('ceiling'),
     };
   }, [state]);
   const defaultsReady = Boolean(
     defaults?.l0 && defaults?.l1 && defaults?.wall && defaults?.door && defaults?.window &&
-      defaults?.column && defaults?.floor && defaults?.beam,
+      defaults?.column && defaults?.floor && defaults?.beam &&
+      defaults?.stair && defaults?.roof && defaults?.ramp && defaults?.ceiling,
   );
 
   const createDefaults = useCallback(
@@ -366,6 +374,18 @@ export default function App(): JSX.Element {
       if (!hasType('beam'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Beam 0.25x0.5',
           kind: { family: 'beam', width: 0.25, depth: 0.5, material_id: null } });
+      if (!hasType('stair'))
+        execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Stair 1.0',
+          kind: { family: 'stair', width: 1.0, material_id: null } });
+      if (!hasType('roof'))
+        execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Roof 200mm',
+          kind: { family: 'roof', thickness: 0.2, material_id: null } });
+      if (!hasType('ramp'))
+        execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Ramp 1.2',
+          kind: { family: 'ramp', width: 1.2, thickness: 0.15, material_id: null } });
+      if (!hasType('ceiling'))
+        execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Ceiling 50mm',
+          kind: { family: 'ceiling', thickness: 0.05, material_id: null } });
     },
     [execute, state],
   );
@@ -507,17 +527,27 @@ export default function App(): JSX.Element {
   }, [selected, selectedDimensionId, selectedTagId, execute]);
 
   const closeFloor = useCallback(() => {
-    const floorType = chosenType('floor');
-    const levelId = baseLevelId ?? defaults?.l0?.id;
-    if (floorPoints.length < 3 || !floorType || !levelId) return;
+    // SA-030: floor/roof/ceiling share the polygon tool; roof sits on
+    // the top level (gable 30° default), ceiling hangs 0.3 m below it.
+    const family = tool === 'roof' ? 'roof' : tool === 'ceiling' ? 'ceiling' : 'floor';
+    const polyType = chosenType(family);
+    const levelId = family === 'floor'
+      ? (baseLevelId ?? defaults?.l0?.id)
+      : (topLevelId ?? defaults?.l1?.id);
+    if (floorPoints.length < 3 || !polyType || !levelId) return;
+    const kind = family === 'floor'
+      ? { kind: 'floor', type_id: polyType.id, level: levelId, boundary: floorPoints }
+      : family === 'roof'
+        ? { kind: 'roof', type_id: polyType.id, level: levelId, boundary: floorPoints,
+            shape: 'gable', pitch: Math.PI / 6, elevation_offset: 0 }
+        : { kind: 'ceiling', type_id: polyType.id, level: levelId,
+            boundary: floorPoints, elevation_offset: -0.3 };
     const res = execute({
-      type: 'AddBimElement',
-      id: crypto.randomUUID(),
-      name: 'Floor',
-      kind: { kind: 'floor', type_id: floorType.id, level: levelId, boundary: floorPoints },
+      type: 'AddBimElement', id: crypto.randomUUID(),
+      name: family === 'floor' ? 'Floor' : family === 'roof' ? 'Roof' : 'Ceiling', kind,
     });
     if (res?.status === 'ok') setFloorPoints([]);
-  }, [floorPoints, chosenType, baseLevelId, defaults, execute]);
+  }, [floorPoints, chosenType, baseLevelId, topLevelId, defaults, execute, tool]);
 
   const saveNow = useCallback(() => {
     if (!response?.project_json) return;
@@ -700,6 +730,8 @@ export default function App(): JSX.Element {
       MV: 'move', MOVE: 'move', CO: 'copy', COPY: 'copy', SE: 'select',
       SELECT: 'select', PA: 'pan', PAN: 'pan', RM: 'room', ROOM: 'room',
       RS: 'roomSeparator', SEPARATOR: 'roomSeparator', TG: 'roomTag', TAG: 'roomTag',
+      ST: 'stair', STAIR: 'stair', RF: 'roof', ROOF: 'roof',
+      RP: 'ramp', RAMP: 'ramp', CE: 'ceiling', CEILING: 'ceiling',
     };
     if (toolCommands[cmd]) {
       if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
@@ -779,9 +811,11 @@ export default function App(): JSX.Element {
     if (cat && !visibility[cat]) return false;
     if (showAllLevels || !activeLevelId || !state) return true;
     const k = el.kind;
-    if (k.kind === 'wall' || k.kind === 'column') return k.base_level === activeLevelId;
+    if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp')
+      return k.base_level === activeLevelId;
     if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
-        || k.kind === 'room_separator') return k.level === activeLevelId;
+        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling')
+      return k.level === activeLevelId;
     if (k.kind === 'door' || k.kind === 'window') {
       const host = state.elements.find((e) => e.id === k.host_wall);
       return host?.kind.kind === 'wall' && host.kind.base_level === activeLevelId;
@@ -833,7 +867,8 @@ export default function App(): JSX.Element {
       }
     }
     for (const el of els) {
-      if (el.kind.kind === 'wall' || el.kind.kind === 'beam') {
+      if (el.kind.kind === 'wall' || el.kind.kind === 'beam'
+          || el.kind.kind === 'stair' || el.kind.kind === 'ramp') {
         if (segmentProjection(p, el.kind.start, el.kind.end).d <= tol) return el;
       }
     }
@@ -842,7 +877,8 @@ export default function App(): JSX.Element {
           && segmentProjection(p, el.kind.start, el.kind.end).d <= tol) return el;
     }
     for (const el of els) {
-      if (el.kind.kind === 'floor' && pointInPolygon(p, el.kind.boundary)) return el;
+      if ((el.kind.kind === 'floor' || el.kind.kind === 'roof' || el.kind.kind === 'ceiling')
+          && pointInPolygon(p, el.kind.boundary)) return el;
     }
     // Rooms last (boundary fill / seed) so walls etc. win inside them.
     for (const el of els) {
@@ -866,14 +902,14 @@ export default function App(): JSX.Element {
     };
     for (const el of (state?.elements ?? []).filter(elementVisible)) {
       const k = el.kind;
-      if (k.kind === 'wall' || k.kind === 'beam') {
+      if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'stair' || k.kind === 'ramp') {
         consider({ ref: 'element_start', element_id: el.id }, k.start);
         consider({ ref: 'element_end', element_id: el.id }, k.end);
         consider({ ref: 'element_center', element_id: el.id },
           { x: (k.start.x + k.end.x) / 2, y: (k.start.y + k.end.y) / 2 });
       } else if (k.kind === 'column') {
         consider({ ref: 'element_center', element_id: el.id }, k.position);
-      } else if (k.kind === 'floor') {
+      } else if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') {
         const n = k.boundary.length;
         consider({ ref: 'element_center', element_id: el.id }, {
           x: k.boundary.reduce((sum, pt) => sum + pt.x, 0) / n,
@@ -1056,7 +1092,16 @@ export default function App(): JSX.Element {
           start: wallStart, end: p, elevation_offset: 0 },
       });
       if (res?.status === 'ok') setWallStart(null);
-    } else if (tool === 'floor') {
+    } else if (tool === 'stair' || tool === 'ramp') {
+      if (!wallStart) { setWallStart(p); return; }
+      const res = execute({
+        type: 'AddBimElement', id: crypto.randomUUID(),
+        name: tool === 'stair' ? 'Stair' : 'Ramp',
+        kind: { kind: tool, type_id: chosenType(tool)!.id, start: wallStart, end: p,
+          base_level: baseId, top_level: topId, unconnected_height: null },
+      });
+      if (res?.status === 'ok') setWallStart(null);
+    } else if (tool === 'floor' || tool === 'roof' || tool === 'ceiling') {
       if (floorPoints.length >= 3 && dist(p, floorPoints[0]) <= Math.max(0.25, 12 / view.scale)) {
         closeFloor();
         return;
@@ -1101,7 +1146,8 @@ export default function App(): JSX.Element {
       let best: { el: ElementState; which: 'start' | 'end'; d: number } | null = null;
       for (const el of state.elements.filter(elementVisible)) {
         if (el.kind.kind !== 'wall' && el.kind.kind !== 'beam'
-            && el.kind.kind !== 'room_separator') continue;
+            && el.kind.kind !== 'room_separator' && el.kind.kind !== 'stair'
+            && el.kind.kind !== 'ramp') continue;
         for (const which of ['start', 'end'] as const) {
           const d = dist(raw, el.kind[which]);
           if (d <= tol && (!best || d < best.d)) best = { el, which, d };
@@ -1155,7 +1201,8 @@ export default function App(): JSX.Element {
       const movedPx = dist(raw, drag.startPlan) * view.scale;
       if (drag.mode === 'endpoint' && drag.endpoint) {
         const other = drag.origKind.kind === 'wall' || drag.origKind.kind === 'beam'
-          || drag.origKind.kind === 'room_separator'
+          || drag.origKind.kind === 'room_separator' || drag.origKind.kind === 'stair'
+          || drag.origKind.kind === 'ramp'
           ? drag.origKind[drag.endpoint === 'start' ? 'end' : 'start'] : undefined;
         const p = snap(raw, e.shiftKey, drag.id, other);
         setDrag({
@@ -1317,6 +1364,48 @@ export default function App(): JSX.Element {
         ? (levelById(k.upper_limit)?.name ?? '—') : '—']);
       rows.push([t.props.boundaryLocation, k.boundary_location === 'centerline'
         ? t.props.centerline : t.props.finishFace]);
+    }
+    if (k.kind === 'stair') {
+      const c = (state?.stairs ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([t.props.rise, uLen(c.total_rise_m)]);
+        rows.push([t.props.run, uLen(c.run_m)]);
+        rows.push([t.props.risers, `${c.riser_count} × ${uLen(c.riser_height_m)}`]);
+        rows.push([t.props.treads, `${c.tread_count} × ${uLen(c.tread_depth_m)}`]);
+      }
+      rows.push([t.props.baseLevel, levelById(k.base_level)?.name ?? '—']);
+      if (k.top_level) rows.push([s.topLevel, levelById(k.top_level)?.name ?? '—']);
+    }
+    if (k.kind === 'ramp') {
+      const c = (state?.ramps ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([t.props.rise, uLen(c.total_rise_m)]);
+        rows.push([t.props.run, uLen(c.run_m)]);
+        rows.push([t.props.slope, `${c.slope_percent.toFixed(1)}% (1:${(1 / c.slope_ratio).toFixed(1)})`]);
+        rows.push([t.props.length, uLen(c.sloped_length_m)]);
+      }
+      rows.push([t.props.baseLevel, levelById(k.base_level)?.name ?? '—']);
+      if (k.top_level) rows.push([s.topLevel, levelById(k.top_level)?.name ?? '—']);
+    }
+    if (k.kind === 'roof') {
+      const c = (state?.roofs ?? []).find((x) => x.element_id === selected.id);
+      rows.push([t.props.shape, t.props[k.shape]]);
+      rows.push([t.props.pitch, `${((k.pitch * 180) / Math.PI).toFixed(1)}°`]);
+      if (c) {
+        rows.push([t.props.area, uArea(c.footprint_area_m2)]);
+        rows.push([t.props.surfaceArea, uArea(c.surface_area_m2)]);
+        rows.push([t.props.ridgeHeight, uLen(c.ridge_height_m)]);
+      }
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+    }
+    if (k.kind === 'ceiling') {
+      const c = (state?.ceilings ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([t.props.area, uArea(c.area_m2)]);
+        rows.push([t.props.perimeter, uLen(c.perimeter_m)]);
+      }
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+      rows.push([t.props.offset, uLen(k.elevation_offset)]);
     }
     return rows;
   }, [selected, typeById, levelById, t, s, state]);
@@ -1683,11 +1772,82 @@ export default function App(): JSX.Element {
                   {renderItems.map(({ el, k, ghost }) => {
                     const isSel = !ghost && el.id === selectedId;
                     const itemKey = ghost ? `${el.id}-copy-preview` : el.id;
-                    if (k.kind === 'floor') {
+                    if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') {
                       const pts = k.boundary.map((p) => toScreen(p)).map((pt) => `${pt.x},${pt.y}`).join(' ');
+                      const fill = k.kind === 'roof' ? '#fca5a5'
+                        : k.kind === 'ceiling' ? '#a5f3fc' : '#e2e8f0';
+                      const stroke = isSel ? '#dc2626'
+                        : k.kind === 'roof' ? '#b91c1c'
+                        : k.kind === 'ceiling' ? '#0e7490' : '#64748b';
+                      // Roof ridge line along the longer bbox span.
+                      let ridge: JSX.Element | null = null;
+                      if (k.kind === 'roof' && k.shape !== 'flat' && k.boundary.length >= 3) {
+                        const xs = k.boundary.map((p) => p.x);
+                        const ys = k.boundary.map((p) => p.y);
+                        const minX = Math.min(...xs); const maxX = Math.max(...xs);
+                        const minY = Math.min(...ys); const maxY = Math.max(...ys);
+                        const a = toScreen(maxX - minX >= maxY - minY
+                          ? { x: minX, y: (minY + maxY) / 2 }
+                          : { x: (minX + maxX) / 2, y: minY });
+                        const b = toScreen(maxX - minX >= maxY - minY
+                          ? { x: maxX, y: (minY + maxY) / 2 }
+                          : { x: (minX + maxX) / 2, y: maxY });
+                        ridge = <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                          stroke={stroke} strokeWidth={1.6} strokeDasharray="8 3" />;
+                      }
                       return (
-                        <polygon key={itemKey} points={pts} fill="#e2e8f0" fillOpacity={ghost ? 0.3 : 0.6}
-                          stroke={isSel ? '#dc2626' : '#64748b'} strokeWidth={isSel ? 2 : 1} />
+                        <g key={itemKey}>
+                          <polygon points={pts} fill={fill} fillOpacity={ghost ? 0.3 : 0.55}
+                            stroke={stroke} strokeWidth={isSel ? 2 : 1.2}
+                            strokeDasharray={k.kind === 'ceiling' ? '6 3' : undefined} />
+                          {ridge}
+                        </g>
+                      );
+                    }
+                    if (k.kind === 'stair' || k.kind === 'ramp') {
+                      // Plan: run outline at type width; stair tread
+                      // lines + up arrow from core-computed counts.
+                      const type = typeById(k.type_id);
+                      const width = type && 'width' in type.kind ? type.kind.width : 1;
+                      const len = dist(k.start, k.end) || 1;
+                      const ux = (k.end.x - k.start.x) / len;
+                      const uy = (k.end.y - k.start.y) / len;
+                      const nx = -uy * width / 2;
+                      const ny = ux * width / 2;
+                      const corner = (along: number, side: number) => toScreen({
+                        x: k.start.x + ux * along + nx * side,
+                        y: k.start.y + uy * along + ny * side,
+                      });
+                      const outline = [corner(0, 1), corner(len, 1), corner(len, -1), corner(0, -1)]
+                        .map((pt) => `${pt.x},${pt.y}`).join(' ');
+                      const computed = k.kind === 'stair' && !ghost
+                        ? (state!.stairs ?? []).find((c) => c.element_id === el.id) : undefined;
+                      const treads = computed
+                        ? Array.from({ length: computed.tread_count }, (_, i) => {
+                            const a = corner((i + 1) * computed.tread_depth_m, 1);
+                            const b = corner((i + 1) * computed.tread_depth_m, -1);
+                            return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                              stroke="#475569" strokeWidth={0.8} />;
+                          }) : [];
+                      const a0 = toScreen(k.start);
+                      const a1 = toScreen(k.end);
+                      const color = isSel ? '#dc2626' : k.kind === 'stair' ? '#7c2d12' : '#166534';
+                      return (
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                          <polygon points={outline}
+                            fill={k.kind === 'stair' ? '#fed7aa' : '#bbf7d0'} fillOpacity={0.65}
+                            stroke={color} strokeWidth={isSel ? 2 : 1.2} />
+                          {treads}
+                          <line x1={a0.x} y1={a0.y} x2={a1.x} y2={a1.y}
+                            stroke={color} strokeWidth={1.4} />
+                          <circle cx={a1.x} cy={a1.y} r={3.5} fill={color} />
+                          <text x={(a0.x + a1.x) / 2} y={(a0.y + a1.y) / 2 - 6}
+                            textAnchor="middle" fontSize={11} fill={color}>
+                            {computed
+                              ? `${computed.riser_count}R × ${uLen(computed.riser_height_m)}`
+                              : uLen(len)}
+                          </text>
+                        </g>
                       );
                     }
                     if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'room_separator') {

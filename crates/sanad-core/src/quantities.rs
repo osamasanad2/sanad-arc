@@ -174,6 +174,88 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             lines.push(line(id, None, None, Measure::Count, 1.0));
         }
         ElementKind::RoomSeparator { .. } => {}
+        ElementKind::Stair { .. } => {
+            if let Some(c) = project
+                .stairs_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                lines.push(line(id, type_id, material_id, Measure::Length, c.run_m));
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Area,
+                    c.width_m * c.run_m,
+                ));
+                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+                lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+            }
+        }
+        ElementKind::Roof { .. } => {
+            if let Some(c) = project
+                .roofs_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Length,
+                    c.perimeter_m,
+                ));
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Area,
+                    c.surface_area_m2,
+                ));
+                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+            }
+        }
+        ElementKind::Ramp { .. } => {
+            if let Some(c) = project
+                .ramps_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Length,
+                    c.sloped_length_m,
+                ));
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Area,
+                    c.surface_area_m2,
+                ));
+                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+                lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+            }
+        }
+        ElementKind::Ceiling { .. } => {
+            if let Some(c) = project
+                .ceilings_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Length,
+                    c.perimeter_m,
+                ));
+                lines.push(line(id, type_id, material_id, Measure::Area, c.area_m2));
+                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+            }
+        }
         ElementKind::Door { .. } | ElementKind::Window { .. } => {
             lines.push(line(
                 id,

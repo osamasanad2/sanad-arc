@@ -1,6 +1,7 @@
 pub mod annotation;
 pub mod bim;
 pub mod calculation;
+pub mod circulation;
 pub mod command;
 pub mod geometry2d;
 pub mod history;

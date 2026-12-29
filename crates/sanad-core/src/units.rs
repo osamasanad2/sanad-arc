@@ -31,6 +31,15 @@ pub struct Quantity<U> {
     unit: std::marker::PhantomData<U>,
 }
 
+impl<U> Default for Quantity<U> {
+    fn default() -> Self {
+        Self {
+            value: 0.0,
+            unit: std::marker::PhantomData,
+        }
+    }
+}
+
 impl<U> Quantity<U> {
     /// Create a quantity. Returns an error if the value is not finite
     /// (NaN or +/- infinity). Active in all build profiles.

@@ -173,6 +173,34 @@ pub enum TypeKind {
         height: Quantity<Length>,
         sill_height: Quantity<Length>,
     },
+    /// SA-030 straight-run stair type; riser/tread are derived in core.
+    Stair {
+        width: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Roof {
+        thickness: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Ramp {
+        width: Quantity<Length>,
+        thickness: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Ceiling {
+        thickness: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+}
+
+/// SA-030 roof form over a footprint polygon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoofShape {
+    #[default]
+    Flat,
+    Gable,
+    Hip,
 }
 
 impl TypeKind {
@@ -185,6 +213,10 @@ impl TypeKind {
             TypeKind::Beam { .. } => "beam",
             TypeKind::Door { .. } => "door",
             TypeKind::Window { .. } => "window",
+            TypeKind::Stair { .. } => "stair",
+            TypeKind::Roof { .. } => "roof",
+            TypeKind::Ramp { .. } => "ramp",
+            TypeKind::Ceiling { .. } => "ceiling",
         }
     }
 
@@ -193,7 +225,11 @@ impl TypeKind {
             TypeKind::Wall { material_id, .. }
             | TypeKind::Floor { material_id, .. }
             | TypeKind::Column { material_id, .. }
-            | TypeKind::Beam { material_id, .. } => *material_id,
+            | TypeKind::Beam { material_id, .. }
+            | TypeKind::Stair { material_id, .. }
+            | TypeKind::Roof { material_id, .. }
+            | TypeKind::Ramp { material_id, .. }
+            | TypeKind::Ceiling { material_id, .. } => *material_id,
             TypeKind::Door { .. } | TypeKind::Window { .. } => None,
         }
     }
@@ -283,6 +319,45 @@ pub enum ElementKind {
         start: Point2,
         end: Point2,
     },
+    /// SA-030 straight stair run: start = bottom, end = top of run.
+    Stair {
+        type_id: TypeId,
+        start: Point2,
+        end: Point2,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+    },
+    /// SA-030 roof over a footprint; pitch in radians (0 for flat).
+    Roof {
+        type_id: TypeId,
+        level: LevelId,
+        boundary: Vec<Point2>,
+        #[serde(default)]
+        shape: RoofShape,
+        #[serde(default)]
+        pitch: Quantity<Angle>,
+        #[serde(default)]
+        elevation_offset: Quantity<Length>,
+    },
+    /// SA-030 straight ramp: start = bottom, end = top.
+    Ramp {
+        type_id: TypeId,
+        start: Point2,
+        end: Point2,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+    },
+    /// SA-030 ceiling plane under a level + offset (offset may be
+    /// negative to hang below the level).
+    Ceiling {
+        type_id: TypeId,
+        level: LevelId,
+        boundary: Vec<Point2>,
+        #[serde(default)]
+        elevation_offset: Quantity<Length>,
+    },
 }
 
 impl ElementKind {
@@ -298,6 +373,10 @@ impl ElementKind {
             ElementKind::Window { .. } => "window",
             ElementKind::Room { .. } => "room",
             ElementKind::RoomSeparator { .. } => "room_separator",
+            ElementKind::Stair { .. } => "stair",
+            ElementKind::Roof { .. } => "roof",
+            ElementKind::Ramp { .. } => "ramp",
+            ElementKind::Ceiling { .. } => "ceiling",
         }
     }
 
@@ -311,7 +390,11 @@ impl ElementKind {
             | ElementKind::Column { type_id, .. }
             | ElementKind::Beam { type_id, .. }
             | ElementKind::Door { type_id, .. }
-            | ElementKind::Window { type_id, .. } => Some(*type_id),
+            | ElementKind::Window { type_id, .. }
+            | ElementKind::Stair { type_id, .. }
+            | ElementKind::Roof { type_id, .. }
+            | ElementKind::Ramp { type_id, .. }
+            | ElementKind::Ceiling { type_id, .. } => Some(*type_id),
         }
     }
 
@@ -329,7 +412,11 @@ impl ElementKind {
             | ElementKind::Column { type_id, .. }
             | ElementKind::Beam { type_id, .. }
             | ElementKind::Door { type_id, .. }
-            | ElementKind::Window { type_id, .. } => *type_id = new_type_id,
+            | ElementKind::Window { type_id, .. }
+            | ElementKind::Stair { type_id, .. }
+            | ElementKind::Roof { type_id, .. }
+            | ElementKind::Ramp { type_id, .. }
+            | ElementKind::Ceiling { type_id, .. } => *type_id = new_type_id,
         }
         Some(kind)
     }
@@ -499,7 +586,7 @@ impl Project {
         }
     }
 
-    fn span_height(
+    pub fn span_height(
         &self,
         base_level: LevelId,
         top_level: Option<LevelId>,
@@ -621,7 +708,19 @@ impl Project {
             check_name("type.name_empty", &element_type.name)?;
             check_parameters("type.parameters_invalid", &element_type.parameters)?;
             match &element_type.kind {
-                TypeKind::Wall { thickness, .. } | TypeKind::Floor { thickness, .. } => {
+                TypeKind::Wall { thickness, .. }
+                | TypeKind::Floor { thickness, .. }
+                | TypeKind::Roof { thickness, .. }
+                | TypeKind::Ceiling { thickness, .. } => {
+                    check_positive("type.thickness_invalid", "thickness", *thickness)?;
+                }
+                TypeKind::Stair { width, .. } => {
+                    check_positive("type.width_invalid", "width", *width)?;
+                }
+                TypeKind::Ramp {
+                    width, thickness, ..
+                } => {
+                    check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.thickness_invalid", "thickness", *thickness)?;
                 }
                 TypeKind::Column { width, depth, .. } | TypeKind::Beam { width, depth, .. } => {
@@ -751,6 +850,58 @@ impl Project {
         }
     }
 
+    fn validate_polygon(&self, prefix: &str, boundary: &[Point2]) -> Result<f64, String> {
+        if boundary.len() < 3 {
+            return Err(err(
+                &format!("{prefix}.boundary_too_few_points"),
+                format!("boundary needs >= 3 points, got {}", boundary.len()),
+            ));
+        }
+        for p in boundary {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Err(err(
+                    &format!("{prefix}.boundary_not_finite"),
+                    "boundary points must be finite",
+                ));
+            }
+        }
+        let n = boundary.len();
+        for i in 0..n {
+            if boundary[i] == boundary[(i + 1) % n] {
+                return Err(err(
+                    &format!("{prefix}.boundary_duplicate_point"),
+                    format!("boundary points {i} and {} are identical", (i + 1) % n),
+                ));
+            }
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let adjacent = j == i + 1 || (i == 0 && j == n - 1);
+                if !adjacent
+                    && segments_intersect(
+                        &boundary[i],
+                        &boundary[(i + 1) % n],
+                        &boundary[j],
+                        &boundary[(j + 1) % n],
+                    )
+                {
+                    return Err(err(
+                        &format!("{prefix}.boundary_self_intersecting"),
+                        format!("boundary edges {i} and {j} intersect"),
+                    ));
+                }
+            }
+        }
+        let area = polygon_signed_area(boundary).abs();
+        if area <= 1e-6 {
+            return Err(err(
+                &format!("{prefix}.area_too_small"),
+                format!("area must be > 1e-6 m2, got {area}"),
+            ));
+        }
+        Ok(area)
+    }
+
     fn validate_element_kind(
         &self,
         _element_id: ElementId,
@@ -784,53 +935,7 @@ impl Project {
             } => {
                 self.require_type("floor.type_not_found", *type_id, "floor")?;
                 self.require_level("floor.level_not_found", *level)?;
-                if boundary.len() < 3 {
-                    return Err(err(
-                        "floor.boundary_too_few_points",
-                        format!("floor boundary needs >= 3 points, got {}", boundary.len()),
-                    ));
-                }
-                for i in 0..boundary.len() {
-                    let a = &boundary[i];
-                    let b = &boundary[(i + 1) % boundary.len()];
-                    if a == b {
-                        return Err(err(
-                            "floor.boundary_duplicate_point",
-                            format!(
-                                "boundary points {i} and {} are identical",
-                                (i + 1) % boundary.len()
-                            ),
-                        ));
-                    }
-                }
-                // Simple polygon: non-adjacent edges must not intersect.
-                let n = boundary.len();
-                for i in 0..n {
-                    for j in (i + 1)..n {
-                        let adjacent = j == i + 1 || (i == 0 && j == n - 1);
-                        if adjacent {
-                            continue;
-                        }
-                        if segments_intersect(
-                            &boundary[i],
-                            &boundary[(i + 1) % n],
-                            &boundary[j],
-                            &boundary[(j + 1) % n],
-                        ) {
-                            return Err(err(
-                                "floor.boundary_self_intersecting",
-                                format!("boundary edges {i} and {j} intersect"),
-                            ));
-                        }
-                    }
-                }
-                let area = polygon_signed_area(boundary).abs();
-                if area <= 1e-6 {
-                    return Err(err(
-                        "floor.area_too_small",
-                        format!("floor area must be > 1e-6 m2, got {area}"),
-                    ));
-                }
+                self.validate_polygon("floor", boundary)?;
                 Ok(())
             }
             ElementKind::Column {
@@ -933,6 +1038,115 @@ impl Project {
                     return Err(err(
                         "room_separator.too_short",
                         "separator length must be >= 0.01 m",
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Stair {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+            } => {
+                self.require_type("stair.type_not_found", *type_id, "stair")?;
+                let run = start.distance_to(end);
+                if run < 0.5 {
+                    return Err(err(
+                        "stair.run_too_short",
+                        format!("stair run must be >= 0.5 m, got {run}"),
+                    ));
+                }
+                let rise =
+                    self.check_span("stair", *base_level, *top_level, *unconnected_height)?;
+                let computed = crate::circulation::stair_steps(rise, run);
+                if computed.tread_depth < 0.20 {
+                    return Err(err(
+                        "stair.tread_too_shallow",
+                        format!(
+                            "derived tread depth {:.3} m < 0.20 m ({} risers over {run:.2} m run); lengthen the run",
+                            computed.tread_depth, computed.riser_count
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Roof {
+                type_id,
+                level,
+                boundary,
+                shape,
+                pitch,
+                elevation_offset,
+            } => {
+                self.require_type("roof.type_not_found", *type_id, "roof")?;
+                self.require_level("roof.level_not_found", *level)?;
+                self.validate_polygon("roof", boundary)?;
+                if !pitch.is_finite() || !(0.0..=1.2).contains(&pitch.value()) {
+                    return Err(err(
+                        "roof.pitch_invalid",
+                        format!("pitch must be 0..=1.2 rad, got {}", pitch.value()),
+                    ));
+                }
+                match shape {
+                    RoofShape::Flat if pitch.value() != 0.0 => {
+                        return Err(err(
+                            "roof.flat_pitch_nonzero",
+                            "flat roof pitch must be 0; use gable/hip for pitched roofs",
+                        ));
+                    }
+                    RoofShape::Gable | RoofShape::Hip if pitch.value() < 0.05 => {
+                        return Err(err(
+                            "roof.pitch_too_shallow",
+                            "gable/hip pitch must be >= 0.05 rad",
+                        ));
+                    }
+                    _ => {}
+                }
+                if !elevation_offset.is_finite() {
+                    return Err(err("roof.offset_not_finite", "offset must be finite"));
+                }
+                Ok(())
+            }
+            ElementKind::Ramp {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+            } => {
+                self.require_type("ramp.type_not_found", *type_id, "ramp")?;
+                let run = start.distance_to(end);
+                if run < 0.5 {
+                    return Err(err(
+                        "ramp.run_too_short",
+                        format!("ramp run must be >= 0.5 m, got {run}"),
+                    ));
+                }
+                let rise = self.check_span("ramp", *base_level, *top_level, *unconnected_height)?;
+                if rise / run > 0.5 {
+                    return Err(err(
+                        "ramp.too_steep",
+                        format!("ramp slope {:.3} exceeds 1:2; lengthen the run", rise / run),
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Ceiling {
+                type_id,
+                level,
+                boundary,
+                elevation_offset,
+            } => {
+                self.require_type("ceiling.type_not_found", *type_id, "ceiling")?;
+                self.require_level("ceiling.level_not_found", *level)?;
+                self.validate_polygon("ceiling", boundary)?;
+                if !elevation_offset.is_finite() || elevation_offset.value().abs() > 10.0 {
+                    return Err(err(
+                        "ceiling.offset_invalid",
+                        "ceiling offset must be finite within +/-10 m",
                     ));
                 }
                 Ok(())
