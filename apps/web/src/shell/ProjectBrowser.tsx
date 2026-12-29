@@ -11,6 +11,8 @@ interface Props {
   state: ProjectState | null;
   selectedId: string | null;
   onSelect: (id: string) => void;
+  /** SA-044: double-click an element row to rename inline. */
+  onRenameElement: (id: string, x: number, y: number) => void;
   onOpenPlan: (levelId: string) => void;
   onOpen3d: () => void;
   activeLevelId: string | null;
@@ -39,7 +41,8 @@ function Node({ label, children, defaultOpen = true }: {
 }
 function Leaf({ label, active, disabled, title, onClick, onDoubleClick }: {
   label: string; active?: boolean; disabled?: boolean; title?: string;
-  onClick?: () => void; onDoubleClick?: () => void;
+  onClick?: () => void;
+  onDoubleClick?: (e: React.MouseEvent) => void;
 }): JSX.Element {
   return (
     <button type="button" disabled={disabled} title={title} onClick={onClick}
@@ -172,7 +175,9 @@ export default function ProjectBrowser(p: Props): JSX.Element {
                     label={`${number ? `${number} · ` : ''}${el.name} · ${
                       computed?.area_m2 != null ? uArea(computed.area_m2)
                         : p.t.props.roomNotEnclosed}`}
-                    active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)} />
+                    active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)}
+                    title={p.s.doubleClickRename}
+                    onDoubleClick={(e) => p.onRenameElement(el.id, e.clientX, e.clientY)} />
                 );
               })}
             </Node>
@@ -187,7 +192,9 @@ export default function ProjectBrowser(p: Props): JSX.Element {
             <Node label={`${p.s.elementsNode} (${p.state.elements.length})`} defaultOpen={false}>
               {p.state.elements.filter((el) => match(el.name)).map((el) => (
                 <Leaf key={el.id} label={`${el.name} · ${p.t.kinds[el.kind.kind]}`}
-                  active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)} />
+                  active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)}
+                  title={p.s.doubleClickRename}
+                  onDoubleClick={(e) => p.onRenameElement(el.id, e.clientX, e.clientY)} />
               ))}
             </Node>
           </>

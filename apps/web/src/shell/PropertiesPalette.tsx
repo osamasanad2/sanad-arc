@@ -2,7 +2,7 @@
 // prominent type selector, grouped editable dimension fields for every
 // element kind (core UpdateElement / UpdateTypeKind, units-aware,
 // core validation errors shown verbatim), quantity cards.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   type CoreResponse, type ElementKind, type ElementState, type ProjectState,
   type TypeKind,
@@ -24,6 +24,8 @@ interface Props {
   onRenameElement: (id: string, name: string) => void;
   onChangeType: (id: string, typeId: string) => void;
   onRenameProject: (name: string) => void;
+  /** SA-044: open the materials catalog to add/choose/create. */
+  onAddMaterial: () => void;
   activeViewName: string;
   scaleLabel: string;
 }
@@ -100,6 +102,21 @@ export default function PropertiesPalette(p: Props): JSX.Element {
   const type = (state?.types ?? []).find((ty) => ty.id === currentTypeId);
   const levelElev = (id: string | null) =>
     (state?.levels ?? []).find((l) => l.id === id)?.elevation ?? 0;
+  // SA-044 material preview swatch (photo texture when available).
+  const currentMaterial = type && 'material_id' in type.kind && type.kind.material_id
+    ? (state?.materials ?? []).find((m) => m.id === (type.kind as { material_id: string }).material_id)
+    : undefined;
+  const [swatch, setSwatch] = useState<string | null>(null);
+  const textureKey = currentMaterial?.appearance?.texture_key ?? null;
+  useEffect(() => {
+    let live = true;
+    if (textureKey) {
+      import('../materials/textures').then((m) => {
+        if (live) setSwatch(m.TEXTURES[textureKey] ?? null);
+      }).catch(() => { if (live) setSwatch(null); });
+    } else setSwatch(null);
+    return () => { live = false; };
+  }, [textureKey]);
 
   const updKind = (kind: ElementKind) => {
     if (selected) p.onExecute({ type: 'UpdateElement', id: selected.id, kind });
@@ -263,6 +280,45 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                             ))}
                           </select>
                         </label>
+                        {/* SA-044: preview swatch + Add Material when
+                            none (catalog picker / create new), Change
+                            when one is assigned. */}
+                        <div className="mt-2 flex items-center gap-2.5">
+                          {currentMaterial ? (
+                            <>
+                              <span aria-hidden="true"
+                                className="h-11 w-11 shrink-0 rounded-xl border shadow-inner"
+                                style={{
+                                  borderColor: 'var(--sa-border)',
+                                  background: swatch
+                                    ? `center/cover url(${swatch})`
+                                    : (currentMaterial.appearance?.color ?? 'var(--sa-surface-2)'),
+                                  opacity: currentMaterial.appearance?.opacity ?? 1,
+                                }} />
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-[13px] font-bold">
+                                  {currentMaterial.name}
+                                </span>
+                                <span className="block text-[11px] capitalize text-slate-400">
+                                  {currentMaterial.category}
+                                </span>
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span aria-hidden="true"
+                                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-dashed text-lg text-slate-400"
+                                style={{ borderColor: 'var(--sa-border)' }}>+</span>
+                              <span className="flex-1 text-[13px] font-semibold text-slate-400">
+                                {s.noMaterial}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <button type="button" onClick={p.onAddMaterial}
+                          className="sa-accent-bg mt-2 w-full rounded-lg px-3 py-2 text-[13px] font-bold shadow">
+                          {currentMaterial ? s.changeMaterial : `+ ${s.addMaterial}`}
+                        </button>
                         <p className="mt-1.5 text-[11px] text-slate-400">{s.materialHint}</p>
                       </>
                     )}
