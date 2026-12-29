@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import init, { SanadSession } from './wasm/sanad_wasm.js';
 import { SANAD_WASM_BASE64 } from './wasm/sanad_wasm_base64';
-import { STRINGS, type Lang } from './i18n';
+import { stringsFor, type Lang } from './i18n';
+import { LOCALES, isLang, isRtl } from './locales';
 import { shellStrings } from './shell/i18n-shell';
 import Ribbon from './shell/Ribbon';
 import ProjectBrowser from './shell/ProjectBrowser';
@@ -9,9 +10,12 @@ import PropertiesPalette from './shell/PropertiesPalette';
 import { CommandPalette, Dialogs, type DialogKind } from './shell/dialogs';
 import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
+import ViewCube, { type CubeOrientation } from './shell/ViewCube';
+import CommandLine from './shell/CommandLine';
 import {
-  dist, fmt, type Category, type CoreResponse, type ElementKind, type ElementState, type Family,
-  type Point, type ProjectState, type Tool, type ViewDef,
+  dist, fmt, type Category, type CoreResponse, type DimensionState, type ElementKind,
+  type ElementState, type Family, type GridState, type LevelState, type Point,
+  type ProjectState, type RefPointState, type Tool, type ViewDef,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -25,6 +29,7 @@ import {
 const View3D = lazy(() => import('./View3D'));
 const STORAGE_KEY = 'sanad-arc:project:v1';
 const LANG_KEY = 'sanad-arc:lang';
+const THEME_KEY = 'sanad-arc:theme';
 const SCALE_PRESETS = [
   { label: '1:20', px: 100 }, { label: '1:50', px: 40 },
   { label: '1:100', px: 20 }, { label: '1:200', px: 10 },
@@ -34,7 +39,7 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
-  se: 'select', pa: 'pan', mv: 'move', co: 'copy',
+  se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -135,12 +140,15 @@ export default function App(): JSX.Element {
   const sessionRef = useRef<SanadSession | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [lang, setLang] = useState<Lang>(() =>
-    window.localStorage.getItem(LANG_KEY) === 'ar' ? 'ar' : 'en',
-  );
-  const t = STRINGS[lang];
+  const [lang, setLang] = useState<Lang>(() => {
+    const saved = window.localStorage.getItem(LANG_KEY);
+    return isLang(saved) ? saved : 'en';
+  });
+  const [dark, setDark] = useState<boolean>(() =>
+    window.localStorage.getItem(THEME_KEY) === 'dark');
+  const t = stringsFor(lang);
   const s = shellStrings(lang);
-  const rtl = lang === 'ar';
+  const rtl = isRtl(lang);
   const [response, setResponse] = useState<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>('wall');
@@ -149,6 +157,18 @@ export default function App(): JSX.Element {
   const [wallStart, setWallStart] = useState<Point | null>(null);
   const [floorPoints, setFloorPoints] = useState<Point[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedDimensionId, setSelectedDimensionId] = useState<string | null>(null);
+  // SA-021 dimension placement: two picked references, then line offset.
+  const [dimPicks, setDimPicks] = useState<{ ref: RefPointState; point: Point }[]>([]);
+  const [gridStart, setGridStart] = useState<Point | null>(null);
+  const [editLevel, setEditLevel] = useState<LevelState | null>(null);
+  const [editGrid, setEditGrid] = useState<GridState | null>(null);
+  // SA-021 ViewCube orientation sync with the 3D camera.
+  const [cubeOrientation, setCubeOrientation] = useState<CubeOrientation>(
+    { azimuth: Math.PI / 4, polar: 0.96 });
+  const [orientRequest, setOrientRequest] = useState<
+    { azimuth: number; polar: number; nonce: number } | null>(null);
+  const [homeNonce, setHomeNonce] = useState(0);
   const [drag, setDrag] = useState<DragState | null>(null);
   // SA-020 responsive shell: below 1100px the side panels become overlay
   // drawers (closed by default) so the canvas always keeps the space.
@@ -183,6 +203,9 @@ export default function App(): JSX.Element {
     document.documentElement.dir = rtl ? 'rtl' : 'ltr';
     window.localStorage.setItem(LANG_KEY, lang);
   }, [lang, rtl]);
+  useEffect(() => {
+    window.localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+  }, [dark]);
 
   useEffect(() => {
     let cancelled = false;
@@ -206,7 +229,7 @@ export default function App(): JSX.Element {
             initial = restored;
             if (restored.status === 'ok') setSavedLocally(true);
           } catch {
-            setHint(STRINGS[window.localStorage.getItem(LANG_KEY) === 'ar' ? 'ar' : 'en'].hintCorruptSave);
+            setHint(stringsFor(isLang(window.localStorage.getItem(LANG_KEY)) ? window.localStorage.getItem(LANG_KEY) as Lang : 'en').hintCorruptSave);
           }
         }
         setResponse(initial);
@@ -424,10 +447,15 @@ export default function App(): JSX.Element {
   );
 
   const deleteSelected = useCallback(() => {
+    if (selectedDimensionId) {
+      execute({ type: 'DeleteDimension', id: selectedDimensionId });
+      setSelectedDimensionId(null);
+      return;
+    }
     if (!selected) return;
     execute({ type: 'DeleteElement', id: selected.id });
     setSelectedId(null);
-  }, [selected, execute]);
+  }, [selected, selectedDimensionId, execute]);
 
   const closeFloor = useCallback(() => {
     const floorType = chosenType('floor');
@@ -492,9 +520,11 @@ export default function App(): JSX.Element {
   // creation lives in File > New Project (name dialog), opening an
   // existing .sanad.json in File > Open Project.
   const newProject = useCallback(() => {
-    if (state?.initialized && !window.confirm(t.confirmNew)) return;
+    // File > New always opens the naming dialog; it warns when a
+    // project is open (no silent keep/reset of the old project).
+    setFileMenuOpen(false);
     setDialog('newProject');
-  }, [t, state?.initialized]);
+  }, []);
 
   const createProject = useCallback((name: string) => {
     if (!name.trim()) return null; // never reset the current project for a blank name
@@ -509,6 +539,10 @@ export default function App(): JSX.Element {
       setOpenViews([]);
       setActiveViewId(null);
     }
+    setSelectedDimensionId(null);
+    setDimPicks([]);
+    setGridStart(null);
+    setActiveTab('architecture');
     const res = execute({
       type: 'CreateProject', id: crypto.randomUUID(), name,
     });
@@ -520,6 +554,8 @@ export default function App(): JSX.Element {
     setTool(next);
     setWallStart(null);
     setFloorPoints([]);
+    setDimPicks([]);
+    setGridStart(null);
     setDrag(null);
     if (viewMode === '3d') {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
@@ -572,7 +608,7 @@ export default function App(): JSX.Element {
       case 'window:closeOthers':
         setOpenViews((prev) => prev.filter((v) => v.id === activeViewId));
         break;
-      case 'language': setLang(lang === 'en' ? 'ar' : 'en'); break;
+      case 'language': setLang(lang === 'ar' ? 'en' : 'ar'); break;
       case 'help:about': setDialog('about'); break;
       case 'help:shortcuts': setDialog('shortcuts'); break;
       default: break;
@@ -580,6 +616,44 @@ export default function App(): JSX.Element {
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
     activeLevelId, lang]);
+
+  // SA-021 command line: real commands only (tools/actions), honest
+  // unknown-command echo; future AI entry point, no fake AI.
+  const runCommandLine = useCallback((raw: string) => {
+    const cmd = raw.trim().toUpperCase();
+    const toolCommands: Record<string, Tool> = {
+      WA: 'wall', WALL: 'wall', DR: 'door', DOOR: 'door', WN: 'window',
+      WINDOW: 'window', CL: 'column', COLUMN: 'column', FL: 'floor',
+      FLOOR: 'floor', BM: 'beam', BEAM: 'beam', DI: 'dimension',
+      DIMENSION: 'dimension', DIM: 'dimension', GR: 'grid', GRID: 'grid',
+      MV: 'move', MOVE: 'move', CO: 'copy', COPY: 'copy', SE: 'select',
+      SELECT: 'select', PA: 'pan', PAN: 'pan',
+    };
+    if (toolCommands[cmd]) {
+      if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
+      activateTool(toolCommands[cmd]);
+      setHint(t.toolsList[toolCommands[cmd]].hint);
+      return;
+    }
+    switch (cmd) {
+      case 'DE': case 'DELETE': case 'ERASE': deleteSelected(); break;
+      case '3D': if (Boolean(state?.initialized)) open3d(); else setHint(s.needProject); break;
+      case '2D': case 'PLAN': dispatchAction('view:2d'); break;
+      case 'HOME': if (Boolean(state?.initialized)) { open3d(); setHomeNonce((n) => n + 1); } break;
+      case 'UNDO': case 'U': dispatch({ contract_version: 1, op: 'undo' }); break;
+      case 'REDO': dispatch({ contract_version: 1, op: 'redo' }); break;
+      case 'SAVE': saveNow(); break;
+      case 'NEW': newProject(); break;
+      case 'OPEN': fileInputRef.current?.click(); break;
+      case 'EXPORT': exportFile(); break;
+      case 'DARK': setDark(true); break;
+      case 'LIGHT': setDark(false); break;
+      case 'HELP': case '?': setHint(t.commandHelp); break;
+      case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); break;
+      default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
+    }
+  }, [state?.initialized, activateTool, deleteSelected, open3d, dispatchAction, dispatch,
+    saveNow, newProject, exportFile, s, t]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -593,7 +667,8 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInputRef.current?.click(); return; }
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
       if (e.key === 'Escape') {
-        setWallStart(null); setFloorPoints([]); setSelectedId(null); setDrag(null);
+        setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedDimensionId(null);
+        setDimPicks([]); setGridStart(null); setDrag(null);
         setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
       } else if (e.key === 'Enter' && floorPoints.length >= 3) {
         e.preventDefault(); closeFloor();
@@ -602,7 +677,7 @@ export default function App(): JSX.Element {
         dispatch({ contract_version: 1, op: e.shiftKey ? 'redo' : 'undo' });
       } else if (mod && e.key.toLowerCase() === 'y') {
         e.preventDefault(); dispatch({ contract_version: 1, op: 'redo' });
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedDimensionId)) {
         e.preventDefault(); deleteSelected();
       } else if (!mod && /^[a-z]$/i.test(e.key) && state?.initialized) {
         const now = Date.now();
@@ -619,7 +694,7 @@ export default function App(): JSX.Element {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onKey);
     };
-  }, [dispatch, deleteSelected, selectedId, floorPoints, closeFloor, saveNow,
+  }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
     newProject, activateTool, state?.initialized]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
@@ -690,6 +765,71 @@ export default function App(): JSX.Element {
     return null;
   }
 
+  /** SA-021: nearest dimension reference at a plan point — element
+   * endpoint/centre when snapped, else a free snapped point. */
+  function refPointAt(raw: Point, shift: boolean): { ref: RefPointState; point: Point } {
+    const tol = Math.max(0.2, 12 / view.scale);
+    let best: { ref: RefPointState; point: Point; d: number } | null = null;
+    const consider = (ref: RefPointState, point: Point) => {
+      const d = dist(raw, point);
+      if (d <= tol && (!best || d < best.d)) best = { ref, point, d };
+    };
+    for (const el of (state?.elements ?? []).filter(elementVisible)) {
+      const k = el.kind;
+      if (k.kind === 'wall' || k.kind === 'beam') {
+        consider({ ref: 'element_start', element_id: el.id }, k.start);
+        consider({ ref: 'element_end', element_id: el.id }, k.end);
+        consider({ ref: 'element_center', element_id: el.id },
+          { x: (k.start.x + k.end.x) / 2, y: (k.start.y + k.end.y) / 2 });
+      } else if (k.kind === 'column') {
+        consider({ ref: 'element_center', element_id: el.id }, k.position);
+      } else if (k.kind === 'floor') {
+        const n = k.boundary.length;
+        consider({ ref: 'element_center', element_id: el.id }, {
+          x: k.boundary.reduce((sum, pt) => sum + pt.x, 0) / n,
+          y: k.boundary.reduce((sum, pt) => sum + pt.y, 0) / n,
+        });
+      }
+    }
+    if (best) return best;
+    const point = snap(raw, shift);
+    return { ref: { ref: 'free', point }, point };
+  }
+
+  function dimensionVisible(d: DimensionState): boolean {
+    return showAllLevels || !activeLevelId || !d.level || d.level === activeLevelId;
+  }
+  /** Offset-line endpoints for rendering/hit-testing a dimension. */
+  function dimensionLine(d: DimensionState): { a: Point; b: Point; la: Point; lb: Point } | null {
+    if (!d.a_point || !d.b_point) return null;
+    const a = d.a_point;
+    const b = d.b_point;
+    const len = dist(a, b);
+    if (len <= 0) return null;
+    const nx = -(b.y - a.y) / len;
+    const ny = (b.x - a.x) / len;
+    return {
+      a, b,
+      la: { x: a.x + nx * d.offset, y: a.y + ny * d.offset },
+      lb: { x: b.x + nx * d.offset, y: b.y + ny * d.offset },
+    };
+  }
+  function hitDimension(p: Point): DimensionState | null {
+    const tol = Math.max(0.15, 10 / view.scale);
+    for (const d of (state?.dimensions ?? []).filter(dimensionVisible)) {
+      const line = dimensionLine(d);
+      if (line && segmentProjection(p, line.la, line.lb).d <= tol) return d;
+    }
+    return null;
+  }
+  function nextGridName(): string {
+    const used = new Set((state?.grids ?? []).map((g) => g.name));
+    for (const name of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!used.has(name)) return name;
+    let i = 1;
+    while (used.has(String(i))) i++;
+    return String(i);
+  }
+
   function onPlanClick(e: React.MouseEvent): void {
     if (suppressClickRef.current) { suppressClickRef.current = false; return; }
     if (!state?.initialized || panRef.current?.moved) return;
@@ -697,10 +837,48 @@ export default function App(): JSX.Element {
     const raw = toPlan(px, py);
     setHint(null);
     if (tool === 'select' || tool === 'move' || tool === 'copy') {
-      setSelectedId(hitTest(raw)?.id ?? null);
+      const dim = tool === 'select' ? hitDimension(raw) : null;
+      setSelectedDimensionId(dim?.id ?? null);
+      setSelectedId(dim ? null : (hitTest(raw)?.id ?? null));
       return;
     }
     if (tool === 'pan') return;
+    if (tool === 'dimension') {
+      if (dimPicks.length < 2) {
+        const pick = refPointAt(raw, e.shiftKey);
+        if (dimPicks.length === 1 && dist(pick.point, dimPicks[0].point) < 0.01) {
+          setHint(t.toolsList.dimension.hint);
+          return;
+        }
+        setDimPicks([...dimPicks, pick]);
+        return;
+      }
+      const [first, second] = dimPicks;
+      const len = dist(first.point, second.point);
+      const nx = -(second.point.y - first.point.y) / len;
+      const ny = (second.point.x - first.point.x) / len;
+      const offset = Math.round(
+        ((raw.x - first.point.x) * nx + (raw.y - first.point.y) * ny) * 100) / 100;
+      const res = execute({
+        type: 'AddDimension', id: crypto.randomUUID(),
+        a: first.ref, b: second.ref, offset, level: activeLevelId,
+      });
+      if (res?.status === 'ok') setDimPicks([]);
+      return;
+    }
+    if (tool === 'grid') {
+      const p = snap(raw, e.shiftKey);
+      if (!gridStart) { setGridStart(p); return; }
+      const horizontal = Math.abs(p.x - gridStart.x) >= Math.abs(p.y - gridStart.y);
+      const res = execute({
+        type: 'CreateGrid', id: crypto.randomUUID(), name: nextGridName(),
+        axis: horizontal
+          ? { axis: 'horizontal', y: gridStart.y }
+          : { axis: 'vertical', x: gridStart.x },
+      });
+      if (res?.status === 'ok') setGridStart(null);
+      return;
+    }
     if (!defaultsReady || !defaults) {
       setHint(t.hintDefaultsFirst);
       return;
@@ -964,7 +1142,7 @@ export default function App(): JSX.Element {
   const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   return (
-    <div className="flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900" dir={rtl ? 'rtl' : 'ltr'}>
+    <div className={`${dark ? 'dark ' : ''}flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900`} dir={rtl ? 'rtl' : 'ltr'}>
       <input ref={fileInputRef} type="file" accept=".json,.sanad.json,application/json"
         className="hidden"
         onChange={(e) => {
@@ -976,9 +1154,10 @@ export default function App(): JSX.Element {
       {/* Title + quick-access bar */}
       <header className="relative flex shrink-0 flex-nowrap items-center gap-3 overflow-hidden bg-slate-900 px-3 py-1.5 text-white max-[1100px]:gap-1.5 max-[1100px]:px-2">
         <span className="flex shrink-0 items-center gap-2 font-semibold">
-          <Icon name="logo" size={20} /> Sanad Arc{rtl ? ' — سند آرك' : ''}
+          <Icon name="logo" size={20} />
+          <span className="max-[640px]:hidden">Sanad Arc{rtl ? ' — سند آرك' : ''}</span>
         </span>
-        <span className="max-w-56 truncate text-sm text-slate-300 max-[1100px]:max-w-20">
+        <span className="min-w-0 max-w-56 truncate text-sm text-slate-300 max-[1100px]:max-w-20 max-[640px]:hidden">
           {hasProject ? state!.name : s.noProject}
         </span>
         <span className="mx-1 h-5 w-px bg-slate-700" />
@@ -1001,6 +1180,15 @@ export default function App(): JSX.Element {
             className={`${qatBtn} text-slate-200 hover:bg-slate-700`}
             title={`${s.tools.redo} (Ctrl+Y)`} aria-label={s.tools.redo}
             onClick={() => dispatchAction('redo')}><Icon name="redo" size={18} /></button>
+          <button type="button" disabled={!hasProject} aria-pressed={viewMode === '3d'}
+            className={`ms-1 flex shrink-0 items-center gap-1 rounded px-2 py-1 text-sm font-semibold ${
+              viewMode === '3d' ? 'bg-sky-500 text-white' : 'bg-slate-700 text-slate-100 hover:bg-slate-600'
+            } disabled:cursor-not-allowed disabled:opacity-35`}
+            title={viewMode === '3d' ? s.toggle2d : s.toggle3d}
+            aria-label={viewMode === '3d' ? s.toggle2d : s.toggle3d}
+            onClick={() => (viewMode === '3d' ? dispatchAction('view:2d') : open3d())}>
+            <Icon name="view3d" size={18} />{viewMode === '3d' ? '2D' : '3D'}
+          </button>
         </div>
         <button type="button" onClick={() => setPaletteOpen(true)}
           className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
@@ -1009,12 +1197,23 @@ export default function App(): JSX.Element {
         <span className={`ms-auto text-xs font-medium max-[1100px]:hidden ${savedLocally ? 'text-emerald-300' : 'text-amber-300'}`}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
         </span>
-        <div className="ms-auto flex shrink-0 overflow-hidden rounded border border-slate-600 text-sm min-[1101px]:ms-0" dir="ltr">
-          <button type="button" onClick={() => setLang('en')}
-            className={`px-2.5 py-0.5 ${lang === 'en' ? 'bg-white text-slate-900' : 'text-slate-200'}`}>EN</button>
-          <button type="button" onClick={() => setLang('ar')}
-            className={`px-2.5 py-0.5 ${lang === 'ar' ? 'bg-white text-slate-900' : 'text-slate-200'}`}>عربي</button>
-        </div>
+        <button type="button" aria-pressed={dark}
+          title={dark ? t.lightMode : t.darkMode} aria-label={dark ? t.lightMode : t.darkMode}
+          onClick={() => setDark(!dark)}
+          className="ms-auto shrink-0 rounded p-1.5 text-slate-200 hover:bg-slate-700 min-[1101px]:ms-0">
+          {dark ? (
+            <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2 M12 20v2 M2 12h2 M20 12h2 M4.9 4.9l1.4 1.4 M17.7 17.7l1.4 1.4 M19.1 4.9l-1.4 1.4 M6.3 17.7l-1.4 1.4" /></svg>
+          ) : (
+            <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z" /></svg>
+          )}
+        </button>
+        <select value={lang} aria-label={t.language} title={t.language}
+          onChange={(e) => setLang(e.target.value as Lang)}
+          className="max-w-28 shrink-0 rounded border border-slate-600 bg-slate-800 px-1.5 py-1 text-sm text-slate-100">
+          {LOCALES.map((l) => (
+            <option key={l.code} value={l.code}>{l.native}</option>
+          ))}
+        </select>
       </header>
 
       {/* Ribbon */}
@@ -1022,7 +1221,7 @@ export default function App(): JSX.Element {
         <Ribbon s={s} activeTab={activeTab} hasProject={hasProject} activeTool={tool}
           viewMode={viewMode} visibility={visibility}
           canUndo={Boolean(response?.can_undo)} canRedo={Boolean(response?.can_redo)}
-          hasSelection={Boolean(selected)} fileMenuOpen={fileMenuOpen}
+          hasSelection={Boolean(selected) || Boolean(selectedDimensionId)} fileMenuOpen={fileMenuOpen}
           onTab={(tab) => {
             if (tab === 'file') setFileMenuOpen(!fileMenuOpen);
             else { setActiveTab(tab); setFileMenuOpen(false); }
@@ -1107,12 +1306,22 @@ export default function App(): JSX.Element {
             className="fixed inset-0 z-30 bg-slate-900/40 min-[1101px]:hidden"
             onClick={() => { setBrowserOpen(false); setPropsOpen(false); }} />
         )}
-        <div className={`flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:start-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
+        <div className={`relative flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:start-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
           browserOpen ? 'max-[1100px]:translate-x-0'
             : rtl ? 'max-[1100px]:translate-x-full' : 'max-[1100px]:-translate-x-full'
         }`}>
+          <button type="button" aria-label={s.close} title={s.close}
+            onClick={() => setBrowserOpen(false)}
+            className="absolute end-2 top-2 z-50 rounded bg-white p-1.5 text-slate-600 shadow min-[1101px]:hidden">
+            <Icon name="close" size={18} />
+          </button>
           <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
-            onSelect={setSelectedId}
+            selectedDimensionId={selectedDimensionId}
+            onSelectDimension={(id) => { setSelectedDimensionId(id); setSelectedId(null); setBrowserOpen(false); }}
+            onEditLevel={(level) => { setEditLevel(level); setDialog('editLevel'); setBrowserOpen(false); }}
+            onEditGrid={(grid) => { setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
+            onDeleteGrid={(grid) => execute({ type: 'DeleteGrid', id: grid.id })}
+            onSelect={(id) => { setSelectedId(id); setSelectedDimensionId(null); }}
             onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
             onOpen3d={() => { open3d(); setBrowserOpen(false); }}
             activeLevelId={activeLevelId} viewMode={viewMode} />
@@ -1148,6 +1357,15 @@ export default function App(): JSX.Element {
           </div>
 
           <div className="relative min-h-0 flex-1" dir="ltr">
+            {hasProject && activeView && (
+              <ViewCube s={s} mode={viewMode} orientation={cubeOrientation}
+                onOrient={(o) => setOrientRequest({ ...o, nonce: Date.now() + Math.random() })}
+                onActivate3d={open3d}
+                onHome={() => {
+                  if (viewMode === '2d') { open3d(); }
+                  setHomeNonce((n) => n + 1);
+                }} />
+            )}
             {loadError && (
               <p className="m-6 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
                 {t.loadError}: {loadError}
@@ -1183,7 +1401,9 @@ export default function App(): JSX.Element {
 
             {hasProject && activeView && viewMode === '3d' && (
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
-                <View3D state={state!} selectedId={selectedId} onSelect={setSelectedId} hint={t.view3dHint} />
+                <View3D state={state!} selectedId={selectedId} onSelect={setSelectedId} hint={t.view3dHint}
+                  onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
+                  orientRequest={orientRequest} homeNonce={homeNonce} dark={dark} />
               </Suspense>
             )}
 
@@ -1290,6 +1510,75 @@ export default function App(): JSX.Element {
                     return null;
                   })}
 
+                  {(state?.dimensions ?? []).filter(dimensionVisible).map((d) => {
+                    const line = dimensionLine(d);
+                    if (!line) return null;
+                    const a = toScreen(line.a);
+                    const b = toScreen(line.b);
+                    const la = toScreen(line.la);
+                    const lb = toScreen(line.lb);
+                    const mid = { x: (la.x + lb.x) / 2, y: (la.y + lb.y) / 2 };
+                    const isSel = d.id === selectedDimensionId;
+                    const color = isSel ? '#dc2626' : '#0f766e';
+                    const tick = (pt: Point) => (
+                      <line x1={pt.x - 5} y1={pt.y + 5} x2={pt.x + 5} y2={pt.y - 5}
+                        stroke={color} strokeWidth={1.6} />
+                    );
+                    return (
+                      <g key={d.id}>
+                        <line x1={a.x} y1={a.y} x2={la.x} y2={la.y} stroke={color}
+                          strokeWidth={0.8} strokeDasharray="3 3" opacity={0.7} />
+                        <line x1={b.x} y1={b.y} x2={lb.x} y2={lb.y} stroke={color}
+                          strokeWidth={0.8} strokeDasharray="3 3" opacity={0.7} />
+                        <line x1={la.x} y1={la.y} x2={lb.x} y2={lb.y} stroke={color}
+                          strokeWidth={isSel ? 2 : 1.2} />
+                        {tick(la)}{tick(lb)}
+                        <rect x={mid.x - 26} y={mid.y - 9} width={52} height={16}
+                          fill="#ffffff" opacity={0.9} rx={3} />
+                        <text x={mid.x} y={mid.y + 3.5} textAnchor="middle" fontSize={11}
+                          fontWeight={600} fill={color}>
+                          {d.value !== null ? `${fmt(d.value)} m` : '—'}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {tool === 'dimension' && dimPicks.length > 0 && (
+                    <g>
+                      {dimPicks.map((pick, i) => (
+                        <circle key={i} {...circleProps(toScreen(pick.point))} r={5}
+                          fill="#0f766e" stroke="#ffffff" strokeWidth={1.5} />
+                      ))}
+                      {cursor && dimPicks.length === 1 && (
+                        <line {...lineProps(toScreen(dimPicks[0].point), toScreen(cursor))}
+                          stroke="#0f766e" strokeWidth={1.2} strokeDasharray="5 3" />
+                      )}
+                      {cursor && dimPicks.length === 2 && (() => {
+                        const [first, second] = dimPicks;
+                        const len = dist(first.point, second.point);
+                        const nx = -(second.point.y - first.point.y) / len;
+                        const ny = (second.point.x - first.point.x) / len;
+                        const offset = (cursor.x - first.point.x) * nx
+                          + (cursor.y - first.point.y) * ny;
+                        const la = toScreen({ x: first.point.x + nx * offset, y: first.point.y + ny * offset });
+                        const lb = toScreen({ x: second.point.x + nx * offset, y: second.point.y + ny * offset });
+                        return (
+                          <g>
+                            <line x1={la.x} y1={la.y} x2={lb.x} y2={lb.y}
+                              stroke="#0f766e" strokeWidth={1.2} strokeDasharray="5 3" />
+                            <text x={(la.x + lb.x) / 2} y={(la.y + lb.y) / 2 - 6}
+                              textAnchor="middle" fontSize={11} fontWeight={600} fill="#0f766e">
+                              {fmt(len)} m
+                            </text>
+                          </g>
+                        );
+                      })()}
+                    </g>
+                  )}
+                  {tool === 'grid' && gridStart && cursor && (
+                    <line {...lineProps(toScreen(gridStart), toScreen(cursor))}
+                      stroke="#7c3aed" strokeWidth={1.4} strokeDasharray="10 4 2 4" />
+                  )}
+
                   {selected && (selected.kind.kind === 'wall' || selected.kind.kind === 'beam') &&
                     (tool === 'select' || tool === 'move') && (() => {
                       const k = drag && drag.id === selected.id && drag.mode !== 'copy'
@@ -1353,10 +1642,15 @@ export default function App(): JSX.Element {
           </div>
         </section>
 
-        <div className={`flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:end-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
+        <div className={`relative flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:end-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
           propsOpen ? 'max-[1100px]:translate-x-0'
             : rtl ? 'max-[1100px]:-translate-x-full' : 'max-[1100px]:translate-x-full'
         }`}>
+        <button type="button" aria-label={s.close} title={s.close}
+          onClick={() => setPropsOpen(false)}
+          className="absolute end-2 top-2 z-50 rounded bg-white p-1.5 text-slate-600 shadow min-[1101px]:hidden">
+          <Icon name="close" size={18} />
+        </button>
         <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
           selected={selected} infoRows={selectedInfo}
           onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
@@ -1366,6 +1660,10 @@ export default function App(): JSX.Element {
           scaleLabel={scalePreset.label} />
         </div>
       </div>
+
+      <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
+        echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
+        onCommand={runCommandLine} />
 
       {/* Status bar */}
       <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
@@ -1381,7 +1679,7 @@ export default function App(): JSX.Element {
             {s.toggleProperties}
           </button>
         </span>
-        <span className={`min-w-0 max-w-[38%] truncate max-[1100px]:max-w-44 ${error ? 'text-red-300' : ''}`}
+        <span className={`min-w-0 flex-1 truncate max-[1100px]:min-w-40 ${error ? 'text-red-300' : ''}`}
           role={error ? 'alert' : undefined} dir={error ? 'ltr' : undefined}
           title={error ?? hint ?? undefined}>
           {error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
@@ -1413,7 +1711,9 @@ export default function App(): JSX.Element {
         </label>
         <span dir="ltr">{s.zoom} {Math.round((view.scale / 40) * 100)}%</span>
         <span className="truncate">
-          {s.selection}: {selected ? `${selected.name} · ${t.kinds[selected.kind.kind]}` : s.none}
+          {s.selection}: {selectedDimensionId
+            ? `${s.dimensionNode} · ${fmt(state?.dimensions.find((d) => d.id === selectedDimensionId)?.value ?? 0)} m`
+            : selected ? `${selected.name} · ${t.kinds[selected.kind.kind]}` : s.none}
         </span>
         <span className={savedLocally ? 'text-emerald-300' : 'text-amber-300'}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
@@ -1424,7 +1724,8 @@ export default function App(): JSX.Element {
       </footer>
 
       <Dialogs kind={dialog} s={s} t={t} error={error} onClose={() => setDialog(null)}
-        execute={execute} onCreateProject={createProject} />
+        execute={execute} onCreateProject={createProject} hasProject={hasProject}
+        editLevel={editLevel} editGrid={editGrid} />
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}
           onAction={dispatchAction} onClose={() => setPaletteOpen(false)} />

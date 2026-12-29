@@ -42,7 +42,7 @@ const modifyPanel: RibbonPanel = {
 };
 const datumPanel: RibbonPanel = {
   id: 'datum',
-  tools: [live('level', 'level', 'create:level'), live('grid', 'grid', 'create:grid'),
+  tools: [live('level', 'level', 'create:level'), live('grid', 'grid', 'tool:grid', 'GR'),
     planned('refPlane', 'grid', 'M4')],
 };
 
@@ -119,10 +119,11 @@ export const RIBBON: RibbonTab[] = [
     { id: 'utilities', tools: [planned('drainage', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
   ] },
   { id: 'annotate', panels: [
-    { id: 'dimension', tools: [planned('dimAligned', 'dimension', 'M4'),
+    { id: 'dimension', tools: [live('dimAligned', 'dimension', 'tool:dimension', 'DI'),
       planned('dimLinear', 'dimension', 'M4'), planned('dimAngular', 'dimension', 'M4')] },
     { id: 'detail', tools: [planned('text', 'text', 'M4'), planned('tag', 'tag', 'M4'),
       planned('keynote', 'tag', 'M4'), planned('detailLine', 'dimension', 'M4')] },
+    modifyPanel,
   ] },
   { id: 'view', panels: [
     { id: 'create', tools: [

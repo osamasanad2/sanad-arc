@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::annotation::AlignedDimension;
 use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue, Parameters};
 
 /// Stable UUID identity for engineering elements.
@@ -138,6 +139,9 @@ pub struct Project {
     grids: Vec<Grid>,
     materials: Vec<Material>,
     types: Vec<ElementType>,
+    /// SA-021 associative dimension annotations (serde-default so
+    /// pre-SA-021 project JSON still loads).
+    pub(crate) dimensions: Vec<AlignedDimension>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -159,6 +163,8 @@ impl<'de> serde::Deserialize<'de> for Project {
             materials: Vec<Material>,
             #[serde(default)]
             types: Vec<ElementType>,
+            #[serde(default)]
+            dimensions: Vec<AlignedDimension>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
@@ -171,6 +177,7 @@ impl<'de> serde::Deserialize<'de> for Project {
             grids: raw.grids,
             materials: raw.materials,
             types: raw.types,
+            dimensions: raw.dimensions,
         };
         // Same shared invariants as command validation: a corrupt or
         // hand-edited project file can never load into an invalid model.
@@ -194,6 +201,7 @@ impl Project {
             grids: Vec::new(),
             materials: Vec::new(),
             types: Vec::new(),
+            dimensions: Vec::new(),
         }
     }
 
@@ -227,6 +235,54 @@ impl Project {
 
     pub fn types(&self) -> &[ElementType] {
         &self.types
+    }
+
+    pub fn element(&self, id: ElementId) -> Option<&Element> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+
+    pub(crate) fn add_dimension(&mut self, dimension: AlignedDimension) {
+        self.dimensions.push(dimension);
+    }
+
+    pub(crate) fn remove_dimension(&mut self, id: crate::annotation::DimensionId) -> bool {
+        match self.dimensions.iter().position(|d| d.id == id) {
+            Some(index) => {
+                self.dimensions.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn replace_level(&mut self, level: Level) -> bool {
+        match self.levels.iter_mut().find(|l| l.id == level.id) {
+            Some(existing) => {
+                *existing = level;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn replace_grid(&mut self, grid: Grid) -> bool {
+        match self.grids.iter_mut().find(|g| g.id == grid.id) {
+            Some(existing) => {
+                *existing = grid;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn remove_grid(&mut self, id: crate::bim::GridId) -> bool {
+        match self.grids.iter().position(|g| g.id == id) {
+            Some(index) => {
+                self.grids.remove(index);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn is_initialized(&self) -> bool {

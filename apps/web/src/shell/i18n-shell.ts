@@ -1,6 +1,6 @@
 // SA-019 shell strings. English base; Arabic locale mirrors the shell RTL.
 // Planned tools are labelled honestly and rendered disabled with milestone.
-import type { Lang } from '../i18n';
+import { deepMerge, shellOverrides, type Lang } from '../locales';
 
 export const SHELL = {
   en: {
@@ -79,6 +79,7 @@ export const SHELL = {
     shortcutRows: [
       ['WA / DR / WN', 'Wall / Door / Window tool'], ['CL / FL / BM', 'Column / Floor / Beam tool'],
       ['SE / PA', 'Select / Pan tool'], ['MV / CO', 'Move / Copy tool (drag element)'],
+      ['DI / GR', 'Aligned dimension / Grid tool'],
       ['DE or Delete', 'Delete selected'],
       ['Esc', 'End chain / clear selection'], ['Enter', 'Close floor polygon'],
       ['Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y', 'Undo / Redo'], ['Ctrl+S', 'Save locally now'],
@@ -91,6 +92,13 @@ export const SHELL = {
     newProjectTitle: 'New Project',
     emptyCanvasHint: 'No project open. Use File > New Project to start, or File > Open Project to load a .sanad.json file.',
     categories: { concrete: 'Concrete', steel: 'Steel', masonry: 'Masonry', timber: 'Timber', glass: 'Glass', gypsum: 'Gypsum', other: 'Other' },
+    viewCube: 'ViewCube — click a face to orient, drag to orbit',
+    cubeTop: 'Top', cubeBottom: 'Bottom', cubeFront: 'Front', cubeBack: 'Back',
+    cubeRight: 'Right', cubeLeft: 'Left', homeView: 'Home',
+    toggle3d: '3D view', toggle2d: 'Plan view',
+    annotations: 'Annotations', dimensionNode: 'Dimension',
+    edit: 'Edit', editLevel: 'Edit level', editGrid: 'Edit grid', saveChanges: 'Save changes',
+    newProjectWarning: 'A project is open. Creating a new one clears it from this browser (export first if needed).',
   },
   ar: {
     tabs: {
@@ -168,6 +176,7 @@ export const SHELL = {
     shortcutRows: [
       ['WA / DR / WN', 'جدار / باب / نافذة'], ['CL / FL / BM', 'عمود / بلاطة / كمرة'],
       ['SE / PA', 'تحديد / تحريك العرض'], ['MV / CO', 'نقل / نسخ (سحب العنصر)'],
+      ['DI / GR', 'بعد محاذي / محور'],
       ['DE أو Delete', 'حذف المحدد'],
       ['Esc', 'إنهاء السلسلة / إلغاء التحديد'], ['Enter', 'إغلاق مضلع البلاطة'],
       ['Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y', 'تراجع / إعادة'], ['Ctrl+S', 'حفظ محلي فوري'],
@@ -180,8 +189,18 @@ export const SHELL = {
     newProjectTitle: 'مشروع جديد',
     emptyCanvasHint: 'لا مشروع مفتوحًا. استخدم ملف > مشروع جديد للبدء، أو ملف > فتح مشروع لتحميل ملف .sanad.json.',
     categories: { concrete: 'خرسانة', steel: 'صلب', masonry: 'مباني', timber: 'خشب', glass: 'زجاج', gypsum: 'جبس', other: 'أخرى' },
+    viewCube: 'مكعب العرض — انقر وجهًا للتوجيه واسحب للتدوير',
+    cubeTop: 'علوي', cubeBottom: 'سفلي', cubeFront: 'أمامي', cubeBack: 'خلفي',
+    cubeRight: 'أيمن', cubeLeft: 'أيسر', homeView: 'الرئيسية',
+    toggle3d: 'عرض 3D', toggle2d: 'عرض المسقط',
+    annotations: 'التوثيق', dimensionNode: 'بعد',
+    edit: 'تحرير', editLevel: 'تحرير مستوى', editGrid: 'تحرير محور', saveChanges: 'حفظ التغييرات',
+    newProjectWarning: 'يوجد مشروع مفتوح. إنشاء مشروع جديد يمسحه من هذا المتصفح (صدّره أولًا إن لزم).',
   },
 } as const;
 
 export type ShellStrings = (typeof SHELL)['en'];
-export const shellStrings = (lang: Lang): ShellStrings => SHELL[lang] as ShellStrings;
+export const shellStrings = (lang: Lang): ShellStrings =>
+  lang === 'en' || lang === 'ar'
+    ? (SHELL[lang] as ShellStrings)
+    : deepMerge(SHELL.en, shellOverrides(lang));

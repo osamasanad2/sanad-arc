@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::annotation::{AlignedDimension, DimensionId, RefPoint};
 use crate::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, Material, MaterialCategory, ParameterValue,
     Parameters, Point2, TypeId, TypeKind,
@@ -122,6 +123,44 @@ pub enum Command {
         source_id: ElementId,
         new_id: ElementId,
         offset: Point2,
+    },
+    /// Add an associative aligned dimension (SA-021). References must
+    /// resolve against current geometry; the value is never stored —
+    /// it is computed from the references on every read, so moving a
+    /// referenced element updates the dimension. Replaying the
+    /// identical dimension is an idempotent no-op.
+    AddDimension {
+        id: DimensionId,
+        a: RefPoint,
+        b: RefPoint,
+        offset: Quantity<Length>,
+        level: Option<crate::bim::LevelId>,
+    },
+    /// Delete a dimension annotation by id.
+    DeleteDimension {
+        id: DimensionId,
+    },
+    /// Rename / re-elevate a level (SA-021). Candidate validation
+    /// re-checks every wall/column span and hosted opening, so
+    /// raising a base level above its top level (or shrinking a wall
+    /// under its door) is rejected with state untouched. Identical
+    /// values are a valid no-op.
+    UpdateLevel {
+        id: crate::bim::LevelId,
+        name: String,
+        elevation: Quantity<Length>,
+    },
+    /// Rename / move a grid line (SA-021). Grids are unreferenced
+    /// datums, so this only re-checks name uniqueness and finiteness.
+    UpdateGrid {
+        id: crate::bim::GridId,
+        name: String,
+        axis: GridAxis,
+    },
+    /// Delete a grid line. Grids are referenced by nothing in the
+    /// model, so deletion never cascades.
+    DeleteGrid {
+        id: crate::bim::GridId,
     },
 }
 
@@ -394,6 +433,12 @@ impl Command {
                 if !project.elements().iter().any(|e| e.id() == *id) {
                     return ValidationResult::Invalid("element not found".into());
                 }
+                if project.dimension_references(*id) {
+                    return invalid(
+                        "element.referenced_by_dimension: element is referenced by a dimension; delete the dimension first"
+                            .into(),
+                    );
+                }
                 if hosts_openings(project, *id) {
                     return invalid(
                         "element.hosts_openings: wall hosts doors/windows; delete them first"
@@ -618,6 +663,95 @@ impl Command {
                 }
                 validate_candidate(project, |c| c.add_element(copy))
             }
+            Command::AddDimension {
+                id,
+                a,
+                b,
+                offset,
+                level,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let dimension = AlignedDimension {
+                    id: *id,
+                    a: *a,
+                    b: *b,
+                    offset: *offset,
+                    level: *level,
+                };
+                if let Some(existing) = project.dimension(*id) {
+                    return if *existing == dimension {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: dimension id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_dimension(dimension))
+            }
+            Command::DeleteDimension { id } => {
+                if id.is_nil() {
+                    return invalid("id.nil: dimension id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.dimension(*id).is_none() {
+                    return invalid("dimension.not_found: dimension not found".into());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateLevel {
+                id,
+                name,
+                elevation,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.level(*id).is_none() {
+                    return invalid("level.not_found: level not found".into());
+                }
+                let level = Level {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    elevation: *elevation,
+                };
+                validate_candidate(project, |c| {
+                    c.replace_level(level);
+                })
+            }
+            Command::UpdateGrid { id, name, axis } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if !project.grids().iter().any(|g| g.id == *id) {
+                    return invalid("grid.not_found: grid not found".into());
+                }
+                let grid = Grid {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    axis: *axis,
+                };
+                validate_candidate(project, |c| {
+                    c.replace_grid(grid);
+                })
+            }
+            Command::DeleteGrid { id } => {
+                if id.is_nil() {
+                    return invalid("id.nil: grid id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if !project.grids().iter().any(|g| g.id == *id) {
+                    return invalid("grid.not_found: grid not found".into());
+                }
+                ValidationResult::Ok
+            }
         }
     }
 }
@@ -785,6 +919,56 @@ impl CommandBus {
                 let copy = copied_element(project, &source, *new_id, *offset)
                     .expect("validation guaranteed the copy builds");
                 project.add_element(copy);
+                ValidationResult::Ok
+            }
+            Command::AddDimension {
+                id,
+                a,
+                b,
+                offset,
+                level,
+            } => {
+                if project.dimension(*id).is_none() {
+                    project.add_dimension(AlignedDimension {
+                        id: *id,
+                        a: *a,
+                        b: *b,
+                        offset: *offset,
+                        level: *level,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::DeleteDimension { id } => {
+                let removed = project.remove_dimension(*id);
+                debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::UpdateLevel {
+                id,
+                name,
+                elevation,
+            } => {
+                let applied = project.replace_level(Level {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    elevation: *elevation,
+                });
+                debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::UpdateGrid { id, name, axis } => {
+                let applied = project.replace_grid(Grid {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    axis: *axis,
+                });
+                debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::DeleteGrid { id } => {
+                let removed = project.remove_grid(*id);
+                debug_assert!(removed);
                 ValidationResult::Ok
             }
         }

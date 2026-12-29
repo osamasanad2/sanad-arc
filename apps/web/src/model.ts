@@ -57,6 +57,15 @@ export type TypeKind =
   | { family: 'window'; width: number; height: number; sill_height: number };
 export type TypeState = { id: string; name: string; kind: TypeKind };
 export type Family = TypeKind['family'];
+export type RefPointState =
+  | { ref: 'free'; point: Point }
+  | { ref: 'element_start' | 'element_end' | 'element_center'; element_id: string };
+/** SA-021 dimension: value + resolved points computed by the core. */
+export type DimensionState = {
+  id: string; a: RefPointState; b: RefPointState; offset: number;
+  level: string | null; value: number | null;
+  a_point: Point | null; b_point: Point | null;
+};
 export type ProjectState = {
   initialized: boolean;
   id: string | null;
@@ -66,6 +75,7 @@ export type ProjectState = {
   grids: GridState[];
   materials: MaterialState[];
   types: TypeState[];
+  dimensions: DimensionState[];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -86,7 +96,8 @@ export type CoreResponse = {
   can_redo: boolean;
 };
 export type Tool =
-  | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan';
+  | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
+  | 'dimension' | 'grid';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

@@ -401,6 +401,7 @@ impl Project {
             || self.grids().iter().any(|g| g.id.value() == id)
             || self.materials().iter().any(|m| m.id.value() == id)
             || self.types().iter().any(|t| t.id.value() == id)
+            || self.dimensions().iter().any(|d| d.id.value() == id)
     }
 
     pub fn level(&self, id: LevelId) -> Option<&Level> {
@@ -493,6 +494,7 @@ impl Project {
                 || !self.grids().is_empty()
                 || !self.materials().is_empty()
                 || !self.types().is_empty()
+                || !self.dimensions().is_empty()
             {
                 return Err(err(
                     "project.uninitialized_populated",
@@ -546,6 +548,16 @@ impl Project {
         for grid in self.grids() {
             claim(grid.id.value(), "grid")?;
             check_name("grid.name_empty", &grid.name)?;
+            let coordinate = match grid.axis {
+                GridAxis::Vertical { x } => x,
+                GridAxis::Horizontal { y } => y,
+            };
+            if !coordinate.is_finite() {
+                return Err(err(
+                    "grid.coordinate_not_finite",
+                    "grid coordinate must be finite",
+                ));
+            }
         }
         let mut grid_names = HashSet::new();
         for grid in self.grids() {
@@ -617,7 +629,11 @@ impl Project {
             check_parameters("element.parameters_invalid", element.parameters())?;
             self.validate_element_kind(element.id(), element.kind())?;
         }
-        self.validate_openings()
+        for dimension in self.dimensions() {
+            claim(dimension.id.value(), "dimension")?;
+        }
+        self.validate_openings()?;
+        self.validate_dimensions()
     }
 
     fn require_level(&self, prefix: &str, id: LevelId) -> Result<&Level, String> {

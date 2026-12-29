@@ -61,16 +61,27 @@ const COLORS: Record<string, number> = {
   window: 0x7dd3fc,
 };
 
+export interface OrientRequest { azimuth: number; polar: number; nonce: number }
+
 export default function View3D({
   state,
   selectedId,
   onSelect,
   hint,
+  onOrientation,
+  orientRequest,
+  homeNonce,
+  dark,
 }: {
   state: View3DState;
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   hint: string;
+  /** SA-021 ViewCube sync: camera spherical angles (azimuth/polar). */
+  onOrientation?: (azimuth: number, polar: number) => void;
+  orientRequest?: OrientRequest | null;
+  homeNonce?: number;
+  dark?: boolean;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -80,6 +91,10 @@ export default function View3D({
   const framedForRef = useRef<string | null>(null);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
+  const orientationRef = useRef(onOrientation);
+  orientationRef.current = onOrientation;
+  const lastAnglesRef = useRef<{ azimuth: number; polar: number } | null>(null);
+  const homeRef = useRef<(() => void) | null>(null);
 
   // Renderer/scene setup once.
   useEffect(() => {
@@ -143,10 +158,30 @@ export default function View3D({
     const observer = new ResizeObserver(resize);
     observer.observe(mount);
 
+    homeRef.current = () => {
+      const box = new THREE.Box3().setFromObject(model);
+      if (!box.isEmpty() && model.children.length > 0) {
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3()).length();
+        controls.target.copy(center);
+        camera.position.set(center.x + size * 0.9, center.y + size * 0.75, center.z + size * 0.9);
+      } else {
+        controls.target.set(2.5, 1, -2);
+        camera.position.set(10, 9, 12);
+      }
+    };
     let frame = 0;
     const animate = () => {
       frame = requestAnimationFrame(animate);
       controls.update();
+      const offset = camera.position.clone().sub(controls.target);
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+      const last = lastAnglesRef.current;
+      if (!last || Math.abs(last.azimuth - spherical.theta) > 0.002
+        || Math.abs(last.polar - spherical.phi) > 0.002) {
+        lastAnglesRef.current = { azimuth: spherical.theta, polar: spherical.phi };
+        orientationRef.current?.(spherical.theta, spherical.phi);
+      }
       renderer.render(scene, camera);
     };
     animate();
@@ -220,6 +255,34 @@ export default function View3D({
     }
     if (state.elements.length === 0) framedForRef.current = null;
   }, [state, selectedId]);
+
+  // SA-021 ViewCube: orient camera (face/edge click or cube drag),
+  // preserving distance and target.
+  const orientNonceRef = useRef(0);
+  useEffect(() => {
+    if (!orientRequest || orientRequest.nonce === orientNonceRef.current) return;
+    orientNonceRef.current = orientRequest.nonce;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+    const radius = camera.position.distanceTo(controls.target) || 15;
+    const offset = new THREE.Vector3().setFromSpherical(
+      new THREE.Spherical(radius, orientRequest.polar, orientRequest.azimuth),
+    );
+    camera.position.copy(controls.target).add(offset);
+    controls.update();
+  }, [orientRequest]);
+  useEffect(() => {
+    if (sceneRef.current) {
+      sceneRef.current.background = new THREE.Color(dark ? 0x0f172a : 0xf1f5f9);
+    }
+  }, [dark]);
+  const homeNonceRef = useRef(0);
+  useEffect(() => {
+    if (!homeNonce || homeNonce === homeNonceRef.current) return;
+    homeNonceRef.current = homeNonce;
+    homeRef.current?.();
+  }, [homeNonce]);
 
   return (
     <div className="relative h-full min-h-[240px] w-full" dir="ltr">
