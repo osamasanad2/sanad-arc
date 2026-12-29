@@ -56,6 +56,7 @@ export function RibbonButton({ tool, p, small }: {
       title={title}
       aria-label={p.s.tools[tool.id]}
       aria-pressed={active || undefined}
+      data-ribbon-action={tool.action ?? ''}
       onClick={() => tool.action && p.onAction(tool.action)}
       className={`flex shrink-0 flex-col items-center justify-start gap-0.5 rounded px-1.5 py-1 text-center leading-tight transition-colors ${
         small ? 'w-14' : 'w-[68px]'
