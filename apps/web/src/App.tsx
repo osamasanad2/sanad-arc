@@ -288,6 +288,12 @@ export default function App(): JSX.Element {
   const [cursor, setCursor] = useState<Point | null>(null);
   const [wallStart, setWallStart] = useState<Point | null>(null);
   const [floorPoints, setFloorPoints] = useState<Point[]>([]);
+  // SA-054 roof/floor sketch modes: Line vs Smart Line (pick walls,
+  // boundary linked to wall ids like Revit), slope defines pitch.
+  const [sketchMode, setSketchMode] = useState<'line' | 'smart'>('line');
+  const [sketchWallIds, setSketchWallIds] = useState<string[]>([]);
+  const [roofSlopeDeg, setRoofSlopeDeg] = useState(30);
+  const [definesSlope, setDefinesSlope] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // SA-032 multi-selection (AutoCAD window/crossing). selectedId is
   // the primary (last picked) for Properties; selectedIds is the set.
@@ -879,20 +885,50 @@ export default function App(): JSX.Element {
     const levelId = family === 'floor'
       ? (baseLevelId ?? defaults?.l0?.id)
       : (topLevelId ?? defaults?.l1?.id);
-    if (floorPoints.length < 3 || !polyType || !levelId) return;
+    const boundary = floorPoints.filter((pt, i) => i === 0
+      || Math.hypot(pt.x - floorPoints[i - 1].x, pt.y - floorPoints[i - 1].y) > 1e-6);
+    if (boundary.length < 3) { setHint('Sketch needs at least 3 points — keep clicking, then Enter / Finish.'); return; }
+    if (!polyType || !levelId) { setHint(t.hintDefaultsFirst); return; }
     const kind = family === 'floor'
-      ? { kind: 'floor', type_id: polyType.id, level: levelId, boundary: floorPoints }
+      ? { kind: 'floor', type_id: polyType.id, level: levelId, boundary }
       : family === 'roof'
-        ? { kind: 'roof', type_id: polyType.id, level: levelId, boundary: floorPoints,
-            shape: 'gable', pitch: Math.PI / 6, elevation_offset: 0 }
+        ? { kind: 'roof', type_id: polyType.id, level: levelId, boundary,
+            shape: definesSlope ? 'gable' : 'flat', pitch: definesSlope ? roofSlopeDeg * Math.PI / 180 : 0, elevation_offset: 0 }
         : { kind: 'ceiling', type_id: polyType.id, level: levelId,
-            boundary: floorPoints, elevation_offset: -0.3 };
+            boundary, elevation_offset: -0.3 };
     const res = execute({
       type: 'AddBimElement', id: crypto.randomUUID(),
       name: family === 'floor' ? 'Floor' : family === 'roof' ? 'Roof' : 'Ceiling', kind,
     });
-    if (res?.status === 'ok') setFloorPoints([]);
-  }, [floorPoints, chosenType, baseLevelId, topLevelId, defaults, execute, tool]);
+    if (res?.status === 'ok') { setFloorPoints([]); setSketchWallIds([]);
+      setHint(`${family} created ✓`); }
+    else setHint(res?.message ?? 'Could not create — check sketch is a simple closed boundary.');
+  }, [floorPoints, chosenType, baseLevelId, topLevelId, defaults, execute, tool, definesSlope, roofSlopeDeg, t]);
+
+  const autoBoundaryFromWalls = useCallback(() => {
+    // Chain wall endpoints into a closed loop (Revit pick-walls).
+    const segs = walls.filter((w) => w.kind.kind === 'wall')
+      .map((w) => w.kind.kind === 'wall'
+        ? { id: w.id, a: w.kind.start, b: w.kind.end } : null).filter(Boolean) as
+      { id: string; a: Point; b: Point }[];
+    if (segs.length < 3) { setHint('Draw at least 3 walls first, then Auto boundary.'); return; }
+    const used = new Set<string>(); const pts: Point[] = []; const ids: string[] = [];
+    let cur = segs[0]; used.add(cur.id); ids.push(cur.id); pts.push(cur.a, cur.b);
+    for (let guard = 0; guard < segs.length; guard++) {
+      const end = pts[pts.length - 1];
+      if (pts.length >= 3 && Math.hypot(end.x - pts[0].x, end.y - pts[0].y) < 0.01) break;
+      const next = segs.find((sg) => !used.has(sg.id)
+        && (Math.hypot(sg.a.x - end.x, sg.a.y - end.y) < 0.01
+          || Math.hypot(sg.b.x - end.x, sg.b.y - end.y) < 0.01));
+      if (!next) break;
+      used.add(next.id); ids.push(next.id);
+      pts.push(Math.hypot(next.a.x - end.x, next.a.y - end.y) < 0.01 ? next.b : next.a);
+    }
+    if (pts.length >= 4 && Math.hypot(pts[pts.length-1].x-pts[0].x, pts[pts.length-1].y-pts[0].y) < 0.01) pts.pop();
+    if (pts.length < 3) { setHint('Walls do not form a closed loop yet.'); return; }
+    setFloorPoints(pts); setSketchWallIds(ids); setSketchMode('smart');
+    setHint(`Boundary from ${ids.length} walls — Enter / Finish to create.`);
+  }, [walls]);
 
   // SA-035 discipline placement: catalog default type auto-created,
   // shape built from clicks; core validates item/shape/dimensions.
@@ -1618,6 +1654,18 @@ export default function App(): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
+      // SA-054: sketch Enter/Escape win even if command bar has focus
+      // (root cause: Enter was swallowed by the input guard).
+      if (e.type === 'keydown' && floorPoints.length > 0 && e.key === 'Enter') {
+        e.preventDefault(); closeFloor(); return;
+      }
+      if (e.type === 'keydown' && floorPoints.length > 0 && e.key === 'Escape') {
+        e.preventDefault();
+        // Escape removes only the last point/segment, not whole sketch.
+        setFloorPoints((pts) => pts.slice(0, -1));
+        setHint('Last sketch point removed — Escape again removes more, Enter finishes.');
+        return;
+      }
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
       if (e.code === 'Space') spaceRef.current = e.type === 'keydown';
       if (e.type !== 'keydown') return;
@@ -2249,6 +2297,23 @@ export default function App(): JSX.Element {
       });
       if (res?.status === 'ok') setWallStart(null);
     } else if (tool === 'floor' || tool === 'roof' || tool === 'ceiling') {
+      if (sketchMode === 'smart') {
+        const near = nearestWall(raw);
+        if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
+          setHint('Smart Line: click a wall to add its linked boundary line.'); return;
+        }
+        const { start, end } = near.wall.kind;
+        setSketchWallIds((ids) => ids.includes(near.wall.id) ? ids : [...ids, near.wall.id]);
+        setFloorPoints((points) => {
+          if (!points.length) return [start, end];
+          const last = points[points.length - 1];
+          const nearStart = Math.hypot(start.x - last.x, start.y - last.y)
+            <= Math.hypot(end.x - last.x, end.y - last.y);
+          return [...points, nearStart ? end : start];
+        });
+        setHint('Wall line linked — pick more walls, Enter / Finish creates.');
+        return;
+      }
       if (floorPoints.length >= 3 && dist(p, floorPoints[0]) <= Math.max(0.25, 12 / view.scale)) {
         closeFloor();
         return;
@@ -3261,6 +3326,31 @@ export default function App(): JSX.Element {
           </div>
 
           <div className="relative min-h-0 flex-1" dir="ltr">
+            {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
+              <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+                <span className="font-bold capitalize">{tool} sketch</span>
+                <button type="button" onClick={() => setSketchMode('line')}
+                  className={`rounded-lg px-2.5 py-1 font-semibold ${sketchMode === 'line' ? 'bg-cyan-500' : 'bg-white/15'}`}>╱ Line</button>
+                <button type="button" onClick={() => setSketchMode('smart')}
+                  className={`rounded-lg px-2.5 py-1 font-semibold ${sketchMode === 'smart' ? 'bg-cyan-500' : 'bg-white/15'}`}>⌁ Smart Line · Pick Walls</button>
+                <button type="button" onClick={autoBoundaryFromWalls}
+                  className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">Auto boundary</button>
+                {tool === 'roof' && (<>
+                  <label className="flex items-center gap-1"><input type="checkbox" checked={definesSlope}
+                    onChange={(e) => setDefinesSlope(e.target.checked)} /> Defines slope</label>
+                  <input type="number" min={5} max={60} value={roofSlopeDeg} aria-label="Roof slope degrees"
+                    onChange={(e) => setRoofSlopeDeg(Math.max(5, Math.min(60, Number(e.target.value) || 30)))}
+                    className="w-16 rounded bg-white/15 px-1.5 py-1" />°
+                </>)}
+                <span className="opacity-75">{floorPoints.length} pts{sketchWallIds.length ? ` · ${sketchWallIds.length} linked walls` : ''}</span>
+                <button type="button" disabled={floorPoints.length < 3} onClick={closeFloor}
+                  className="rounded-lg bg-emerald-500 px-3 py-1 font-bold disabled:opacity-40">✓ Finish (Enter)</button>
+                <button type="button" onClick={() => setFloorPoints((pts) => pts.slice(0, -1))}
+                  className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">⌫ Point (Esc)</button>
+                <button type="button" onClick={() => { setFloorPoints([]); setSketchWallIds([]); }}
+                  className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
+              </div>
+            )}
             <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
               echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
               onCommand={runCommandLine} />
@@ -3913,6 +4003,22 @@ export default function App(): JSX.Element {
                       ))}
                     </g>
                   )}
+                  {floorPoints.length >= 2 && tool === 'roof' && definesSlope && (() => {
+                    const cx = floorPoints.reduce((a, q) => a + q.x, 0) / floorPoints.length;
+                    const cy = floorPoints.reduce((a, q) => a + q.y, 0) / floorPoints.length;
+                    return floorPoints.map((q, i) => {
+                      const n = floorPoints[(i + 1) % floorPoints.length];
+                      const mx = (q.x + n.x) / 2, my = (q.y + n.y) / 2;
+                      const dx = cx - mx, dy = cy - my; const len = Math.hypot(dx, dy) || 1;
+                      const a = toScreen({ x: mx, y: my });
+                      const b2 = toScreen({ x: mx + dx / len * 0.7, y: my + dy / len * 0.7 });
+                      return (<g key={`slope${i}`} pointerEvents="none">
+                        <line x1={a.x} y1={a.y} x2={b2.x} y2={b2.y} stroke="#b45309" strokeWidth={2.5} />
+                        <circle cx={b2.x} cy={b2.y} r={4} fill="#b45309" />
+                        <text x={a.x + 6} y={a.y - 6} fontSize={11} fontWeight={700} fill="#92400e">{roofSlopeDeg}°</text>
+                      </g>);
+                    });
+                  })()}
                   {wallStart && cursor && (
                     <g>
                       <line {...lineProps(toScreen(wallStart), toScreen(cursor))}

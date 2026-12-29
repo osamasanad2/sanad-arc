@@ -173,6 +173,11 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
   const [arraySpacing, setArraySpacing] = useState(0.8);
   const [loftTop, setLoftTop] = useState(0.4);
   const [msg, setMsg] = useState('');
+  // SA-054 prominent 3D toggle: orbit/move in 3D.
+  const [view3d, setView3d] = useState(false);
+  const [orbit, setOrbit] = useState({ az: -35, el: 32, zoom: 1 });
+  const orbitRef = useRef<{ x: number; y: number; partId: string | null;
+    orig: StudioPart | null } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<{ id: string; mode: 'move' | 'resize' | 'point';
     pointIndex?: number; start: [number, number];
@@ -322,11 +327,15 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
   const btn = 'rounded-lg bg-slate-200 px-2.5 py-1.5 text-sm font-semibold hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600';
   const btnOn = 'rounded-lg bg-cyan-600 px-2.5 py-1.5 text-sm font-semibold text-white';
   // Isometric preview projection.
-  const iso = (x: number, y: number, z: number): [number, number] =>
-    [(x - y) * 0.866, (x + y) * 0.5 - z];
+  const iso = (x: number, y: number, z: number): [number, number] => {
+    const az = orbit.az * Math.PI / 180, el = orbit.el * Math.PI / 180;
+    const rx = x * Math.cos(az) - y * Math.sin(az);
+    const ry = x * Math.sin(az) + y * Math.cos(az);
+    return [rx, ry * Math.sin(el) - z * Math.cos(el)];
+  };
   const isoParts = [...parts].sort((a, b2) =>
     (a.center[0] + a.center[1]) - (b2.center[0] + b2.center[1]));
-  const isoScale = 150 / Math.max(b.width, b.depth, b.height, 1);
+  const isoScale = 150 * orbit.zoom / Math.max(b.width, b.depth, b.height, 1);
 
   return (
     <div className="fixed inset-0 z-[60] flex flex-col bg-slate-100 dark:bg-slate-950"
@@ -344,6 +353,12 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
         <span className="text-xs opacity-70">
           {b.width.toFixed(2)} × {b.depth.toFixed(2)} × {b.height.toFixed(2)} m · {parts.length} {L('parts', 'جزء')}
         </span>
+        <div className="flex overflow-hidden rounded-xl border-2 border-cyan-500" role="group" aria-label="2D 3D toggle">
+          <button type="button" onClick={() => setView3d(false)}
+            className={`px-4 py-1.5 font-bold ${!view3d ? 'bg-cyan-600 text-white' : 'bg-white dark:bg-slate-800'}`}>2D</button>
+          <button type="button" onClick={() => setView3d(true)}
+            className={`px-4 py-1.5 font-bold ${view3d ? 'bg-cyan-600 text-white' : 'bg-white dark:bg-slate-800'}`}>🧊 3D</button>
+        </div>
         <span className="flex-1" />
         <button type="button" className={btn} onClick={() => loadExample(sofaExample())}>
           {L('Sofa example', 'مثال كنبة')}</button>
@@ -429,6 +444,61 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
           </section>
         </aside>
         <main className="relative min-h-[320px] flex-1">
+          {view3d ? (
+          <svg viewBox="-260 -260 520 520" className="h-full w-full touch-none cursor-grab bg-slate-900 active:cursor-grabbing"
+            onWheel={(e) => setOrbit((o) => ({ ...o, zoom: Math.max(0.4, Math.min(3, o.zoom * (e.deltaY < 0 ? 1.1 : 0.9))) }))}
+            onPointerDown={(e) => { orbitRef.current = { x: e.clientX, y: e.clientY, partId: null, orig: null }; }}
+            onPointerMove={(e) => {
+              const d = orbitRef.current; if (!d) return;
+              const dx = e.clientX - d.x, dy = e.clientY - d.y; d.x = e.clientX; d.y = e.clientY;
+              if (d.partId && d.orig) {
+                const k = Math.max(b.width, b.depth, 1) / 260;
+                update(d.partId, { center: e.shiftKey
+                  ? [d.orig.center[0], d.orig.center[1], Math.max(0.02, d.orig.center[2] - dy * k)]
+                  : [d.orig.center[0] + dx * k, d.orig.center[1] + dy * k, d.orig.center[2]] });
+                d.orig = { ...d.orig, center: e.shiftKey
+                  ? [d.orig.center[0], d.orig.center[1], Math.max(0.02, d.orig.center[2] - dy * k)]
+                  : [d.orig.center[0] + dx * k, d.orig.center[1] + dy * k, d.orig.center[2]] };
+              } else setOrbit((o) => ({ ...o, az: o.az + dx * 0.5,
+                el: Math.max(5, Math.min(85, o.el + dy * 0.4)) }));
+            }}
+            onPointerUp={() => { orbitRef.current = null; }}>
+            <text x={-245} y={-232} fill="#e2e8f0" fontSize={16} fontWeight="bold">
+              {L('3D — drag to orbit · drag part to move · Shift+drag = height · wheel zoom',
+                '3D — اسحب للتدوير · اسحب الجزء للنقل · Shift للارتفاع · العجلة للتقريب')}</text>
+            {isoParts.map((p) => {
+              const [cx, cy, cz] = p.center; const [sx, sy, sz] = p.size;
+              const corners: Record<string, [number, number]> = {};
+              for (const [k, x, y, z] of [
+                ['a', cx - sx/2, cy - sy/2, cz - sz/2], ['b', cx + sx/2, cy - sy/2, cz - sz/2],
+                ['c', cx + sx/2, cy + sy/2, cz - sz/2], ['d', cx - sx/2, cy + sy/2, cz - sz/2],
+                ['e', cx - sx/2, cy - sy/2, cz + sz/2], ['f', cx + sx/2, cy - sy/2, cz + sz/2],
+                ['g', cx + sx/2, cy + sy/2, cz + sz/2], ['h', cx - sx/2, cy + sy/2, cz + sz/2],
+              ] as [string, number, number, number][]) {
+                const [px, py] = iso(x, y, z);
+                corners[k] = [px * isoScale * 1.55, py * isoScale * 1.55 + 40];
+              }
+              const face = (keys: string, shade: number) => (
+                <polygon key={keys} fill={p.color} fillOpacity={shade}
+                  stroke={p.id === selectedId ? '#22d3ee' : '#0f172a'} strokeWidth={p.id === selectedId ? 2.5 : 0.8}
+                  points={[...keys].map((k) => corners[k].join(',')).join(' ')}
+                  style={{ cursor: 'move' }}
+                  onPointerDown={(e) => { e.stopPropagation(); setSelectedId(p.id);
+                    orbitRef.current = { x: e.clientX, y: e.clientY, partId: p.id, orig: p }; }} />
+              );
+              if (['cylinder','sphere','cone','torus','lathe','wheel'].includes(p.shape)) {
+                const [px, py] = iso(cx, cy, cz);
+                return <ellipse key={p.id} cx={px * isoScale * 1.55} cy={py * isoScale * 1.55 + 40}
+                  rx={sx * isoScale * 0.85} ry={sz * isoScale * 0.85} fill={p.color} fillOpacity={0.92}
+                  stroke={p.id === selectedId ? '#22d3ee' : '#0f172a'} strokeWidth={2}
+                  style={{ cursor: 'move' }}
+                  onPointerDown={(e) => { e.stopPropagation(); setSelectedId(p.id);
+                    orbitRef.current = { x: e.clientX, y: e.clientY, partId: p.id, orig: p }; }} />;
+              }
+              return <g key={p.id}>{face('abcd',0.55)}{face('bcgf',0.72)}{face('cdhg',0.85)}{face('efgh',1)}</g>;
+            })}
+          </svg>
+          ) : (<>
           <svg ref={svgRef} viewBox={`${-span / 2} ${-span / 2} ${span} ${span}`}
             className="h-full w-full touch-none bg-[radial-gradient(circle,#94a3b833_1px,transparent_1px)] [background-size:24px_24px]"
             onPointerDown={onCanvasClick}
@@ -541,6 +611,7 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
               return <g key={p.id}>{face('bcgf', 0.72)}{face('cdhg', 0.85)}{face('efgh', 1)}</g>;
             })}
           </svg>
+          </>)}
         </main>
         <aside className="w-full shrink-0 space-y-2 overflow-auto border-s bg-white p-3 dark:bg-slate-900 lg:w-60">
           <h3 className="text-xs font-bold uppercase opacity-60">
