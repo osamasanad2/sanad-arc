@@ -1,0 +1,115 @@
+// SA-019 ribbon: tab strip + grouped panels. Planned tools render
+// disabled with a milestone tooltip; live tools dispatch real actions.
+import { Icon } from './icons';
+import { NO_PROJECT_ACTIONS, RIBBON, type RibbonTool, type TabId } from './ribbonConfig';
+import type { ShellStrings } from './i18n-shell';
+import type { Category, Tool } from '../model';
+
+export interface RibbonProps {
+  s: ShellStrings;
+  activeTab: TabId;
+  onTab: (tab: TabId) => void;
+  onAction: (action: string) => void;
+  hasProject: boolean;
+  activeTool: Tool;
+  viewMode: '2d' | '3d';
+  visibility: Record<Category, boolean>;
+  canUndo: boolean;
+  canRedo: boolean;
+  hasSelection: boolean;
+  fileMenuOpen: boolean;
+}
+
+function toolState(
+  tool: RibbonTool, p: RibbonProps,
+): { disabled: boolean; active: boolean; title: string } {
+  const label = p.s.tools[tool.id];
+  if (tool.planned) {
+    return { disabled: true, active: false,
+      title: `${label} — ${p.s.planned.replace('{milestone}', tool.planned)}` };
+  }
+  const action = tool.action ?? '';
+  let disabled = !p.hasProject && !NO_PROJECT_ACTIONS.has(action);
+  if (action === 'undo') disabled = disabled || !p.canUndo;
+  if (action === 'redo') disabled = disabled || !p.canRedo;
+  if (action === 'delete') disabled = disabled || !p.hasSelection;
+  const active =
+    (action.startsWith('tool:') && p.viewMode === '2d' && p.activeTool === action.slice(5)) ||
+    (action === 'view:2d' && p.viewMode === '2d') ||
+    (action === 'view:3d' && p.viewMode === '3d') ||
+    (action.startsWith('toggle:') && p.visibility[action.slice(7) as Category]);
+  const title = disabled && !p.hasProject
+    ? `${label} — ${p.s.needProject}`
+    : tool.shortcut ? `${label} (${tool.shortcut})` : label;
+  return { disabled, active, title };
+}
+
+export function RibbonButton({ tool, p, small }: {
+  tool: RibbonTool; p: RibbonProps; small?: boolean;
+}): JSX.Element {
+  const { disabled, active, title } = toolState(tool, p);
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      title={title}
+      aria-label={p.s.tools[tool.id]}
+      aria-pressed={active || undefined}
+      onClick={() => tool.action && p.onAction(tool.action)}
+      className={`flex flex-col items-center justify-start gap-0.5 rounded px-1.5 py-1 text-center leading-tight transition-colors ${
+        small ? 'w-14' : 'w-[68px]'
+      } ${active ? 'bg-sky-100 text-sky-900 ring-1 ring-sky-400' : 'text-slate-700 hover:bg-slate-100'} ${
+        disabled ? 'cursor-not-allowed opacity-40 hover:bg-transparent' : ''
+      }`}
+    >
+      <Icon name={tool.icon} size={small ? 20 : 24} />
+      <span className="w-full break-words text-[11px]">{p.s.tools[tool.id]}</span>
+      {tool.planned && <span className="text-[9px] font-medium text-slate-400">{tool.planned}</span>}
+    </button>
+  );
+}
+
+export default function Ribbon(p: RibbonProps): JSX.Element {
+  const tab = RIBBON.find((t) => t.id === p.activeTab) ?? RIBBON[2];
+  return (
+    <div className="shrink-0 border-b border-slate-300 bg-slate-50">
+      <div className="flex items-end gap-0.5 overflow-x-auto px-2 pt-1" role="tablist">
+        {RIBBON.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={t.id === p.activeTab}
+            onClick={() => p.onTab(t.id)}
+            className={`whitespace-nowrap rounded-t px-3 py-1.5 text-[13px] ${
+              t.id === 'file'
+                ? 'bg-sky-700 font-semibold text-white hover:bg-sky-800'
+                : t.id === p.activeTab
+                  ? 'border border-b-0 border-slate-300 bg-white font-medium text-slate-900'
+                  : 'text-slate-600 hover:bg-slate-200/70'
+            } ${t.id === 'file' && p.fileMenuOpen ? 'ring-2 ring-sky-300' : ''}`}
+          >
+            {p.s.tabs[t.id]}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-stretch gap-1 overflow-x-auto border-t border-slate-300 bg-white px-2 py-1">
+        {tab.panels.map((panel) => (
+          <div
+            key={panel.id}
+            className="flex shrink-0 flex-col border-e border-slate-200 pe-1 last:border-e-0"
+          >
+            <div className="flex flex-1 items-start">
+              {panel.tools.map((tool) => (
+                <RibbonButton key={`${panel.id}-${tool.id}`} tool={tool} p={p} />
+              ))}
+            </div>
+            <div className="pt-0.5 text-center text-[10px] uppercase tracking-wide text-slate-400">
+              {p.s.panels[panel.id]}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

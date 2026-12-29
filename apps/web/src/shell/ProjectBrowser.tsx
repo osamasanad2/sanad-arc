@@ -1,0 +1,142 @@
+// SA-019 Project Browser: pure projection of core state + view registry.
+import { useMemo, useState } from 'react';
+import { fmt, type Family, type ProjectState } from '../model';
+import type { ShellStrings } from './i18n-shell';
+import type { Strings } from '../i18n';
+
+interface Props {
+  s: ShellStrings;
+  t: Strings;
+  state: ProjectState | null;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onOpenPlan: (levelId: string) => void;
+  onOpen3d: () => void;
+  activeLevelId: string | null;
+  viewMode: '2d' | '3d';
+}
+
+function Node({ label, children, defaultOpen = true }: {
+  label: string; children?: React.ReactNode; defaultOpen?: boolean;
+}): JSX.Element {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div>
+      <button type="button" onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-1 rounded px-1 py-0.5 text-start text-[13px] font-medium text-slate-700 hover:bg-slate-100">
+        <span className="w-3 text-[10px] text-slate-400">{open ? '▾' : '▸'}</span>
+        {label}
+      </button>
+      {open && <div className="ms-4 border-s border-slate-200 ps-1">{children}</div>}
+    </div>
+  );
+}
+function Leaf({ label, active, disabled, title, onClick, onDoubleClick }: {
+  label: string; active?: boolean; disabled?: boolean; title?: string;
+  onClick?: () => void; onDoubleClick?: () => void;
+}): JSX.Element {
+  return (
+    <button type="button" disabled={disabled} title={title} onClick={onClick}
+      onDoubleClick={onDoubleClick}
+      className={`block w-full truncate rounded px-1.5 py-0.5 text-start text-[13px] ${
+        active ? 'bg-sky-100 font-medium text-sky-900' : 'text-slate-600 hover:bg-slate-100'
+      } ${disabled ? 'cursor-not-allowed opacity-45 hover:bg-transparent' : ''}`}>
+      {label}
+    </button>
+  );
+}
+
+const FAMILIES: Family[] = ['wall', 'floor', 'column', 'beam', 'door', 'window'];
+
+export default function ProjectBrowser(p: Props): JSX.Element {
+  const [query, setQuery] = useState('');
+  const q = query.trim().toLowerCase();
+  const match = (label: string) => !q || label.toLowerCase().includes(q);
+  const plannedTitle = (m: string) => p.s.planned.replace('{milestone}', m);
+  const families = useMemo(
+    () => FAMILIES.map((f) => ({
+      family: f,
+      types: (p.state?.types ?? []).filter((ty) => ty.kind.family === f && match(ty.name)),
+    })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [p.state, q],
+  );
+  return (
+    <aside className="flex w-60 shrink-0 flex-col border-e border-slate-300 bg-white">
+      <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
+        {p.s.browser}
+      </div>
+      <div className="border-b border-slate-200 p-2">
+        <input value={query} onChange={(e) => setQuery(e.target.value)}
+          placeholder={p.s.searchBrowser}
+          className="w-full rounded border border-slate-300 px-2 py-1 text-[13px]" />
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-2">
+        {!p.state?.initialized ? (
+          <p className="px-1 text-[13px] text-slate-500">{p.s.noProject}</p>
+        ) : (
+          <>
+            <Node label={p.s.views}>
+              <Node label={p.s.floorPlans}>
+                {p.state.levels.filter((l) => match(l.name)).map((l) => (
+                  <Leaf key={l.id} label={`${l.name} ${p.s.planSuffix}`}
+                    active={p.viewMode === '2d' && p.activeLevelId === l.id}
+                    onClick={() => p.onOpenPlan(l.id)}
+                    onDoubleClick={() => p.onOpenPlan(l.id)} />
+                ))}
+              </Node>
+              <Node label={p.s.elevations} defaultOpen={false}>
+                {p.s.directions.map((n) => (
+                  <Leaf key={n} label={n} disabled title={plannedTitle('M4')} />
+                ))}
+              </Node>
+              <Node label={p.s.sections} defaultOpen={false}>
+                <Leaf label="—" disabled title={plannedTitle('M4')} />
+              </Node>
+              <Node label={p.s.views3d}>
+                <Leaf label={p.s.model3dName} active={p.viewMode === '3d'}
+                  onClick={p.onOpen3d} onDoubleClick={p.onOpen3d} />
+              </Node>
+              <Node label={p.s.schedules} defaultOpen={false}>
+                <Leaf label={p.t.quantities} disabled title={plannedTitle('M4')} />
+              </Node>
+              <Node label={p.s.sheets} defaultOpen={false}>
+                <Leaf label="—" disabled title={plannedTitle('M4')} />
+              </Node>
+            </Node>
+            <Node label={p.s.families}>
+              {families.map(({ family, types }) => (
+                <Node key={family} label={p.t.kinds[family]} defaultOpen={types.length > 0}>
+                  {types.map((ty) => <Leaf key={ty.id} label={ty.name} disabled
+                    title={p.s.changeTypePlanned} />)}
+                </Node>
+              ))}
+            </Node>
+            <Node label={p.s.materials} defaultOpen={false}>
+              {p.state.materials.filter((m) => match(m.name)).map((m) => (
+                <Leaf key={m.id} label={`${m.name} · ${m.category}`} disabled
+                  title={p.s.changeTypePlanned} />
+              ))}
+            </Node>
+            <Node label={p.s.levelsGrids}>
+              {p.state.levels.map((l) => (
+                <Leaf key={l.id} label={`${l.name} · ${fmt(l.elevation)} m`}
+                  onDoubleClick={() => p.onOpenPlan(l.id)} onClick={() => p.onOpenPlan(l.id)} />
+              ))}
+              {p.state.grids.map((g) => (
+                <Leaf key={g.id} disabled title={p.s.changeTypePlanned}
+                  label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${fmt(g.axis.x)}` : `y=${fmt(g.axis.y)}`} m`} />
+              ))}
+            </Node>
+            <Node label={`${p.s.elementsNode} (${p.state.elements.length})`} defaultOpen={false}>
+              {p.state.elements.filter((el) => match(el.name)).map((el) => (
+                <Leaf key={el.id} label={`${el.name} · ${p.t.kinds[el.kind.kind]}`}
+                  active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)} />
+              ))}
+            </Node>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}
