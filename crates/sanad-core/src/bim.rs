@@ -191,6 +191,8 @@ pub enum TypeKind {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
     },
+    /// SA-033 editable mesh type; geometry lives on the instance.
+    Mesh { material_id: Option<MaterialId> },
 }
 
 /// SA-030 roof form over a footprint polygon.
@@ -217,6 +219,7 @@ impl TypeKind {
             TypeKind::Roof { .. } => "roof",
             TypeKind::Ramp { .. } => "ramp",
             TypeKind::Ceiling { .. } => "ceiling",
+            TypeKind::Mesh { .. } => "mesh",
         }
     }
 
@@ -229,7 +232,8 @@ impl TypeKind {
             | TypeKind::Stair { material_id, .. }
             | TypeKind::Roof { material_id, .. }
             | TypeKind::Ramp { material_id, .. }
-            | TypeKind::Ceiling { material_id, .. } => *material_id,
+            | TypeKind::Ceiling { material_id, .. }
+            | TypeKind::Mesh { material_id } => *material_id,
             TypeKind::Door { .. } | TypeKind::Window { .. } => None,
         }
     }
@@ -358,6 +362,15 @@ pub enum ElementKind {
         #[serde(default)]
         elevation_offset: Quantity<Length>,
     },
+    /// SA-033 editable mesh: world-coordinate vertices + face index
+    /// loops. `level` is the datum the mesh belongs to (plan
+    /// visibility); vertex z is absolute elevation.
+    Mesh {
+        type_id: TypeId,
+        level: Option<LevelId>,
+        vertices: Vec<crate::mesh::MeshVertex>,
+        faces: Vec<Vec<u32>>,
+    },
 }
 
 impl ElementKind {
@@ -377,6 +390,7 @@ impl ElementKind {
             ElementKind::Roof { .. } => "roof",
             ElementKind::Ramp { .. } => "ramp",
             ElementKind::Ceiling { .. } => "ceiling",
+            ElementKind::Mesh { .. } => "mesh",
         }
     }
 
@@ -394,7 +408,8 @@ impl ElementKind {
             | ElementKind::Stair { type_id, .. }
             | ElementKind::Roof { type_id, .. }
             | ElementKind::Ramp { type_id, .. }
-            | ElementKind::Ceiling { type_id, .. } => Some(*type_id),
+            | ElementKind::Ceiling { type_id, .. }
+            | ElementKind::Mesh { type_id, .. } => Some(*type_id),
         }
     }
 
@@ -416,7 +431,8 @@ impl ElementKind {
             | ElementKind::Stair { type_id, .. }
             | ElementKind::Roof { type_id, .. }
             | ElementKind::Ramp { type_id, .. }
-            | ElementKind::Ceiling { type_id, .. } => *type_id = new_type_id,
+            | ElementKind::Ceiling { type_id, .. }
+            | ElementKind::Mesh { type_id, .. } => *type_id = new_type_id,
         }
         Some(kind)
     }
@@ -714,6 +730,7 @@ impl Project {
                 | TypeKind::Ceiling { thickness, .. } => {
                     check_positive("type.thickness_invalid", "thickness", *thickness)?;
                 }
+                TypeKind::Mesh { .. } => {}
                 TypeKind::Stair { width, .. } => {
                     check_positive("type.width_invalid", "width", *width)?;
                 }
@@ -1150,6 +1167,18 @@ impl Project {
                     ));
                 }
                 Ok(())
+            }
+            ElementKind::Mesh {
+                type_id,
+                level,
+                vertices,
+                faces,
+            } => {
+                self.require_type("mesh.type_not_found", *type_id, "mesh")?;
+                if let Some(level) = level {
+                    self.require_level("mesh.level_not_found", *level)?;
+                }
+                crate::mesh::validate_mesh(vertices, faces)
             }
         }
     }

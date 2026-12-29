@@ -1,0 +1,148 @@
+// SA-033 mesh editing panel: sub-object modes (Object/Vertex/Edge/
+// Face), transforms and face operations. Every edit dispatches a core
+// EditMesh command — geometry math stays in the Rust core; this panel
+// only collects intent. Face operations apply per selected face in
+// descending index order so core face indices stay valid.
+import { useState } from 'react';
+import type { ElementState, MeshComputedState, MeshSelection, MeshSubMode } from '../model';
+
+export type MeshOperation = Record<string, unknown>;
+
+export default function MeshPanel({
+  element,
+  computed,
+  mode,
+  selection,
+  rtl,
+  onMode,
+  onEdit,
+}: {
+  element: ElementState;
+  computed: MeshComputedState | undefined;
+  mode: MeshSubMode;
+  selection: MeshSelection;
+  rtl: boolean;
+  onMode: (mode: MeshSubMode) => void;
+  onEdit: (operation: MeshOperation) => void;
+}): JSX.Element {
+  const [amount, setAmount] = useState(0.5);
+  const [dx, setDx] = useState(0);
+  const [dy, setDy] = useState(0);
+  const [dz, setDz] = useState(0.5);
+  const [angle, setAngle] = useState(15);
+  const [axis, setAxis] = useState<'x' | 'y' | 'z'>('z');
+  const [factor, setFactor] = useState(1.2);
+  const L = rtl
+    ? {
+        object: 'كائن', vertex: 'نقطة', edge: 'حافة', face: 'وجه',
+        extrude: 'سحب الوجه', inset: 'إدخال', bevel: 'شطف', subdivide: 'تقسيم',
+        move: 'نقل', rotate: 'تدوير', scale: 'قياس', amount: 'المقدار (م)',
+        pick: 'انقر نقطة/حافة/وجهًا في المسقط أو 3D (Shift للإضافة)',
+        closed: 'مغلق', open: 'مفتوح',
+      }
+    : {
+        object: 'Object', vertex: 'Vertex', edge: 'Edge', face: 'Face',
+        extrude: 'Extrude', inset: 'Inset', bevel: 'Bevel', subdivide: 'Subdivide',
+        move: 'Move', rotate: 'Rotate', scale: 'Scale', amount: 'Amount (m)',
+        pick: 'Click a vertex/edge/face in plan or 3D (Shift adds)',
+        closed: 'closed', open: 'open',
+      };
+  const indices = selection?.elementId === element.id ? selection.indices : [];
+  const hasSelection = mode !== 'object' && indices.length > 0;
+  const faceOp = (operation: string) => {
+    [...indices].sort((a, b) => b - a).forEach((face) => {
+      onEdit(operation === 'extrude_face'
+        ? { operation, face, distance: amount }
+        : { operation, face, amount });
+    });
+  };
+  const transform = (t: Record<string, unknown>) => {
+    if (!hasSelection) return;
+    onEdit({
+      operation: 'transform_sub_object',
+      selection: { mode, indices },
+      transform: t,
+    });
+  };
+  const btn = 'rounded border border-slate-300 bg-white px-2 py-0.5 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-40';
+  const num = 'w-16 rounded border border-slate-300 bg-white px-1 py-0.5';
+  const modeBtn = (m: MeshSubMode, label: string) => (
+    <button key={m} type="button" onClick={() => onMode(m)}
+      className={`${btn} ${mode === m ? 'border-sky-600 bg-sky-100 font-semibold text-sky-900' : ''}`}>
+      {label}
+    </button>
+  );
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-sky-200 bg-sky-50 px-3 py-1.5 text-[13px]"
+      dir={rtl ? 'rtl' : 'ltr'}>
+      <span className="font-semibold text-sky-900">Mesh: {element.name}</span>
+      <span className="flex gap-1">
+        {modeBtn('object', L.object)}{modeBtn('vertex', L.vertex)}
+        {modeBtn('edge', L.edge)}{modeBtn('face', L.face)}
+      </span>
+      {computed && (
+        <span className="text-slate-600" dir="ltr">
+          {computed.vertex_count}v · {computed.edge_count}e · {computed.face_count}f ·{' '}
+          {computed.surface_area_m2.toFixed(2)} m²
+          {computed.is_closed ? ` · ${computed.volume_m3.toFixed(2)} m³ · ${L.closed}` : ` · ${L.open}`}
+        </span>
+      )}
+      {mode !== 'object' && (
+        <span className="text-slate-500">
+          {indices.length ? `${mode}: ${indices.join(', ')}` : L.pick}
+        </span>
+      )}
+      <label className="flex items-center gap-1">{L.amount}
+        <input type="number" step="0.1" value={amount} className={num}
+          onChange={(e) => setAmount(Number(e.target.value))} />
+      </label>
+      <span className="flex gap-1">
+        <button type="button" className={btn} disabled={mode !== 'face' || !indices.length}
+          onClick={() => faceOp('extrude_face')}>{L.extrude}</button>
+        <button type="button" className={btn} disabled={mode !== 'face' || !indices.length}
+          onClick={() => faceOp('inset_face')}>{L.inset}</button>
+        <button type="button" className={btn} disabled={mode !== 'face' || !indices.length}
+          onClick={() => faceOp('bevel_face')}>{L.bevel}</button>
+        <button type="button" className={btn}
+          onClick={() => onEdit({ operation: 'subdivide' })}>{L.subdivide}</button>
+      </span>
+      <span className="flex items-center gap-1" dir="ltr">
+        Δx<input type="number" step="0.1" value={dx} className={num} aria-label="dx"
+          onChange={(e) => setDx(Number(e.target.value))} />
+        Δy<input type="number" step="0.1" value={dy} className={num} aria-label="dy"
+          onChange={(e) => setDy(Number(e.target.value))} />
+        Δz<input type="number" step="0.1" value={dz} className={num} aria-label="dz"
+          onChange={(e) => setDz(Number(e.target.value))} />
+        <button type="button" className={btn} disabled={!hasSelection}
+          onClick={() => transform({ transform: 'translate', delta: { x: dx, y: dy, z: dz } })}>
+          {L.move}
+        </button>
+      </span>
+      <span className="flex items-center gap-1" dir="ltr">
+        <select value={axis} className={num} aria-label="axis"
+          onChange={(e) => setAxis(e.target.value as 'x' | 'y' | 'z')}>
+          <option value="x">X</option><option value="y">Y</option><option value="z">Z</option>
+        </select>
+        <input type="number" step="5" value={angle} className={num} aria-label="angle degrees"
+          onChange={(e) => setAngle(Number(e.target.value))} />°
+        <button type="button" className={btn} disabled={!hasSelection}
+          onClick={() => transform({
+            transform: 'rotate', axis, angle_rad: (angle * Math.PI) / 180, pivot: null,
+          })}>
+          {L.rotate}
+        </button>
+        <input type="number" step="0.1" value={factor} className={num} aria-label="scale factor"
+          onChange={(e) => setFactor(Number(e.target.value))} />
+        <button type="button" className={btn} disabled={!hasSelection}
+          onClick={() => transform({
+            transform: 'scale', factors: [factor, factor, factor], pivot: null,
+          })}>
+          {L.scale}
+        </button>
+      </span>
+      {computed && computed.warnings.length > 0 && (
+        <span className="text-amber-700" dir="ltr">⚠ {computed.warnings.join(' · ')}</span>
+      )}
+    </div>
+  );
+}

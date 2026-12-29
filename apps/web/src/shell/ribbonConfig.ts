@@ -70,6 +70,11 @@ export const RIBBON: RibbonTab[] = [
       live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'stair', 'tool:ramp', 'RP'),
       live('ceiling', 'floor', 'tool:ceiling', 'CE'),
     ] },
+    { id: 'mesh', tools: [
+      live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
+      live('meshPlane', 'meshPlane', 'tool:meshPlane', 'MP'),
+      live('meshCylinder', 'meshCylinder', 'tool:meshCylinder', 'MC'),
+    ] },
     datumPanel,
     { id: 'room', tools: [live('room', 'room', 'tool:room', 'RM'), live('roomSeparator', 'room', 'tool:roomSeparator', 'RS'),
       planned('area', 'room', 'M4')] },

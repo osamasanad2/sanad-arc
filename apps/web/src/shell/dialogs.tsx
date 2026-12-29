@@ -551,7 +551,7 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
           <>
             <Field label={s.family}>
               <select value={family} onChange={(e) => setFamily(e.target.value as Family)} className={inputCls}>
-                {(['wall', 'floor', 'column', 'beam', 'door', 'window', 'stair', 'roof', 'ramp', 'ceiling'] as Family[]).map((f) => (
+                {(['wall', 'floor', 'column', 'beam', 'door', 'window', 'stair', 'roof', 'ramp', 'ceiling', 'mesh'] as Family[]).map((f) => (
                   <option key={f} value={f}>{t.kinds[f]}</option>
                 ))}
               </select>

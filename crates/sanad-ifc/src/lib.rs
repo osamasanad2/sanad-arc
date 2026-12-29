@@ -332,6 +332,41 @@ impl Writer {
         self.add("IFCPRODUCTDEFINITIONSHAPE", format!("$,$,{}", refs(&[rep])))
     }
 
+    /// SA-033 mesh Body: IfcFacetedBrep over a closed/open shell of
+    /// planar faces (IfcFace/IfcFaceOuterBound/IfcPolyLoop).
+    fn brep_shape(
+        &mut self,
+        vertices: &[sanad_core::mesh::MeshVertex],
+        faces: &[Vec<u32>],
+        closed: bool,
+    ) -> usize {
+        let points: Vec<usize> = vertices
+            .iter()
+            .map(|v| self.point3(v.x.value(), v.y.value(), v.z.value()))
+            .collect();
+        let mut face_ids = Vec::new();
+        for face in faces {
+            let loop_points: Vec<usize> = face.iter().map(|&i| points[i as usize]).collect();
+            let poly_loop = self.add("IFCPOLYLOOP", refs(&loop_points));
+            let bound = self.add("IFCFACEOUTERBOUND", format!("#{poly_loop},.T."));
+            face_ids.push(self.add("IFCFACE", refs(&[bound])));
+        }
+        let shell = self.add(
+            if closed {
+                "IFCCLOSEDSHELL"
+            } else {
+                "IFCOPENSHELL"
+            },
+            refs(&face_ids),
+        );
+        let brep = self.add("IFCFACETEDBREP", format!("#{shell}"));
+        let rep = self.add(
+            "IFCSHAPEREPRESENTATION",
+            format!("#{},'Body','Brep',{}", self.body_context, refs(&[brep])),
+        );
+        self.add("IFCPRODUCTDEFINITIONSHAPE", format!("$,$,{}", refs(&[rep])))
+    }
+
     fn identity_solid_position(&mut self, location: (f64, f64, f64)) -> usize {
         self.axis3(location, None, None)
     }
@@ -618,6 +653,10 @@ impl Writer {
                 TypeKind::Ceiling { .. } => {
                     self.add("IFCCOVERINGTYPE", format!("{head},$,$,.CEILING."))
                 }
+                TypeKind::Mesh { .. } => self.add(
+                    "IFCBUILDINGELEMENTPROXYTYPE",
+                    format!("{head},$,$,.NOTDEFINED."),
+                ),
             };
             type_entities.insert(element_type.id.value().to_string(), entity);
 
@@ -1341,6 +1380,39 @@ impl Writer {
                     );
                     self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 }
+                (entity, key)
+            }
+            ElementKind::Mesh {
+                level,
+                vertices,
+                faces,
+                ..
+            } => {
+                let key = storey_key_for(*level);
+                let storey = &storeys[&key];
+                // Vertices are world coordinates; offset the placement
+                // by the storey elevation so world position is kept.
+                let storey_elevation = level
+                    .and_then(|l| project.level(l))
+                    .map_or(0.0, |l| l.elevation.value());
+                let placement =
+                    self.placement(Some(storey.placement), (0.0, 0.0, -storey_elevation), None);
+                let computed = sanad_core::mesh::mesh_computed(element.id(), vertices, faces);
+                let shape = self.brep_shape(vertices, faces, computed.is_closed);
+                let entity = self.add(
+                    "IFCBUILDINGELEMENTPROXY",
+                    format!("{head},#{placement},#{shape},$,.NOTDEFINED."),
+                );
+                let mut qto_lines = vec![
+                    ("GrossArea", "area", computed.surface_area_m2),
+                    ("NetArea", "area", computed.surface_area_m2),
+                ];
+                if computed.is_closed {
+                    qto_lines.push(("GrossVolume", "volume", computed.volume_m3));
+                    qto_lines.push(("NetVolume", "volume", computed.volume_m3));
+                }
+                let qto = self.quantities(id, "Qto_BuildingElementProxyBaseQuantities", &qto_lines);
+                self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 (entity, key)
             }
             ElementKind::RoomSeparator { level, .. } => {
@@ -2092,6 +2164,60 @@ mod tests {
             "IFCCOVERINGTYPE(",
             "Qto_StairFlightBaseQuantities",
             "Qto_RoofBaseQuantities",
+        ] {
+            assert!(ifc.contains(needle), "missing {needle}");
+        }
+        assert_structurally_valid(&ifc);
+    }
+
+    #[test]
+    fn mesh_export_faceted_brep() {
+        // SA-033: mesh -> proxy + IfcFacetedBrep closed shell + Qto.
+        let mut project = Project::empty();
+        let mut apply = |command: Command| {
+            assert_eq!(
+                CommandBus::apply(&command, &mut project),
+                ValidationResult::Ok,
+                "{command:?}"
+            );
+        };
+        apply(Command::CreateProject {
+            id: uuid(1),
+            name: "P".into(),
+        });
+        apply(Command::CreateLevel {
+            id: LevelId::new(uuid(10)),
+            name: "L0".into(),
+            elevation: len(0.0),
+        });
+        apply(Command::CreateType {
+            id: TypeId::new(uuid(44)),
+            name: "Mesh".into(),
+            kind: TypeKind::Mesh { material_id: None },
+            parameters: Parameters::new(),
+        });
+        apply(Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(104)),
+            name: "Mesh Box".into(),
+            type_id: TypeId::new(uuid(44)),
+            level: Some(LevelId::new(uuid(10))),
+            primitive: sanad_core::mesh::MeshPrimitive::Box {
+                origin: sanad_core::mesh::MeshVertex::new(0.0, 0.0, 0.0).unwrap(),
+                size: [2.0, 3.0, 4.0],
+            },
+            parameters: Parameters::new(),
+        });
+        let ifc = export_ifc(&project).unwrap();
+        for needle in [
+            "IFCBUILDINGELEMENTPROXY(",
+            "IFCBUILDINGELEMENTPROXYTYPE(",
+            "IFCFACETEDBREP(",
+            "IFCCLOSEDSHELL(",
+            "IFCFACEOUTERBOUND(",
+            "IFCPOLYLOOP(",
+            "'Brep'",
+            "Qto_BuildingElementProxyBaseQuantities",
+            "IFCQUANTITYVOLUME('GrossVolume',$,$,24.,$)",
         ] {
             assert!(ifc.contains(needle), "missing {needle}");
         }

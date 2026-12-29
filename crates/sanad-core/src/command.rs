@@ -8,6 +8,7 @@ use crate::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
     ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
+use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
 use crate::units::{Angle, Length, Quantity};
@@ -188,6 +189,23 @@ pub enum Command {
     UpdateRoomTag {
         id: RoomTagId,
         position: Point2,
+    },
+    /// Create a mesh primitive built by the core (SA-033 box / plane /
+    /// cylinder). Idempotent replay like AddBimElement.
+    CreateMeshPrimitive {
+        id: ElementId,
+        name: String,
+        type_id: TypeId,
+        level: Option<crate::bim::LevelId>,
+        primitive: MeshPrimitive,
+        parameters: Parameters,
+    },
+    /// Apply one mesh edit operation (SA-033 sub-object transform /
+    /// extrude / inset / bevel / subdivide). Candidate-validated;
+    /// a failed operation leaves state untouched.
+    EditMesh {
+        id: ElementId,
+        operation: MeshOperation,
     },
     /// Copy a batch of elements from one level to another (SA-032
     /// copy-floor): typical-floor duplication in ONE command, so
@@ -504,6 +522,26 @@ fn copied_element(
             boundary: boundary.iter().map(shift).collect::<Result<_, _>>()?,
             elevation_offset: *elevation_offset,
         },
+        ElementKind::Mesh {
+            type_id,
+            level,
+            vertices,
+            faces,
+        } => ElementKind::Mesh {
+            type_id: *type_id,
+            level: *level,
+            vertices: vertices
+                .iter()
+                .map(|v| {
+                    crate::mesh::MeshVertex::new(
+                        v.x.value() + offset.x.value(),
+                        v.y.value() + offset.y.value(),
+                        v.z.value(),
+                    )
+                })
+                .collect::<Result<_, _>>()?,
+            faces: faces.clone(),
+        },
     };
     Ok(Element::with_kind(
         new_id,
@@ -528,6 +566,7 @@ fn primary_level(project: &Project, element: &Element) -> Option<LevelId> {
         | ElementKind::RoomSeparator { level, .. }
         | ElementKind::Roof { level, .. }
         | ElementKind::Ceiling { level, .. } => Some(*level),
+        ElementKind::Mesh { level, .. } => *level,
         ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => project
             .elements()
             .iter()
@@ -815,6 +854,28 @@ fn copied_to_level(
                 boundary: boundary.clone(),
                 elevation_offset: *elevation_offset,
             },
+            ElementKind::Mesh {
+                type_id,
+                vertices,
+                faces,
+                ..
+            } => ElementKind::Mesh {
+                type_id: *type_id,
+                level: Some(target_level),
+                // Vertex z is absolute elevation: shift by level delta.
+                vertices: vertices
+                    .iter()
+                    .map(|v| {
+                        crate::mesh::MeshVertex::new(
+                            v.x.value(),
+                            v.y.value(),
+                            v.z.value() + target.elevation.value() - source.elevation.value(),
+                        )
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("copy_floor.mesh_invalid: {e}"))?,
+                faces: faces.clone(),
+            },
         };
         let mut parameters = element.parameters().clone();
         if matches!(element.kind(), ElementKind::Room { .. }) {
@@ -980,6 +1041,34 @@ fn transform_kind(
             level: *level,
             boundary: pts(boundary)?,
             elevation_offset: *elevation_offset,
+        },
+        ElementKind::Mesh {
+            type_id,
+            level,
+            vertices,
+            faces,
+        } => ElementKind::Mesh {
+            type_id: *type_id,
+            level: *level,
+            vertices: vertices
+                .iter()
+                .map(|v| {
+                    let p = point(Point2 { x: v.x, y: v.y })?;
+                    crate::mesh::MeshVertex::new(p.x.value(), p.y.value(), v.z.value())
+                        .map_err(|e| format!("transform.mesh_invalid: {e}"))
+                })
+                .collect::<Result<_, _>>()?,
+            // A reflection (mirror) flips winding; reverse face loops
+            // so outward normals / signed volume stay correct. The
+            // rotation map distinguishes it: mirror sends r -> c - r.
+            faces: if rotation(1.0) - rotation(0.0) < 0.0 {
+                faces
+                    .iter()
+                    .map(|f| f.iter().rev().copied().collect())
+                    .collect()
+            } else {
+                faces.clone()
+            },
         },
     })
 }
@@ -1434,6 +1523,76 @@ impl Command {
                     };
                 }
                 validate_candidate(project, |c| c.add_element(copy))
+            }
+            Command::CreateMeshPrimitive {
+                id,
+                name,
+                type_id,
+                level,
+                primitive,
+                parameters,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let (vertices, faces) = match build_primitive(primitive) {
+                    Ok(geometry) => geometry,
+                    Err(message) => return invalid(message),
+                };
+                let element = Element::with_kind(
+                    *id,
+                    name.trim().to_string(),
+                    ElementKind::Mesh {
+                        type_id: *type_id,
+                        level: *level,
+                        vertices,
+                        faces,
+                    },
+                    parameters.clone(),
+                );
+                if let Some(existing) = project.elements().iter().find(|e| e.id() == *id) {
+                    return if *existing == element {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: element id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_element(element))
+            }
+            Command::EditMesh { id, operation } => {
+                let existing = match editable_element(project, *id) {
+                    Ok(element) => element,
+                    Err(result) => return result,
+                };
+                let (vertices, faces) = match existing.kind() {
+                    ElementKind::Mesh {
+                        vertices, faces, ..
+                    } => (vertices, faces),
+                    _ => {
+                        return invalid(
+                            "mesh.not_a_mesh: EditMesh target is not a mesh element".into(),
+                        )
+                    }
+                };
+                let (new_vertices, new_faces) = match apply_operation(vertices, faces, operation) {
+                    Ok(geometry) => geometry,
+                    Err(message) => return invalid(message),
+                };
+                let mut kind = existing.kind().clone();
+                if let ElementKind::Mesh {
+                    vertices, faces, ..
+                } = &mut kind
+                {
+                    *vertices = new_vertices;
+                    *faces = new_faces;
+                }
+                let id = *id;
+                validate_candidate(project, |c| {
+                    c.replace_element_kind(id, kind);
+                })
             }
             Command::AddDimension {
                 id,
@@ -2020,6 +2179,53 @@ impl CommandBus {
                 let copy = copied_element(project, &source, *new_id, *offset)
                     .expect("validation guaranteed the copy builds");
                 project.add_element(copy);
+                ValidationResult::Ok
+            }
+            Command::CreateMeshPrimitive {
+                id,
+                name,
+                type_id,
+                level,
+                primitive,
+                parameters,
+            } => {
+                if project.elements().iter().any(|e| e.id() == *id) {
+                    return ValidationResult::Ok; // idempotent replay
+                }
+                let (vertices, faces) =
+                    build_primitive(primitive).expect("validation guaranteed the primitive builds");
+                project.add_element(Element::with_kind(
+                    *id,
+                    name.trim().to_string(),
+                    ElementKind::Mesh {
+                        type_id: *type_id,
+                        level: *level,
+                        vertices,
+                        faces,
+                    },
+                    parameters.clone(),
+                ));
+                ValidationResult::Ok
+            }
+            Command::EditMesh { id, operation } => {
+                let existing = project
+                    .elements()
+                    .iter()
+                    .find(|e| e.id() == *id)
+                    .expect("validation guaranteed the mesh exists")
+                    .clone();
+                let mut kind = existing.kind().clone();
+                if let ElementKind::Mesh {
+                    vertices, faces, ..
+                } = &mut kind
+                {
+                    let (new_vertices, new_faces) = apply_operation(vertices, faces, operation)
+                        .expect("validation guaranteed the operation applies");
+                    *vertices = new_vertices;
+                    *faces = new_faces;
+                }
+                let applied = project.replace_element_kind(*id, kind);
+                debug_assert!(applied);
                 ValidationResult::Ok
             }
             Command::AddDimension {

@@ -6,6 +6,7 @@ pub mod command;
 pub mod geometry2d;
 pub mod history;
 pub mod joins;
+pub mod mesh;
 pub mod model;
 pub mod quantities;
 pub mod rooms;

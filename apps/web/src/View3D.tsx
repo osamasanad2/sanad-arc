@@ -49,7 +49,9 @@ type ElementKind =
   | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
   | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
-      elevation_offset: number };
+      elevation_offset: number }
+  | { kind: 'mesh'; type_id: string; level: string | null;
+      vertices: { x: number; y: number; z: number }[]; faces: number[][] };
 type ElementState = { id: string; name: string; kind: ElementKind };
 type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
@@ -58,7 +60,8 @@ type TypeKind =
   | { family: 'window'; width: number; height: number; sill_height: number }
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
-  | { family: 'ramp'; width: number; thickness: number; material_id: string | null };
+  | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
+  | { family: 'mesh'; material_id: string | null };
 export type View3DState = {
   id: string | null;
   elements: ElementState[];
@@ -75,6 +78,7 @@ export type View3DState = {
                         { x: number; y: number; z: number }][];
   }[];
   roofs?: { element_id: string; ridge_height_m: number }[];
+  meshes?: { element_id: string; edges: [number, number][] }[];
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -101,6 +105,7 @@ const MATERIAL_SPECS: Record<string, {
   roof: { color: 0xb4532e, roughness: 0.9, metalness: 0 },
   ramp: { color: 0xaeb6ad, roughness: 0.95, metalness: 0 },
   ceiling: { color: 0xf5f5f4, roughness: 0.95, metalness: 0 },
+  mesh: { color: 0x7dd3fc, roughness: 0.55, metalness: 0.05 },
 };
 // Studio backdrop + presentation plinth palette (SA-023 owner pass:
 // compact plinth fitted to the model, no infinite ground/grid).
@@ -139,6 +144,10 @@ export default function View3D({
   projectName,
   projection = 'perspective',
   cameraModeRequest,
+  meshMode = 'object',
+  meshSelection = null,
+  onMeshSelect,
+  onMeshDrag,
   placementTool = null,
   openingSize,
   onPlaceOpening,
@@ -161,6 +170,13 @@ export default function View3D({
   projection?: 'perspective' | 'orthographic';
   /** SA-031 ribbon Camera group: Orbit / Walk / Fly. */
   cameraModeRequest?: { mode: CameraMode; nonce: number } | null;
+  /** SA-033 mesh sub-object editing. */
+  meshMode?: 'object' | 'vertex' | 'edge' | 'face';
+  meshSelection?: { elementId: string; mode: 'vertex' | 'edge' | 'face';
+    indices: number[] } | null;
+  onMeshSelect?: (sel: { elementId: string; mode: 'vertex' | 'edge' | 'face';
+    indices: number[] } | null) => void;
+  onMeshDrag?: (id: string, delta: { x: number; y: number; z: number }) => void;
   /** SA-032: place hosted door/window by clicking a wall face in 3D. */
   placementTool?: 'door' | 'window' | null;
   openingSize?: { width: number; height: number; sill: number };
@@ -177,6 +193,8 @@ export default function View3D({
   const framedForRef = useRef<string | null>(null);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
+  const meshRef = useRef({ meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId });
+  meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId };
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
   placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
   const orientationRef = useRef(onOrientation);
@@ -482,9 +500,15 @@ export default function View3D({
     animate();
 
     // Click (not drag) raycast -> selection sync with the 2D/properties UI.
-    // SA-032: door/window placement on wall faces + drag openings
-    // along their host wall, with a translucent ghost preview.
+    // SA-032: door/window placement on wall faces + drag openings along
+    // their host wall, with a translucent ghost preview.
+    // SA-033: in a sub-object mode, clicks pick vertex/edge/face of the
+    // selected mesh (Shift adds); dragging a picked sub-object moves it
+    // on the horizontal plane and dispatches one core EditMesh on release.
+    // Precedence: placement tool, then mesh sub-object, then opening drag.
     let downAt: { x: number; y: number } | null = null;
+    let meshDrag: { id: string; planeY: number; start: THREE.Vector3;
+      current: THREE.Vector3 } | null = null;
     const ghost = new THREE.Mesh(
       new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshBasicMaterial({
@@ -501,8 +525,13 @@ export default function View3D({
         -((e.clientY - rect.top) / rect.height) * 2 + 1,
       );
       const ray = new THREE.Raycaster();
+      ray.params.Line.threshold = 0.18;
       ray.setFromCamera(ndc, cameraRef.current ?? camera);
       return ray;
+    };
+    const pick = (e: PointerEvent) => {
+      const ray = rayAt(e);
+      return { ray, hit: ray.intersectObjects(model.children, true)[0] };
     };
     const wallOf = (id: string | undefined) => placementRef.current.state.elements
       .find((el) => el.id === id && el.kind.kind === 'wall');
@@ -558,6 +587,20 @@ export default function View3D({
     const onDown = (e: PointerEvent) => {
       downAt = { x: e.clientX, y: e.clientY };
       if (placementRef.current.placementTool) return;
+      const m = meshRef.current;
+      if (m.meshMode !== 'object' && m.meshSelection?.indices.length) {
+        const { ray, hit } = pick(e);
+        if (hit && hit.object.userData.elementId === m.meshSelection.elementId) {
+          const planeY = hit.point.y;
+          const start = new THREE.Vector3();
+          if (ray.ray.intersectPlane(
+            new THREE.Plane(new THREE.Vector3(0, 1, 0), -planeY), start)) {
+            meshDrag = { id: m.meshSelection.elementId, planeY, start, current: start.clone() };
+            if (controlsRef.current) controlsRef.current.enabled = false;
+            return;
+          }
+        }
+      }
       const hit = rayAt(e).intersectObjects(model.children, true)[0];
       let node: THREE.Object3D | null = hit?.object ?? null;
       while (node && !node.userData.elementId) node = node.parent;
@@ -575,6 +618,15 @@ export default function View3D({
         }
       }
     };
+    const onDragMove = (e: PointerEvent) => {
+      if (!meshDrag) return;
+      const { ray } = pick(e);
+      const pt = new THREE.Vector3();
+      if (ray.ray.intersectPlane(
+        new THREE.Plane(new THREE.Vector3(0, 1, 0), -meshDrag.planeY), pt)) {
+        meshDrag.current = pt;
+      }
+    };
     const onMove = (e: PointerEvent) => {
       const placement = placementRef.current;
       if (dragOpening) {
@@ -582,8 +634,6 @@ export default function View3D({
         if (wall.kind.kind !== 'wall') return;
         const { start, end } = wall.kind;
         const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
-        // Vertical plane containing the wall: normal is horizontal
-        // perpendicular in world space.
         const normal = new THREE.Vector3(
           -(end.y - start.y) / len, 0, -(end.x - start.x) / len).normalize();
         const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
@@ -618,6 +668,20 @@ export default function View3D({
       ghost.visible = false;
     };
     const onUp = (e: PointerEvent) => {
+      if (meshDrag) {
+        const d = meshDrag.current.clone().sub(meshDrag.start);
+        const id = meshDrag.id;
+        meshDrag = null;
+        if (controlsRef.current && camRef.current.mode === 'orbit') {
+          controlsRef.current.enabled = true;
+        }
+        if (Math.hypot(d.x, d.z) > 0.01) {
+          // Three.js (x, up, -y-plan) -> plan delta (x, -z, 0).
+          meshRef.current.onMeshDrag?.(id, { x: d.x, y: -d.z, z: 0 });
+          downAt = null;
+          return;
+        }
+      }
       if (dragOpening) {
         const finished = dragOpening;
         dragOpening = null;
@@ -630,7 +694,21 @@ export default function View3D({
         }
       }
       if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return;
-      const hit = rayAt(e).intersectObjects(model.children, true)[0];
+      const { hit } = pick(e);
+      const m = meshRef.current;
+      const subKey = m.meshMode === 'vertex' ? 'meshVertex'
+        : m.meshMode === 'edge' ? 'meshEdge'
+        : m.meshMode === 'face' ? 'meshFace' : null;
+      if (subKey && hit && typeof hit.object.userData[subKey] === 'number'
+          && hit.object.userData.elementId === m.selectedId) {
+        const index = hit.object.userData[subKey] as number;
+        const base = e.shiftKey && m.meshSelection?.elementId === m.selectedId
+          && m.meshSelection.mode === m.meshMode ? m.meshSelection.indices : [];
+        m.onMeshSelect?.({ elementId: m.selectedId as string,
+          mode: m.meshMode as 'vertex' | 'edge' | 'face',
+          indices: base.includes(index) ? base : [...base, index] });
+        return;
+      }
       let node: THREE.Object3D | null = hit?.object ?? null;
       while (node && !node.userData.elementId) node = node.parent;
       const id = node?.userData.elementId as string | undefined;
@@ -660,6 +738,7 @@ export default function View3D({
     renderer.domElement.addEventListener('pointermove', onMove);
     renderer.domElement.addEventListener('pointerdown', onLookDown);
     renderer.domElement.addEventListener('pointermove', onLookMove);
+    renderer.domElement.addEventListener('pointermove', onDragMove);
 
     return () => {
       cancelAnimationFrame(frame);
@@ -669,6 +748,7 @@ export default function View3D({
       renderer.domElement.removeEventListener('pointermove', onMove);
       renderer.domElement.removeEventListener('pointerdown', onLookDown);
       renderer.domElement.removeEventListener('pointermove', onLookMove);
+      renderer.domElement.removeEventListener('pointermove', onDragMove);
       controls.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
@@ -689,7 +769,7 @@ export default function View3D({
         (disposable.material as THREE.Material | undefined)?.dispose();
       });
     }
-    buildModel(model, state, selectedId);
+    buildModel(model, state, selectedId, meshMode, meshSelection);
 
     // Refit the presentation plinth to the model bounds (+ margin)
     // and tighten the sun's shadow camera to match, so shadows stay
@@ -741,7 +821,7 @@ export default function View3D({
       }
     }
     if (state.elements.length === 0) framedForRef.current = null;
-  }, [state, selectedId]);
+  }, [state, selectedId, meshMode, meshSelection]);
 
   // SA-027: swap perspective/orthographic preserving position+target.
   useEffect(() => {
@@ -1207,7 +1287,14 @@ function box(
   parent.add(mesh);
 }
 
-function buildModel(model: THREE.Group, state: View3DState, selectedId: string | null): void {
+function buildModel(
+  model: THREE.Group,
+  state: View3DState,
+  selectedId: string | null,
+  meshMode: 'object' | 'vertex' | 'edge' | 'face' = 'object',
+  meshSelection: { elementId: string; mode: 'vertex' | 'edge' | 'face';
+    indices: number[] } | null = null,
+): void {
   const typeById = (id: string) => state.types.find((t) => t.id === id);
   const elevation = (id: string) => state.levels.find((l) => l.id === id)?.elevation ?? 0;
   const spanHeight = (
@@ -1461,6 +1548,66 @@ function buildModel(model: THREE.Group, state: View3DState, selectedId: string |
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;
         model.add(mesh);
+      }
+    }
+    if (k.kind === 'mesh') {
+      // SA-033: one Three mesh per core face (fan triangulation) so
+      // raycast returns the face index; canonical core edges as lines;
+      // vertex spheres when selected. World (x, z, -y).
+      const v3 = (i: number) => {
+        const v = k.vertices[i];
+        return [v.x, v.z, -v.y];
+      };
+      const sel = meshSelection?.elementId === el.id ? meshSelection.indices : [];
+      k.faces.forEach((face, fi) => {
+        const tris: number[] = [];
+        for (let i = 1; i + 1 < face.length; i++) {
+          tris.push(...v3(face[0]), ...v3(face[i]), ...v3(face[i + 1]));
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(tris, 3));
+        geometry.computeVertexNormals();
+        const hot = selected && meshMode === 'face' && sel.includes(fi);
+        const mat = new THREE.MeshStandardMaterial({
+          color: hot ? 0xf59e0b : selected ? 0x38bdf8 : MATERIAL_SPECS.mesh.color,
+          roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide, flatShading: true,
+          transparent: true, opacity: hot ? 0.95 : 0.88,
+        });
+        const faceMesh = new THREE.Mesh(geometry, mat);
+        faceMesh.castShadow = true;
+        faceMesh.receiveShadow = true;
+        faceMesh.userData.elementId = el.id;
+        faceMesh.userData.meshFace = fi;
+        model.add(faceMesh);
+      });
+      const edges = (state.meshes ?? []).find((m) => m.element_id === el.id)?.edges ?? [];
+      edges.forEach(([a, b], ei) => {
+        const hot = selected && meshMode === 'edge' && sel.includes(ei);
+        const geometry = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(...(v3(a) as [number, number, number])),
+          new THREE.Vector3(...(v3(b) as [number, number, number])),
+        ]);
+        const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({
+          color: hot ? 0xf59e0b : 0x0369a1,
+        }));
+        line.userData.elementId = el.id;
+        line.userData.meshEdge = ei;
+        model.add(line);
+      });
+      if (selected) {
+        k.vertices.forEach((v, vi) => {
+          const hot = meshMode === 'vertex' && sel.includes(vi);
+          const sphere = new THREE.Mesh(
+            new THREE.SphereGeometry(hot ? 0.09 : 0.055, 12, 10),
+            new THREE.MeshStandardMaterial({
+              color: hot ? 0xf59e0b : 0xffffff, roughness: 0.4,
+            }),
+          );
+          sphere.position.set(v.x, v.z, -v.y);
+          sphere.userData.elementId = el.id;
+          sphere.userData.meshVertex = vi;
+          model.add(sphere);
+        });
       }
     }
     // door/window render inside their host wall decomposition; generic: none.

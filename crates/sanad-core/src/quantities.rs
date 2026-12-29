@@ -256,6 +256,28 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
             }
         }
+        ElementKind::Mesh {
+            vertices, faces, ..
+        } => {
+            let computed = crate::mesh::mesh_computed(id, vertices, faces);
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Area,
+                computed.surface_area_m2,
+            ));
+            if computed.is_closed {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Volume,
+                    computed.volume_m3,
+                ));
+            }
+            lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+        }
         ElementKind::Door { .. } | ElementKind::Window { .. } => {
             lines.push(line(
                 id,
