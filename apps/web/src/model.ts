@@ -228,9 +228,54 @@ export type CoreResponse = {
   };
   sun?: { azimuth_deg: number; altitude_deg: number; declination_deg: number;
     hour_angle_deg: number; is_day: boolean } | null;
+  /** SA-037 one-shot query payloads (read-only ops). */
+  flow?: FlowEvaluation;
+  clash?: ClashReport;
+  sheet?: SheetProjection;
+  schedule_table?: ScheduleTable;
   can_undo: boolean;
   can_redo: boolean;
 };
+/** SA-037 Sanad Flow graph (core-evaluated; UI only edits layout). */
+export type FlowNodeKind =
+  | { node: 'number'; value: number }
+  | { node: 'slider'; value: number; min: number; max: number }
+  | { node: 'point'; x: number; y: number }
+  | { node: 'wall'; height: number }
+  | { node: 'component'; component: string; rotation_deg: number }
+  | { node: 'array'; count: number; dx: number; dy: number }
+  | { node: 'merge' };
+export type FlowNode = { id: string; kind: FlowNodeKind; x: number; y: number };
+export type FlowWire = { from_node: string; from_port: string; to_node: string; to_port: string };
+export type FlowGraph = { nodes: FlowNode[]; wires: FlowWire[] };
+export type FlowGeometry =
+  | { geometry: 'wall'; start: Point; end: Point; height: number }
+  | { geometry: 'component'; component: string; position: Point; rotation: number };
+export type FlowEvaluation = {
+  geometry: FlowGeometry[];
+  node_values: { node_id: string; summary: string }[];
+};
+/** SA-037 clash report (core solid-overlap detection). */
+export type Clash = {
+  a_id: string; b_id: string; a_name: string; b_name: string;
+  a_kind: string; b_kind: string; a_discipline: string; b_discipline: string;
+  overlap_area_m2: number; overlap_depth_m: number; overlap_volume_m3: number;
+  center: [number, number, number];
+};
+export type ClashReport = {
+  clashes: Clash[]; checked: number;
+  by_discipline_pair: [string, string, number][];
+};
+/** SA-037 sheet projection + schedule table (core-derived). */
+export type SheetShape = {
+  element_id: string; name: string; kind: string; discipline: string;
+  polygon: [number, number][]; cut: boolean; depth: number;
+};
+export type SheetProjection = {
+  shapes: SheetShape[]; levels: [string, number][];
+  grids: [string, number][]; bounds: [number, number, number, number];
+};
+export type ScheduleTable = { title: string; columns: string[]; rows: string[][] };
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'

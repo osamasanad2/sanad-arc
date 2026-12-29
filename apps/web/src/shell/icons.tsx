@@ -57,6 +57,8 @@ const P: Record<string, ReactNode> = {
   about: <circle cx="12" cy="12" r="9" />,
   keyboard: <path d="M3 7h18v10H3z M7 11h.01 M11 11h.01 M15 11h.01 M7 14h10" />,
   ai: <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z" />,
+  flow: <path d="M4 6h6v6H4z M14 12h6v6h-6z M10 9h4a3 3 0 0 1 3 3 M7 12v6h7" />,
+  clash: <path d="M3 3h11v11H3z M10 10h11v11H10z M15.5 12.5v4 M15.5 19h.01" />,
   check: <path d="M4 12l5 5L20 6" />,
   duct: <path d="M3 8h13a5 5 0 0 1 0 10H9 M3 13h13" />,
   pipe: <path d="M4 5v10a5 5 0 0 0 5 5h11 M4 10h6a4 4 0 0 1 4 4v1" />,

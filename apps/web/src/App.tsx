@@ -17,6 +17,9 @@ import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
+import FlowPanel from './shell/FlowPanel';
+import ClashPanel from './shell/ClashPanel';
+import SheetsPanel from './shell/SheetsPanel';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
@@ -267,6 +270,9 @@ export default function App(): JSX.Element {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
+  // SA-037 flagship panels: Sanad Flow / clash / sheets.
+  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | null>(null);
+  const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
   const [componentsPanel, setComponentsPanel] = useState<
     { mode: PanelMode; category?: string } | null>(null);
@@ -932,6 +938,18 @@ export default function App(): JSX.Element {
       return;
     }
     if (action.startsWith('env:')) { setEnvOpen(true); return; }
+    if (action === 'flow:open' || action === 'clash:open') {
+      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : 'clash');
+      else setHint(s.needProject);
+      return;
+    }
+    if (action.startsWith('sheets:')) {
+      if (state?.initialized) {
+        setSheetView(action.slice(7) as 'plan' | 'elevation' | 'section');
+        setFlagship('sheets');
+      } else setHint(s.needProject);
+      return;
+    }
     if (action.startsWith('interior:')) {
       setComponentsPanel({ mode: 'interior' });
       return;
@@ -988,7 +1006,7 @@ export default function App(): JSX.Element {
     }
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
-    activeLevelId, lang, selectedIds, selectedId, s]);
+    activeLevelId, lang, selectedIds, selectedId, s, state]);
 
   // SA-021 command line: real commands only (tools/actions), honest
   // unknown-command echo; future AI entry point, no fake AI.
@@ -1038,6 +1056,9 @@ export default function App(): JSX.Element {
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
       case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
+      case 'FLOW': dispatchAction('flow:open'); break;
+      case 'CLASH': dispatchAction('clash:open'); break;
+      case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
       case 'OFF': case 'OFFSET': dispatchAction('modify:offset'); break;
@@ -3183,6 +3204,19 @@ export default function App(): JSX.Element {
       {envOpen && (
         <EnvironmentPanel env={env} onEnv={setEnv} dispatch={dispatch} execute={execute}
           response={response} lang={lang} onClose={() => setEnvOpen(false)} open3d={open3d} />
+      )}
+      {flagship === 'flow' && (
+        <FlowPanel response={response} lang={lang} dispatch={dispatch} execute={execute}
+          activeLevelId={activeLevelId} onClose={() => setFlagship(null)}
+          onBaked={(ids) => setSelection(ids)} />
+      )}
+      {flagship === 'clash' && (
+        <ClashPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}
+          onHighlight={(ids) => { setSelection(ids); setFlagship(null); }} />
+      )}
+      {flagship === 'sheets' && (
+        <SheetsPanel response={response} lang={lang} dispatch={dispatch}
+          initialView={sheetView} onClose={() => setFlagship(null)} />
       )}
       {aiMode && response && (
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}

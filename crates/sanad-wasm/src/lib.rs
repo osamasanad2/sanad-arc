@@ -22,9 +22,11 @@ use sanad_core::bim::{
     MaterialId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
+use sanad_core::clash::{detect_clashes, ClashReport};
 use sanad_core::command::{Command, CopyToLevelItem, ValidationResult};
 use sanad_core::components::{component_catalog, ComponentCatalogEntry, ComponentComputed};
 use sanad_core::disciplines::{discipline_catalog, DisciplineCatalogEntry, DisciplineComputed};
+use sanad_core::flow::{evaluate as evaluate_flow, FlowEvaluation, FlowGraph};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
@@ -32,6 +34,7 @@ use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
 use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff};
+use sanad_core::sheets::{schedule, sheet_projection, ScheduleTable, SheetProjection, SheetView};
 use sanad_core::units::{Angle, Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -72,6 +75,16 @@ struct Request {
     /// SA-036 environment sun query inputs.
     #[serde(default)]
     latitude: Option<f64>,
+    /// SA-037 query inputs: Flow graph, clash tolerance, sheet view,
+    /// schedule category (read-only ops; nothing mutates).
+    #[serde(default)]
+    graph: Option<FlowGraph>,
+    #[serde(default)]
+    tolerance_m: Option<f64>,
+    #[serde(default)]
+    view: Option<SheetView>,
+    #[serde(default)]
+    category: Option<String>,
     #[serde(default)]
     longitude: Option<f64>,
     #[serde(default)]
@@ -252,6 +265,18 @@ enum CommandDto {
     UpdateTypeKind {
         id: Uuid,
         kind: TypeKind,
+    },
+    // Additive within contract v1 (SA-037 Sanad Flow bake).
+    BakeFlow {
+        graph: FlowGraph,
+        ids: Vec<Uuid>,
+        level: Uuid,
+        #[serde(default)]
+        wall_type: Option<Uuid>,
+        #[serde(default)]
+        component_types: std::collections::BTreeMap<String, Uuid>,
+        #[serde(default)]
+        name_prefix: String,
     },
 }
 
@@ -503,6 +528,24 @@ impl From<CommandDto> for Command {
                 id: TypeId::new(id),
                 kind,
             },
+            CommandDto::BakeFlow {
+                graph,
+                ids,
+                level,
+                wall_type,
+                component_types,
+                name_prefix,
+            } => Command::BakeFlow {
+                graph,
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                level: LevelId::new(level),
+                wall_type: wall_type.map(TypeId::new),
+                component_types: component_types
+                    .into_iter()
+                    .map(|(k, v)| (k, TypeId::new(v)))
+                    .collect(),
+                name_prefix,
+            },
         }
     }
 }
@@ -615,6 +658,17 @@ struct Response {
     ai_preview: Option<AiPreviewDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sun: Option<sanad_core::environment::SunPosition>,
+    /// Additive within contract v1 (SA-037): one-shot query payloads,
+    /// present only on flow_evaluate / clash_report / sheet_view /
+    /// schedule responses. Read-only; revision unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow: Option<FlowEvaluation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clash: Option<ClashReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sheet: Option<SheetProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_table: Option<ScheduleTable>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -652,6 +706,10 @@ pub struct SessionCore {
     /// One-shot SA-028 proposal preview for the next response.
     last_preview: Option<AiPreviewDto>,
     last_sun: Option<sanad_core::environment::SunPosition>,
+    last_flow: Option<FlowEvaluation>,
+    last_clash: Option<ClashReport>,
+    last_sheet: Option<SheetProjection>,
+    last_schedule: Option<ScheduleTable>,
 }
 
 impl Default for SessionCore {
@@ -671,6 +729,10 @@ impl SessionCore {
             last_conflicts: None,
             last_preview: None,
             last_sun: None,
+            last_flow: None,
+            last_clash: None,
+            last_sheet: None,
+            last_schedule: None,
         }
     }
 
@@ -811,6 +873,53 @@ impl SessionCore {
                     r
                 }
                 Err(e) => self.respond("invalid", Some(e)),
+            },
+            // SA-037 read-only queries (Flow preview, clash report,
+            // sheet projection, schedule): core-computed, no mutation.
+            "flow_evaluate" => match &request.graph {
+                Some(graph) => match evaluate_flow(graph) {
+                    Ok(evaluation) => {
+                        self.last_flow = Some(evaluation);
+                        let r = self.respond("ok", None);
+                        self.last_flow = None;
+                        r
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                },
+                None => self.respond("malformed", Some("flow_evaluate requires graph".into())),
+            },
+            "clash_report" => {
+                self.last_clash = Some(detect_clashes(
+                    self.history.project(),
+                    request.tolerance_m.unwrap_or(0.001),
+                ));
+                let r = self.respond("ok", None);
+                self.last_clash = None;
+                r
+            }
+            "sheet_view" => match &request.view {
+                Some(view) => match sheet_projection(self.history.project(), view) {
+                    Ok(projection) => {
+                        self.last_sheet = Some(projection);
+                        let r = self.respond("ok", None);
+                        self.last_sheet = None;
+                        r
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                },
+                None => self.respond("malformed", Some("sheet_view requires view".into())),
+            },
+            "schedule" => match schedule(
+                self.history.project(),
+                request.category.as_deref().unwrap_or("elements"),
+            ) {
+                Ok(table) => {
+                    self.last_schedule = Some(table);
+                    let r = self.respond("ok", None);
+                    self.last_schedule = None;
+                    r
+                }
+                Err(message) => self.respond("invalid", Some(message)),
             },
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
@@ -1011,6 +1120,10 @@ impl SessionCore {
             sevc_conflicts: self.last_conflicts.clone(),
             ai_preview: self.last_preview.clone(),
             sun: self.last_sun,
+            flow: self.last_flow.clone(),
+            clash: self.last_clash.clone(),
+            sheet: self.last_sheet.clone(),
+            schedule_table: self.last_schedule.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1717,5 +1830,74 @@ mod tests {
         // Preview is one-shot.
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
         assert!(r.get("ai_preview").is_none());
+    }
+
+    #[test]
+    fn flow_clash_sheet_schedule_queries_and_bake() {
+        // SA-037: read-only queries + BakeFlow through contract v1.
+        let mut s = SessionCore::new();
+        let exec = |s: &mut SessionCore, command: &str| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        let r = exec(
+            &mut s,
+            r#"{"type":"CreateProject","id":"11111111-1111-4111-8111-111111111111","name":"Flow"}"#,
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        exec(
+            &mut s,
+            r#"{"type":"CreateLevel","id":"22222222-2222-4222-8222-222222222222","name":"L0","elevation":0}"#,
+        );
+        exec(
+            &mut s,
+            r#"{"type":"CreateLevel","id":"33333333-3333-4333-8333-333333333333","name":"L1","elevation":3}"#,
+        );
+        exec(
+            &mut s,
+            r#"{"type":"CreateType","id":"44444444-4444-4444-8444-444444444444","name":"Wall 200","kind":{"family":"wall","thickness":0.2,"material_id":null}}"#,
+        );
+        let graph = r#"{"nodes":[
+            {"id":"len","kind":{"node":"slider","value":6,"min":1,"max":12},"x":0,"y":0},
+            {"id":"a","kind":{"node":"point","x":0,"y":0},"x":0,"y":0},
+            {"id":"b","kind":{"node":"point","x":0,"y":0},"x":0,"y":0},
+            {"id":"wall","kind":{"node":"wall","height":3},"x":0,"y":0},
+            {"id":"arr","kind":{"node":"array","count":3,"dx":0,"dy":4},"x":0,"y":0}],
+          "wires":[
+            {"from_node":"len","from_port":"value","to_node":"b","to_port":"x"},
+            {"from_node":"a","from_port":"point","to_node":"wall","to_port":"start"},
+            {"from_node":"b","from_port":"point","to_node":"wall","to_port":"end"},
+            {"from_node":"wall","from_port":"geometry","to_node":"arr","to_port":"geometry"}]}"#;
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"flow_evaluate","graph":{graph}}}"#
+        )));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["flow"]["geometry"].as_array().unwrap().len(), 3);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
+        let ids = r#"["55555555-5555-4555-8555-555555555551","55555555-5555-4555-8555-555555555552","55555555-5555-4555-8555-555555555553"]"#;
+        let r = exec(
+            &mut s,
+            &format!(
+                r#"{{"type":"BakeFlow","graph":{graph},"ids":{ids},"level":"22222222-2222-4222-8222-222222222222","wall_type":"44444444-4444-4444-8444-444444444444","component_types":{{}},"name_prefix":"Flow"}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 3);
+        // Parallel walls 4 m apart: no clashes; plan sees all three.
+        let r =
+            parse(&s.handle(r#"{"contract_version":1,"op":"clash_report","tolerance_m":0.001}"#));
+        assert_eq!(r["clash"]["checked"], 3);
+        assert_eq!(r["clash"]["clashes"].as_array().unwrap().len(), 0);
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"sheet_view","view":{"view":"plan","level":"22222222-2222-4222-8222-222222222222"}}"#,
+        ));
+        assert_eq!(r["sheet"]["shapes"].as_array().unwrap().len(), 3, "{r}");
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"schedule","category":"walls"}"#));
+        assert_eq!(r["schedule_table"]["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(r["schedule_table"]["rows"][0][2], "6.00");
+        // One-shot payloads do not leak into the next response.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        assert!(r.get("flow").is_none() && r.get("clash").is_none());
     }
 }

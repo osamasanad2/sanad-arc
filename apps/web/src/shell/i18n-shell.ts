@@ -8,7 +8,7 @@ export const SHELL = {
       file: 'File', edit: 'Edit', architecture: 'Architecture', structure: 'Structure',
       civil: 'Civil', infrastructure: 'Infrastructure', electrical: 'Electrical',
       mechanical: 'Mechanical', plumbing: 'Plumbing', interior: 'Interior Design', componentsTab: 'Components', environment: 'Environment', annotate: 'Annotate', view: 'View',
-      window: 'Window', manage: 'Manage', ai: 'AI', help: 'Help',
+      window: 'Window', manage: 'Manage', ai: 'AI', help: 'Help', flowTab: 'Sanad Flow',
     },
     panels: {
       project: 'Project', history: 'History', modify: 'Modify', build: 'Build',
@@ -20,6 +20,7 @@ export const SHELL = {
       windows: 'Windows', types: 'Types & Materials', settings: 'Settings', data: 'Data',
       ifc: 'IFC', assistant: 'Assistant', checks: 'Checks', help: 'Help', render: 'Render', camera: 'Camera',
       components: 'Sanad Components', climate: 'Climate & Sun', landscape: 'Landscape', finishes: 'Finishes', palette: 'Color Palette', mesh: 'Mesh',
+      flow: 'Parametric', coordination: 'Coordination', documentation: 'Documentation',
     },
     tools: {
       new: 'New Project', open: 'Open Project…', save: 'Save', export: 'Export', import: 'Import',
@@ -55,6 +56,7 @@ export const SHELL = {
       componentsTool: 'Components', furniture: 'Furniture', curtains: 'Curtains',
       interiorLighting: 'Lighting', ceilingDesign: 'Ceiling Design', wallPaint: 'Wall Paint',
       floorFinish: 'Floor Finish', moodBoard: 'Mood Board', paletteTool: 'Room Palette', sunTool: 'Sun & Shadows', terrainTool: 'Terrain', landscapeTool: 'Trees & Landscape', northTool: 'True North', weatherTool: 'Sky & Weather',
+      flowTool: 'Sanad Flow', clashTool: 'Clash Detection', sheetTool: 'Sheets', scheduleTool: 'Schedules',
     },
     planned: 'Planned — {milestone}. Not implemented yet; no command exists in the core.',
     needProject: 'Create or open a project first.',
@@ -137,7 +139,7 @@ export const SHELL = {
       file: 'ملف', edit: 'تحرير', architecture: 'معماري', structure: 'إنشائي',
       civil: 'مدني', infrastructure: 'بنية تحتية', electrical: 'كهرباء',
       mechanical: 'ميكانيكا', plumbing: 'صحي', interior: 'تصميم داخلي', componentsTab: 'المكونات', environment: 'البيئة', annotate: 'توثيق', view: 'عرض',
-      window: 'نافذة', manage: 'إدارة', ai: 'ذكاء اصطناعي', help: 'مساعدة',
+      window: 'نافذة', manage: 'إدارة', ai: 'ذكاء اصطناعي', help: 'مساعدة', flowTab: 'سند فلو',
     },
     panels: {
       project: 'المشروع', history: 'السجل', modify: 'تعديل', build: 'بناء',
@@ -149,6 +151,7 @@ export const SHELL = {
       windows: 'النوافذ', types: 'الأنواع والمواد', settings: 'إعدادات', data: 'بيانات',
       ifc: 'IFC', assistant: 'المساعد', checks: 'فحوصات', help: 'مساعدة', render: 'التصيير', camera: 'الكاميرا',
       components: 'مكونات سند', climate: 'المناخ والشمس', landscape: 'الطبيعة', finishes: 'التشطيبات', palette: 'لوحة الألوان', mesh: 'المش',
+      flow: 'بارامتري', coordination: 'تنسيق', documentation: 'توثيق ولوحات',
     },
     tools: {
       new: 'مشروع جديد', open: 'فتح مشروع…', save: 'حفظ', export: 'تصدير', import: 'استيراد',
@@ -184,6 +187,7 @@ export const SHELL = {
       componentsTool: 'المكونات', furniture: 'أثاث', curtains: 'ستائر',
       interiorLighting: 'إضاءة', ceilingDesign: 'تصميم سقف', wallPaint: 'دهان جدران',
       floorFinish: 'تشطيب أرضية', moodBoard: 'لوحة مزاج', paletteTool: 'لوحة الغرفة', sunTool: 'الشمس والظلال', terrainTool: 'التضاريس', landscapeTool: 'أشجار وطبيعة', northTool: 'الشمال الحقيقي', weatherTool: 'السماء والطقس',
+      flowTool: 'سند فلو', clashTool: 'كشف التعارضات', sheetTool: 'اللوحات', scheduleTool: 'الجداول',
     },
     planned: 'مخطط — {milestone}. غير منفذ بعد؛ لا أمر له في النواة.',
     needProject: 'أنشئ أو افتح مشروعًا أولًا.',
