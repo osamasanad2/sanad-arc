@@ -24,6 +24,7 @@ import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/En
 import FlowPanel from './shell/FlowPanel';
 import LevelElevationPanel from './shell/LevelElevationPanel';
 import ClashPanel from './shell/ClashPanel';
+import PlanningPanel from './shell/PlanningPanel';
 import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
@@ -365,7 +366,7 @@ export default function App(): JSX.Element {
   const [animPreset, setAnimPreset] = useState<AnimPreset | null>(null);
   const [animFrame, setAnimFrame] = useState<AnimSunFrame | null>(null);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
-  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | null>(null);
+  const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | 'planning' | null>(null);
   const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
   const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
@@ -1436,8 +1437,8 @@ export default function App(): JSX.Element {
       return;
     }
     if (action === 'materials:open') { if (state?.initialized) setMaterialsOpen(true); else setHint(s.needProject); return; }
-    if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open') {
-      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : 'analysis');
+    if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open' || action === 'planning:open') {
+      if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : action === 'planning:open' ? 'planning' : 'analysis');
       else setHint(s.needProject);
       return;
     }
@@ -1582,6 +1583,7 @@ export default function App(): JSX.Element {
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
       case 'CLASH': dispatchAction('clash:open'); break;
+      case 'COST': case 'BOQ': case 'PLAN4D': case 'SIM': dispatchAction('planning:open'); break;
       case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
       case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
       case 'ANIM': case 'ANIMATION': dispatchAction('anim:showcase'); break;
@@ -4212,6 +4214,10 @@ export default function App(): JSX.Element {
       {flagship === 'analysis' && state && (
         <AnalysisPanel lang={lang} state={state} dispatch={dispatch}
           onClose={() => setFlagship(null)} onOverlay={setAnalysisOverlay} open3d={open3d} />
+      )}
+      {flagship === 'planning' && (
+        <PlanningPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}
+          onSelectBuilt={(ids) => setSelection(ids)} />
       )}
       {flagship === 'sheets' && (
         <SheetsPanel response={response} lang={lang} dispatch={dispatch}

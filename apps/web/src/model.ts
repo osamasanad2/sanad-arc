@@ -257,6 +257,7 @@ export type CoreResponse = {
   analysis?: AnalysisReport;
   /** SA-048 import report (import_file only). */
   import_report?: ImportReport;
+  planning?: PlanningReport;
   can_undo: boolean;
   can_redo: boolean;
 };
@@ -363,4 +364,23 @@ export type AnalysisReport = {
 export type AnalysisOverlay = {
   report: AnalysisReport; caseIndex: number;
   scale: number; colorBy: 'moment' | 'displacement';
+};
+
+/** SA-051 Cost 5D / Schedule 4D / Simulation v1 (planning_report). */
+export type PlanningReport = {
+  currency: string;
+  boq: { key: string; discipline: string; item: string; measure: string; unit: string;
+    quantity: number; unit_price: number; amount: number; element_count: number }[];
+  discipline_totals: { discipline: string; amount: number }[];
+  grand_total: number; unpriced_lines: number; csv: string;
+  tasks: { id: string; name: string; start_day: number; end_day: number; duration_days: number;
+    level_id: string | null; element_ids: string[]; predecessors: string[];
+    progress_at_day: number; on_critical_path: boolean }[];
+  project_duration_days: number; at_day: number;
+  built_element_ids: string[]; in_progress_element_ids: string[];
+  daylight: { room_id: string; room_name: string; area_m2: number | null;
+    window_area_m2: number; sun_hours: number; daylight_score: number }[];
+  evacuation: { room_id: string; room_name: string; exit_door_id: string | null;
+    distance_m: number | null; path: [number, number][] }[];
+  method_labels: string[];
 };
