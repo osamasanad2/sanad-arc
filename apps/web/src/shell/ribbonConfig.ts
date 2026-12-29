@@ -260,7 +260,7 @@ export const RIBBON: RibbonTab[] = [
       live('createDefaults', 'defaults', 'create:defaults')] },
     { id: 'settings', tools: [live('language', 'language', 'language'),
       live('units', 'ruler', 'create:units'), live('themeTool', 'settings', 'create:theme')] },
-    { id: 'data', tools: [live('designHistory', 'history', 'sevc:open'),
+    { id: 'data', tools: [live('designHistory', 'history', 'sevc:open'), live('projectControls', 'settings', 'controls:open'),
       planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
