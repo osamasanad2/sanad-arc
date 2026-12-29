@@ -1,6 +1,25 @@
 # Sanad Arc Roadmap
 
-This roadmap is milestone-based, not a fixed-date promise to complete the entire platform. Milestones move through `Planned`, `In Progress`, `Blocked`, and `Complete`. A design being documented is not equivalent to functionality being implemented or verified.
+Milestone-based, not a fixed-date promise. Milestones move through `Planned`,
+`In Progress`, `Blocked`, and `Complete`. A documented design is not
+implemented functionality, and implemented is not published: status lines
+below distinguish designed / implemented / tested / published.
+
+**Product vision (owner, 2026-12-29):** one global, AI-supported BIM program
+competing with Revit-class tools, integrating **all** Autodesk-class
+disciplines — Architecture, Structure, Civil, Infrastructure, Electrical,
+Mechanical, Plumbing — in **one program on one project model**, so every
+engineer collaborates on the same model instead of fragmented files. Two
+defining differences: (1) that all-discipline integration, and (2) **SEVC**
+(Sanad Design History), Git-like versioning for engineering projects where
+every edit keeps its author and any previous version can be restored. An
+**AI bar** (provider to be verified — Gemini or a free/open-source model)
+will propose commands through the same Command Bus with human approval.
+Ideas are adapted from category leaders — Revit (parametric BIM, browser,
+properties, ViewCube), AutoCAD (command bar, snaps, units), Rhino (geometry
+precision), Blender (viewport speed, themes, render), 3ds Max (parametric
+modifier thinking, presentation), Git (SEVC) — never their assets or trade
+dress.
 
 ## Milestones
 
@@ -8,139 +27,179 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 **Status:** Complete
 
-**Scope:** Establish shared project rules, repository documentation, agent handoff records, and a safe source-control baseline.
-
-**Acceptance criteria:**
-
-- The project constitution and agent entry points agree on the authoritative rules.
-- Root handoff and SA-001 task record state actual branch, synchronization, and validation status.
-- The initial commit contains only approved docs, ignore rules, and existing scaffold placeholders.
-- `main` is established as primary; subsequent work is branch/PR based.
+Shared rules, documentation, agent handoffs, branch/PR workflow with `main`
+as the permanent base.
 
 ### M1 — Rust core and unified project model
 
-**Status:** Complete (prototype implemented and tested; deterministic calculations not yet implemented)
+**Status:** Complete
 
-**Scope:** Define and implement the initial project model, stable UUIDs, documented SI units, and deterministic core boundaries.
+Project model, stable UUIDs, SI units, typed Command Bus with
+validation-before-mutation. No AI component owns authoritative state.
 
-**Acceptance criteria:**
+### M2 — Command Bus history (Undo/Redo)
 
-- Core model types have documented invariants and unit conventions.
-- Element identifiers are stable UUIDs.
-- Unit tests cover implemented model invariants and serialization boundaries.
-- No AI component owns authoritative model or calculation state.
+**Status:** Complete (design SA-005, implemented SA-006)
 
-### M2 — Command Bus and Undo/Redo
-
-**Status:** Complete (design SA-005; `CommandHistory` implemented and tested in SA-006)
-
-**Scope:** History and undo/redo on the existing typed Command Bus (typed commands, validation, and deterministic application were delivered in M1).
-
-**Acceptance criteria:**
-
-- The same command schema and validation path serves UI and agent callers.
-- Invalid commands produce explicit validation failures without mutating the project.
-- Tests demonstrate deterministic command application and undo/redo for the implemented command set.
+Snapshot history semantics: invalid/no-op commands add no entry and preserve
+redo; state changes clear redo; exact UUID/order restoration.
 
 ### M3 — Multi-jurisdiction engineering calculations
 
-**Status:** In Progress (framework documented in SA-011; no calculation implemented)
+**Status:** In Progress — framework complete, **no calculation implemented**
 
-**Scope:** Egyptian, American, Saudi, British, and international/global codes across all disciplines (structural/civil, electrical, mechanical/MEP, architecture), in parallel. Each jurisdiction/discipline slice is implemented only after its authoritative source, applicability, and verification approach are established through the source dossier gate in `docs/engineering/README.md`. Results are stamped with jurisdiction and edition; no silent cross-code equivalence; the international layer is reference, national codes are authority.
+Five jurisdiction dossiers (Egyptian, American, Saudi, British,
+international/global; SA-011) and the calculation provenance registry with
+`NotImplemented` gate (SA-012). All disciplines in parallel. Each slice is
+implemented only after its source dossier gate passes: lawfully held source,
+verified edition, applicability limits, reference cases with reproduction
+rights, and a named reviewing engineer. Results are stamped jurisdiction +
+document + edition (+ nation/state/annex where applicable); no silent
+cross-code equivalence; international is reference, national codes are
+authority. Public repo carries metadata/citations and our own implementation
+only — never normative text, tables, or figures.
 
-**Acceptance criteria (per slice):**
+**Acceptance (per slice):** documented source/applicability and reviewer;
+independent reference cases in automated tests; results carry inputs, units,
+provenance, engine/version, validation status, formula/clause where
+applicable; unsupported cases return `NotImplemented`; zero LLM math.
 
-- The selected clause/source and applicability limits are documented and reviewed, with a lawfully held source and named reviewing engineer.
-- The implementation has independent reference cases and automated tests.
-- Results include jurisdiction, edition, inputs, units, provenance, engine/version, and validation status, plus formula/code reference where applicable.
-- Unsupported cases return `NotImplemented`; no AI-generated equation substitutes for missing implementation.
+### M4 — BIM model, manual editor, 3D, shell, exchange
 
-### M4 — BIM model, manual 2D editor, and 3D view
+**Status:** In Progress — the Revit-class product track
 
-**Status:** In Progress (live manual slice SA-013: create project, add elements, undo/redo via WASM core; BIM model and 2D/3D editing not yet implemented)
+Delivered and published: BIM core model v1 (SA-015: levels, grids, walls,
+floors, columns, beams, hosted openings, types, parameters, quantities);
+2D plan editor with snapping (SA-017); Three.js 3D, localStorage save,
+`.sanad.json` export/import, English base + Arabic RTL (SA-018); full ribbon
+shell with every discipline tab, Project Browser, Properties, view tabs,
+status bar — planned tools disabled with milestone, no fake buttons
+(SA-019); drag/move/copy/change-type editing and responsive narrow-screen
+drawers, project creation inside File (SA-020); associative dimensions,
+datum editing, ViewCube, command bar, dark mode, 20 languages (SA-021,
+PR #19); IFC4 Reference View export via own Rust STEP writer (SA-022,
+PR #20).
 
-**Scope:** The Revit-class BIM product track. SA-015 delivers BIM core model v1 in `sanad-core`: levels, grids, walls, floors, columns, beams, hosted openings (doors/windows), element types, instance/type parameters, and quantity take-off — all through the typed Command Bus with undo/redo. Then a 2D plan editor (draw/edit walls and openings on a level, snap to grids, dimensions) and a Three.js 3D view rendering core geometry. Geometry follows the own parametric prism kernel proposed in ADR-0007.
+Implemented on branch, awaiting merge + live verification: wall joins and
+rooms with core-computed area/perimeter/volume and tags, professional design
+pass (shaded ViewCube with compass, compact 3D plinth, studio backdrop),
+floating command bar, prominent Level tool with typical-floor duplication,
+units settings, six themes, real-time render settings + PNG export
+(SA-023, 140 Rust tests); professional "Arc Node" logo (SA-024).
 
-**Acceptance criteria:**
+Next in M4: stairs/ramps/roofs/ceilings; families/type-editor depth and
+library; schedules; sheets and print/PDF; elevations/sections; constraints;
+multi-select, rotate/mirror/trim/align; text/tags/annotation depth;
+discipline element kinds (electrical, mechanical, plumbing, civil,
+infrastructure) so those ribbon tabs become live tools on the same model;
+clash/coordination views across disciplines.
 
-- A user can model a small building manually (levels, grids, walls, floors, columns, beams, hosted openings) without AI.
-- UI edits dispatch validated commands and show validation outcomes; quantities derive deterministically from the model.
-- Browser-level checks cover the implemented editing path; 3D view reflects core state only.
+**Acceptance:** a user models a small building manually without AI; every UI
+edit dispatches a validated core command; quantities/areas derive
+deterministically from the model; 3D reflects core state only; browser checks
+(including narrow Android) cover the editing path.
 
-### M5 — Project persistence and backend
+### M5 — Persistence, backend, collaboration
+
+**Status:** Planned (hosting/cost = owner decision)
+
+Rust backend + PostgreSQL (PostGIS candidate), accounts, tenant/project
+isolation, server-side re-validation of every command (ADR-0006), cloud
+save replacing per-browser storage, and real-time multi-engineer
+collaboration on the one model. Docker expected here (Compose first, ADR +
+owner cost approval); Kubernetes only if scale/HA justifies it.
+
+**Acceptance:** documented schema/migrations; tests prove tenant/project
+scoping and reject unauthorized access; recovery exercised.
+
+### M6 — AI bar and orchestration
+
+**Status:** Planned (provider verification first)
+
+A visible **AI bar** in the shell: natural-language requests become proposed
+typed commands; the core dry-runs them; the engineer reviews the diff and
+quantity impact and approves or rejects; only approved commands execute.
+Python/FastAPI orchestration behind a provider-independent adapter; provider
+candidates include **Gemini** and free/open-source models — exact name, API,
+availability, license, cost and data terms verified before adoption. Zero
+LLM math; AI proposals are never engineering approval. Until then the command
+bar runs typed tool commands only — no fake AI.
+
+**Acceptance:** verified provider integration; proposals use the identical
+validation path as the UI; consequential changes require human approval;
+engineering math stays in deterministic core/specialist adapters.
+
+### M7 — SEVC (Sanad Design History)
+
+**Status:** Concept approved; design then implementation
+
+Git-like versioning reimagined for architectural/engineering projects:
+central project source of truth, a saved version for every meaningful edit,
+**authorship preserved per engineer** (each contributor's work and rights
+remain attributable), design branches per discipline or option, checkpoints,
+semantic engineering diffs (elements/parameters/quantities, not text lines),
+reviewed merges with explainable conflicts, dependency analysis, and restore
+of any previous version. SEVC versions projects inside Sanad Arc; Git/GitHub
+version this source code — the two are never conflated in product copy.
+
+**Acceptance:** storage/diff/merge/conflict/audit model approved in ADRs
+before implementation; tests demonstrate history, authorship, branching and
+restoration; conflict outcomes are explainable and human-reviewed.
+
+### M8 — Desktop application
+
+**Status:** Planned (structure can start once the editor stabilises)
+
+Tauri 2 wraps the **same** web app and Rust core — no second product to
+maintain — adding offline work, local files and native performance on
+Windows/macOS/Linux. Signed installers/auto-update need owner
+accounts/certificates and cost approval.
+
+**Acceptance:** desktop uses the shared command path; supported OSes and
+packaging verified per platform.
+
+### M9 — Discipline analytical depth
 
 **Status:** Planned
 
-**Scope:** Project persistence (saved BIM models, replacing the in-memory-only label), Rust backend services where appropriate, PostgreSQL direction, and explicit tenant/project authorization. The server re-validates every command; WASM remains local preview/offline drafting (ADR-0006).
+Structural analytical model and rebar, loads, electrical circuits/panels/
+cable sizing workflows, mechanical duct/pipe systems, plumbing networks,
+civil roads/terrain/utilities — each as live element kinds + verified
+workflows on the shared model, feeding M3 calculations through their gates.
 
-**Acceptance criteria:**
-
-- Persistence behavior and schema decisions are documented before implementation.
-- Automated tests demonstrate tenant/project scoping and reject unauthorized access.
-- Migration and recovery behavior is documented and exercised for the implemented schema.
-
-### M6 — AI orchestration
-
-**Status:** Planned
-
-**Scope:** Python/FastAPI orchestration with provider adapter and AI command proposals: the model proposes typed BIM commands, the core dry-runs them against a copy of the model, the user sees the diff/quantities impact and approves or rejects, and only approved commands enter the Command Bus. Zero LLM math; proposals are never engineering approval.
-
-**Acceptance criteria:**
-
-- The selected model/provider integration has verified name, API, availability, license, and operational requirements.
-- AI proposals use the same typed command validation as the UI.
-- Consequential changes require human approval.
-- Engineering math remains in deterministic core or an explicitly integrated specialist solver.
-
-### M7 — SEVC design and implementation
-
-**Status:** Planned
-
-**Scope:** Detailed design followed by incremental engineering history, branches, semantic diffs, merge requests, conflict review, and restoration.
-
-**Acceptance criteria:**
-
-- Storage, semantic diff, merge, conflict policy, and audit model are approved in ADRs before implementation.
-- Tests demonstrate history and restoration for the implemented model.
-- Conflict outcomes are explainable and human-reviewed where required.
-- Product documentation distinguishes SEVC from Git/GitHub.
-
-### M8 — Desktop and 3D foundations
-
-**Status:** Planned
-
-**Scope:** Tauri 2 packaging and Three.js visualization after stable project/command interfaces exist.
-
-**Acceptance criteria:**
-
-- Desktop application uses the shared web/core command path.
-- Supported operating systems and packaging are explicitly verified.
-- 3D views represent persisted project state and do not bypass command validation for edits.
-
-### M9 — Collaboration and multi-discipline expansion
-
-**Status:** Planned
-
-**Scope:** Collaboration workflows and incremental discipline coverage.
-
-**Acceptance criteria:**
-
-- Collaboration authorization and conflict behavior have tested acceptance cases.
-- Each added discipline has documented model boundaries and verified workflows.
-- No discipline capability is marked complete without implementation and verification evidence.
+**Acceptance:** each discipline has documented model boundaries and verified
+workflows; nothing is marked complete without implementation + evidence.
 
 ### M10 — Interoperability and advanced simulation
 
-**Status:** Planned
+**Status:** In Progress (IFC4 export delivered SA-022/SA-023)
 
-**Scope:** IFC interoperability first (ADR-0007): own IFC4 Reference View STEP export subset in `crates/sanad-ifc`, then web-ifc-based import mapping with preserved GlobalIds and an unmapped-entity report; IfcOpenShell only server-side and LGPL-isolated if needed. Then evaluated external geometry/CAD/simulation adapters.
+IFC-first (ADR-0007): export done for the supported subset (structural tests;
+IfcOpenShell/Revit validation still owed before claiming interoperability);
+then IFC import (web-ifc in browser) mapping a supported subset through the
+Command Bus with preserved GlobalIds and an explicit unmapped-entity report —
+never silent data loss; IfcOpenShell only server-side, LGPL-isolated, if
+needed. Then BCF/IDS, IFC4.3 infrastructure entities, and evaluated
+geometry/simulation adapters (OCCT behind a GeometryBackend only for
+freeform/NURBS need; path-traced rendering).
 
-**Acceptance criteria:**
+**Acceptance:** each format/solver has a documented adapter, version, units,
+provenance and validation boundary; round-trip tested for supported subsets.
 
-- Each format/solver has a documented adapter, version, units, provenance, and validation boundary.
-- Round-trip or exchange behavior is tested for supported subsets.
-- Candidate technologies remain Proposed until evaluated and accepted through ADRs.
+## Blocked / owner-gated items
+
+- **SA-008 PR CI:** workflow file ready locally; pushing it needs the GitHub
+  App **workflows write permission** from the owner. Until then PRs have no
+  CI checks, WASM ships via interim base64 packaging, and bundle size stays
+  larger than necessary.
+- **M3 calculation slices:** lawful sources + named reviewing engineer per
+  slice (owner decision).
+- **M5 hosting, M6 provider, M8 signing:** cost/account decisions are the
+  owner's.
 
 ## Status policy
 
-`Planned` means not started. `In Progress` means work exists but acceptance criteria are incomplete. `Blocked` requires a recorded dependency or decision. `Complete` requires evidence for all listed acceptance criteria. Architectural readiness, implementation, and verification are reported separately.
+`Planned` = not started. `In Progress` = work exists, acceptance incomplete.
+`Blocked` = recorded dependency/decision. `Complete` = evidence for all
+acceptance criteria. Designed, implemented, tested and published are reported
+separately; test counts and SHAs are cited from actual runs, never assumed.
