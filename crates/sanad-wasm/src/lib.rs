@@ -1,23 +1,186 @@
-//! SA-010 spike: minimal JSON envelope over `sanad_core::history::CommandHistory`.
-//! Not a versioned contract yet; proves the core compiles and runs as WASM.
+//! Contract v1 (ADR-0006) JSON envelope over `sanad_core::history::CommandHistory`.
+//!
+//! Request:  `{ "contract_version": 1, "op": "execute"|"undo"|"redo"|"state",
+//!              "command": { "type": "CreateProject"|"AddElement", ... } }`
+//! Response: `{ "contract_version": 1, "status": "ok"|"invalid"|"malformed"|
+//!              "unsupported_version", "message"?, "revision", "state",
+//!              "can_undo", "can_redo" }`
+//! State always comes from the core; the UI never reconstructs it.
 
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
-use serde::Serialize;
+use sanad_core::model::ElementId;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 
+pub const CONTRACT_VERSION: u32 = 1;
+
+#[derive(Deserialize)]
+struct Request {
+    contract_version: u32,
+    op: String,
+    command: Option<CommandDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum CommandDto {
+    CreateProject {
+        id: Uuid,
+        name: String,
+    },
+    AddElement {
+        id: Uuid,
+        project_id: Uuid,
+        name: String,
+    },
+}
+
+impl From<CommandDto> for Command {
+    fn from(dto: CommandDto) -> Self {
+        match dto {
+            CommandDto::CreateProject { id, name } => Command::CreateProject { id, name },
+            CommandDto::AddElement {
+                id,
+                project_id,
+                name,
+            } => Command::AddElement {
+                id: ElementId::new(id),
+                project_id,
+                name,
+            },
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct Envelope {
-    ok: bool,
-    error: Option<String>,
-    state: serde_json::Value,
+struct ElementDto {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
+struct StateDto {
+    initialized: bool,
+    id: Option<String>,
+    name: String,
+    elements: Vec<ElementDto>,
+}
+
+#[derive(Serialize)]
+struct Response {
+    contract_version: u32,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    revision: u64,
+    state: StateDto,
     can_undo: bool,
     can_redo: bool,
 }
 
+/// Transport-independent session logic; natively testable.
+pub struct SessionCore {
+    history: CommandHistory,
+    revision: u64,
+}
+
+impl Default for SessionCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionCore {
+    pub fn new() -> Self {
+        SessionCore {
+            history: CommandHistory::new(),
+            revision: 0,
+        }
+    }
+
+    pub fn handle(&mut self, request_json: &str) -> String {
+        let request: Request = match serde_json::from_str(request_json) {
+            Ok(r) => r,
+            Err(e) => return self.respond("malformed", Some(format!("malformed request: {e}"))),
+        };
+        if request.contract_version != CONTRACT_VERSION {
+            return self.respond(
+                "unsupported_version",
+                Some(format!(
+                    "unsupported contract_version {}; this core speaks {}",
+                    request.contract_version, CONTRACT_VERSION
+                )),
+            );
+        }
+        match request.op.as_str() {
+            "execute" => match request.command {
+                Some(dto) => {
+                    let before = self.history.project().clone();
+                    match self.history.execute(&Command::from(dto)) {
+                        ValidationResult::Ok => {
+                            if *self.history.project() != before {
+                                self.revision += 1;
+                            }
+                            self.respond("ok", None)
+                        }
+                        ValidationResult::Invalid(message) => {
+                            self.respond("invalid", Some(message))
+                        }
+                    }
+                }
+                None => self.respond("malformed", Some("execute requires a command".into())),
+            },
+            "undo" => {
+                if self.history.undo() {
+                    self.revision += 1;
+                }
+                self.respond("ok", None)
+            }
+            "redo" => {
+                if self.history.redo() {
+                    self.revision += 1;
+                }
+                self.respond("ok", None)
+            }
+            "state" => self.respond("ok", None),
+            other => self.respond("malformed", Some(format!("unknown op: {other}"))),
+        }
+    }
+
+    fn respond(&self, status: &'static str, message: Option<String>) -> String {
+        let project = self.history.project();
+        let response = Response {
+            contract_version: CONTRACT_VERSION,
+            status,
+            message,
+            revision: self.revision,
+            state: StateDto {
+                initialized: project.is_initialized(),
+                id: project.is_initialized().then(|| project.id().to_string()),
+                name: project.name().to_string(),
+                elements: project
+                    .elements()
+                    .iter()
+                    .map(|e| ElementDto {
+                        id: e.id().value().to_string(),
+                        name: e.name().to_string(),
+                    })
+                    .collect(),
+            },
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+        };
+        serde_json::to_string(&response).unwrap_or_else(|_| {
+            "{\"contract_version\":1,\"status\":\"malformed\",\"message\":\"serialization failed\",\"revision\":0,\"state\":{\"initialized\":false,\"id\":null,\"name\":\"\",\"elements\":[]},\"can_undo\":false,\"can_redo\":false}".into()
+        })
+    }
+}
+
 #[wasm_bindgen]
 pub struct SanadSession {
-    history: CommandHistory,
+    core: SessionCore,
 }
 
 #[wasm_bindgen]
@@ -25,46 +188,74 @@ impl SanadSession {
     #[wasm_bindgen(constructor)]
     pub fn new() -> SanadSession {
         SanadSession {
-            history: CommandHistory::new(),
+            core: SessionCore::new(),
         }
     }
 
-    /// Execute one JSON-encoded `Command`; returns the JSON envelope.
-    pub fn execute(&mut self, command_json: &str) -> String {
-        match serde_json::from_str::<Command>(command_json) {
-            Ok(command) => match self.history.execute(&command) {
-                ValidationResult::Ok => self.envelope(true, None),
-                ValidationResult::Invalid(message) => self.envelope(false, Some(message)),
-            },
-            Err(e) => self.envelope(false, Some(format!("invalid command JSON: {e}"))),
-        }
-    }
-
-    pub fn undo(&mut self) -> String {
-        let changed = self.history.undo();
-        self.envelope(changed, None)
-    }
-
-    pub fn redo(&mut self) -> String {
-        let changed = self.history.redo();
-        self.envelope(changed, None)
-    }
-
-    pub fn state(&self) -> String {
-        self.envelope(true, None)
+    /// Handle one contract-v1 JSON request; returns the JSON response envelope.
+    pub fn handle(&mut self, request_json: &str) -> String {
+        self.core.handle(request_json)
     }
 }
 
-impl SanadSession {
-    fn envelope(&self, ok: bool, error: Option<String>) -> String {
-        let envelope = Envelope {
-            ok,
-            error,
-            state: serde_json::to_value(self.history.project()).unwrap_or(serde_json::Value::Null),
-            can_undo: self.history.can_undo(),
-            can_redo: self.history.can_redo(),
-        };
-        serde_json::to_string(&envelope)
-            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialization failed\"}".into())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> serde_json::Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn create_add_invalid_undo_redo_flow() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let eid = "22222222-2222-4222-8222-222222222222";
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"CreateProject","id":"{pid}","name":"مشروع"}}}}"#
+        )));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 1);
+        assert_eq!(r["state"]["initialized"], true);
+        assert_eq!(r["state"]["id"], pid);
+
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"AddElement","id":"{eid}","project_id":"{pid}","name":"عمود"}}}}"#
+        )));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 2);
+        assert_eq!(r["state"]["elements"][0]["name"], "عمود");
+        assert_eq!(r["can_undo"], true);
+
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"AddElement","id":"33333333-3333-4333-8333-333333333333","project_id":"{pid}","name":"  "}}}}"#
+        )));
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["revision"], 2);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"undo"}"#));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["revision"], 3);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
+        assert_eq!(r["can_redo"], true);
+
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"redo"}"#));
+        assert_eq!(r["revision"], 4);
+        assert_eq!(r["state"]["elements"][0]["id"], eid);
+    }
+
+    #[test]
+    fn malformed_and_unsupported_version() {
+        let mut s = SessionCore::new();
+        assert_eq!(parse(&s.handle("not json"))["status"], "malformed");
+        assert_eq!(
+            parse(&s.handle(r#"{"contract_version":99,"op":"state"}"#))["status"],
+            "unsupported_version"
+        );
+        assert_eq!(
+            parse(&s.handle(r#"{"contract_version":1,"op":"bogus"}"#))["status"],
+            "malformed"
+        );
     }
 }
