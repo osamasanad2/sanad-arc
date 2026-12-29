@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -8,6 +8,8 @@ use crate::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
     ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
+use crate::components::catalog_entry;
+use crate::flow::{evaluate as evaluate_flow, FlowGeometry, FlowGraph};
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
@@ -277,6 +279,110 @@ pub enum Command {
         id: TypeId,
         kind: TypeKind,
     },
+    /// Bake a Sanad Flow graph into real BIM elements (SA-037): the
+    /// core evaluates the graph, then creates every terminal geometry
+    /// item as a wall/component element in ONE command (one
+    /// history/SEVC batch, candidate-validated, idempotent replay).
+    /// Caller supplies one new UUID per generated element, the base
+    /// level, the wall type, and a component-key → type map (types
+    /// are created by the caller through CreateType first, exactly
+    /// like manual placement).
+    BakeFlow {
+        graph: FlowGraph,
+        ids: Vec<ElementId>,
+        level: LevelId,
+        wall_type: Option<TypeId>,
+        component_types: BTreeMap<String, TypeId>,
+        name_prefix: String,
+    },
+}
+
+/// Build every element a `BakeFlow` command would add, or the stable
+/// error that rejects the batch untouched.
+fn baked_flow_elements(
+    project: &Project,
+    graph: &FlowGraph,
+    ids: &[ElementId],
+    level: LevelId,
+    wall_type: Option<TypeId>,
+    component_types: &BTreeMap<String, TypeId>,
+    name_prefix: &str,
+) -> Result<Vec<Element>, String> {
+    if !project.is_initialized() {
+        return Err("project.not_initialized: project not initialized".into());
+    }
+    if project.level(level).is_none() {
+        return Err("flow.unknown_level: bake level does not exist".into());
+    }
+    let evaluation = evaluate_flow(graph)?;
+    if evaluation.geometry.is_empty() {
+        return Err("flow.empty: graph generates no geometry to bake".into());
+    }
+    if ids.len() != evaluation.geometry.len() {
+        return Err(format!(
+            "flow.id_count: expected {} new ids, got {}",
+            evaluation.geometry.len(),
+            ids.len()
+        ));
+    }
+    let prefix = if name_prefix.trim().is_empty() {
+        "Flow"
+    } else {
+        name_prefix.trim()
+    };
+    let mut built = Vec::with_capacity(ids.len());
+    for (index, (id, geometry)) in ids.iter().zip(&evaluation.geometry).enumerate() {
+        let mut parameters = Parameters::new();
+        parameters.insert(
+            "source".to_string(),
+            ParameterValue::Text("sanad-flow".to_string()),
+        );
+        let (name, kind) = match geometry {
+            FlowGeometry::Wall { start, end, height } => {
+                let type_id = wall_type.ok_or_else(|| {
+                    "flow.missing_wall_type: graph generates walls but no wall type was supplied"
+                        .to_string()
+                })?;
+                (
+                    format!("{prefix} Wall {}", index + 1),
+                    ElementKind::Wall {
+                        type_id,
+                        start: *start,
+                        end: *end,
+                        base_level: level,
+                        top_level: None,
+                        unconnected_height: Some(Quantity::try_new(*height)?),
+                    },
+                )
+            }
+            FlowGeometry::Component {
+                component,
+                position,
+                rotation,
+            } => {
+                let type_id = component_types.get(component).copied().ok_or_else(|| {
+                    format!(
+                        "flow.missing_component_type: no type supplied for component '{component}'"
+                    )
+                })?;
+                let entry = catalog_entry(component).ok_or_else(|| {
+                    format!("flow.unknown_component: '{component}' is not in the catalog")
+                })?;
+                (
+                    format!("{prefix} {} {}", entry.name, index + 1),
+                    ElementKind::Component {
+                        type_id,
+                        level,
+                        position: *position,
+                        rotation: Quantity::try_new(*rotation)?,
+                        elevation_offset: Quantity::try_new(entry.elevation_offset_m)?,
+                    },
+                )
+            }
+        };
+        built.push(Element::with_kind(*id, name, kind, parameters));
+    }
+    Ok(built)
 }
 
 fn invalid(message: String) -> ValidationResult {
@@ -2068,6 +2174,52 @@ impl Command {
                     }
                 })
             }
+            Command::BakeFlow {
+                graph,
+                ids,
+                level,
+                wall_type,
+                component_types,
+                name_prefix,
+            } => {
+                let built = match baked_flow_elements(
+                    project,
+                    graph,
+                    ids,
+                    *level,
+                    *wall_type,
+                    component_types,
+                    name_prefix,
+                ) {
+                    Ok(built) => built,
+                    Err(message) => return invalid(message),
+                };
+                // Idempotent replay, same contract as CopyElementsToLevel.
+                let present = built
+                    .iter()
+                    .filter(|el| project.elements().iter().any(|e| e.id() == el.id()))
+                    .count();
+                if present == built.len() {
+                    let identical = built
+                        .iter()
+                        .all(|el| project.elements().iter().any(|e| e == el));
+                    return if identical {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: bake ids already exist with different data".into())
+                    };
+                }
+                if present > 0 {
+                    return invalid(
+                        "id.duplicate: some bake ids already exist; batch not applied".into(),
+                    );
+                }
+                validate_candidate(project, |c| {
+                    for element in built {
+                        c.add_element(element);
+                    }
+                })
+            }
             Command::UpdateTypeKind { id, kind } => {
                 if !project.is_initialized() {
                     return invalid("project.not_initialized: project not initialized".into());
@@ -2549,6 +2701,35 @@ impl CommandBus {
                     )
                     .expect("validation guaranteed the transform builds");
                     project.replace_element_kind(*id, kind);
+                }
+                ValidationResult::Ok
+            }
+            Command::BakeFlow {
+                graph,
+                ids,
+                level,
+                wall_type,
+                component_types,
+                name_prefix,
+            } => {
+                if ids
+                    .iter()
+                    .all(|id| project.elements().iter().any(|e| e.id() == *id))
+                {
+                    return ValidationResult::Ok;
+                }
+                let built = baked_flow_elements(
+                    project,
+                    graph,
+                    ids,
+                    *level,
+                    *wall_type,
+                    component_types,
+                    name_prefix,
+                )
+                .expect("validation guaranteed the bake builds");
+                for element in built {
+                    project.add_element(element);
                 }
                 ValidationResult::Ok
             }

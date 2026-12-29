@@ -1,0 +1,475 @@
+//! SA-037 sheets v1: core-projected plan/elevation/section views and
+//! schedule tables for drawing sheets (title block + print/PDF live
+//! in the web shell; every number and outline here is core-derived).
+//!
+//! Projections reuse the clash module's prism solids, so a sheet, a
+//! clash report and the quantities all read the same geometry:
+//! - Plan: footprints of elements whose solid intersects the level's
+//!   storey band [level, next level) (top level: [level, level+3)).
+//! - Elevation: (u, z) silhouettes looking along ±x/±y, far-to-near
+//!   painter order so nearer elements draw last.
+//! - Section: silhouettes of solids the cut plane actually crosses,
+//!   flagged `cut` so the sheet can hatch/bold them; elements beyond
+//!   the plane (in view direction) are included uncut.
+//!
+//! Schedules are plain tables of core values (lengths/areas/volumes
+//! from the model + takeoff), formatted to 2 dp in the core so the
+//! printed sheet and any future export agree digit for digit.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::bim::{ElementKind, LevelId, TypeKind};
+use crate::clash::{discipline_of, project_solids, Solid};
+use crate::model::Project;
+use crate::quantities::{element_quantities, Measure};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "view", rename_all = "snake_case")]
+pub enum SheetView {
+    Plan {
+        level: Uuid,
+    },
+    /// direction: "south" (look +y, u=x), "north" (look −y, u=−x),
+    /// "east" (look −x, u=y), "west" (look +x, u=−y).
+    Elevation {
+        direction: String,
+    },
+    /// axis "x": vertical plane x=position, looking +x (u=y);
+    /// axis "y": plane y=position, looking +y (u=x).
+    Section {
+        axis: String,
+        position: f64,
+    },
+}
+
+/// One projected outline on a sheet. For plan, `polygon` is the plan
+/// footprint and u/z fields are its bounding box; for elevation and
+/// section, `polygon` is the (u, z) silhouette rectangle.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SheetShape {
+    pub element_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub discipline: String,
+    pub polygon: Vec<(f64, f64)>,
+    /// True when a section plane cuts this solid.
+    pub cut: bool,
+    /// Painter depth (larger = nearer the viewer, draw later).
+    pub depth: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SheetProjection {
+    pub shapes: Vec<SheetShape>,
+    /// Level datum lines for elevation/section (name, elevation).
+    pub levels: Vec<(String, f64)>,
+    /// Grid datum positions along u for elevation/section
+    /// (name, u), and along both axes for plan is left to the shell.
+    pub grids: Vec<(String, f64)>,
+    pub bounds: [f64; 4], // min_u, min_v, max_u, max_v
+}
+
+fn shape(solid: &Solid, polygon: Vec<(f64, f64)>, cut: bool, depth: f64) -> SheetShape {
+    SheetShape {
+        element_id: solid.element_id.value(),
+        name: solid.name.clone(),
+        kind: solid.kind.to_string(),
+        discipline: solid.discipline.to_string(),
+        polygon,
+        cut,
+        depth,
+    }
+}
+
+fn bounds_of(shapes: &[SheetShape]) -> [f64; 4] {
+    let (mut min_u, mut min_v, mut max_u, mut max_v) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for s in shapes {
+        for (u, v) in &s.polygon {
+            min_u = min_u.min(*u);
+            min_v = min_v.min(*v);
+            max_u = max_u.max(*u);
+            max_v = max_v.max(*v);
+        }
+    }
+    if shapes.is_empty() {
+        [0.0, 0.0, 10.0, 10.0]
+    } else {
+        [min_u, min_v, max_u, max_v]
+    }
+}
+
+/// Project the model for a sheet viewport.
+pub fn sheet_projection(project: &Project, view: &SheetView) -> Result<SheetProjection, String> {
+    let solids = project_solids(project);
+    let levels: Vec<(String, f64)> = project
+        .levels()
+        .iter()
+        .map(|l| (l.name.clone(), l.elevation.value()))
+        .collect();
+    match view {
+        SheetView::Plan { level } => {
+            let level = project
+                .level(LevelId::new(*level))
+                .ok_or_else(|| "sheet.unknown_level: level does not exist".to_string())?;
+            let base = level.elevation.value();
+            let top = project
+                .levels()
+                .iter()
+                .map(|l| l.elevation.value())
+                .filter(|z| *z > base + 1e-9)
+                .fold(f64::INFINITY, f64::min);
+            let top = if top.is_finite() { top } else { base + 3.0 };
+            // Storey band: solid must rise above the level plane and
+            // start below the next level (floors sit just under it).
+            let shapes: Vec<SheetShape> = solids
+                .iter()
+                .filter(|s| s.z_max > base + 1e-9 && s.z_min < top - 1e-9)
+                .map(|s| shape(s, s.footprint.clone(), false, s.z_min))
+                .collect();
+            let bounds = bounds_of(&shapes);
+            Ok(SheetProjection {
+                shapes,
+                levels,
+                grids: Vec::new(),
+                bounds,
+            })
+        }
+        SheetView::Elevation { direction } => {
+            // (u axis index, u sign, depth sign): depth larger = nearer.
+            let (u_is_x, u_sign, depth_sign) = match direction.as_str() {
+                "south" => (true, 1.0, -1.0), // viewer at −y looking +y
+                "north" => (true, -1.0, 1.0),
+                "east" => (false, 1.0, 1.0), // viewer at +x looking −x
+                "west" => (false, -1.0, -1.0),
+                other => {
+                    return Err(format!(
+                        "sheet.invalid_direction: '{other}' (south|north|east|west)"
+                    ))
+                }
+            };
+            let mut shapes: Vec<SheetShape> = solids
+                .iter()
+                .map(|s| {
+                    let us: Vec<f64> = s
+                        .footprint
+                        .iter()
+                        .map(|p| u_sign * if u_is_x { p.0 } else { p.1 })
+                        .collect();
+                    let depths: Vec<f64> = s
+                        .footprint
+                        .iter()
+                        .map(|p| depth_sign * if u_is_x { p.1 } else { p.0 })
+                        .collect();
+                    let (u0, u1) = (
+                        us.iter().fold(f64::MAX, |a, b| a.min(*b)),
+                        us.iter().fold(f64::MIN, |a, b| a.max(*b)),
+                    );
+                    let depth = depths.iter().fold(f64::MIN, |a, b| a.max(*b));
+                    shape(
+                        s,
+                        vec![(u0, s.z_min), (u1, s.z_min), (u1, s.z_max), (u0, s.z_max)],
+                        false,
+                        depth,
+                    )
+                })
+                .collect();
+            shapes.sort_by(|a, b| {
+                a.depth
+                    .partial_cmp(&b.depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let grids = grid_positions(project, u_is_x, u_sign);
+            let bounds = bounds_of(&shapes);
+            Ok(SheetProjection {
+                shapes,
+                levels,
+                grids,
+                bounds,
+            })
+        }
+        SheetView::Section { axis, position } => {
+            if !position.is_finite() {
+                return Err("sheet.invalid_section: position must be finite".into());
+            }
+            let cut_is_x = match axis.as_str() {
+                "x" => true,
+                "y" => false,
+                other => return Err(format!("sheet.invalid_section: axis '{other}' (x|y)")),
+            };
+            let mut shapes = Vec::new();
+            for s in &solids {
+                let cuts: Vec<f64> = s
+                    .footprint
+                    .iter()
+                    .map(|p| if cut_is_x { p.0 } else { p.1 })
+                    .collect();
+                let (c0, c1) = (
+                    cuts.iter().fold(f64::MAX, |a, b| a.min(*b)),
+                    cuts.iter().fold(f64::MIN, |a, b| a.max(*b)),
+                );
+                // Looking in +axis direction: keep solids at or beyond
+                // the plane; crossed solids are cut.
+                if c1 < *position - 1e-9 {
+                    continue;
+                }
+                let cut = c0 <= *position && *position <= c1;
+                let us: Vec<f64> = s
+                    .footprint
+                    .iter()
+                    .map(|p| if cut_is_x { p.1 } else { p.0 })
+                    .collect();
+                let (u0, u1) = (
+                    us.iter().fold(f64::MAX, |a, b| a.min(*b)),
+                    us.iter().fold(f64::MIN, |a, b| a.max(*b)),
+                );
+                shapes.push(shape(
+                    s,
+                    vec![(u0, s.z_min), (u1, s.z_min), (u1, s.z_max), (u0, s.z_max)],
+                    cut,
+                    if cut { 1e6 } else { -c0 },
+                ));
+            }
+            shapes.sort_by(|a, b| {
+                a.depth
+                    .partial_cmp(&b.depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let grids = grid_positions(project, !cut_is_x, 1.0);
+            let bounds = bounds_of(&shapes);
+            Ok(SheetProjection {
+                shapes,
+                levels,
+                grids,
+                bounds,
+            })
+        }
+    }
+}
+
+fn grid_positions(project: &Project, u_is_x: bool, u_sign: f64) -> Vec<(String, f64)> {
+    use crate::bim::GridAxis;
+    project
+        .grids()
+        .iter()
+        .filter_map(|g| match (u_is_x, &g.axis) {
+            (true, GridAxis::Vertical { x }) => Some((g.name.clone(), u_sign * x.value())),
+            (false, GridAxis::Horizontal { y }) => Some((g.name.clone(), u_sign * y.value())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScheduleTable {
+    pub title: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn fmt(value: f64) -> String {
+    format!("{value:.2}")
+}
+
+fn quantity(project: &Project, element_id: crate::model::ElementId, measure: Measure) -> f64 {
+    element_quantities(project, element_id)
+        .iter()
+        .filter(|q| q.measure == measure)
+        .map(|q| q.value)
+        .sum()
+}
+
+fn type_name(project: &Project, element: &crate::model::Element) -> String {
+    element
+        .kind()
+        .type_id()
+        .and_then(|id| project.type_by_id(id))
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| "—".into())
+}
+
+/// Schedule categories: "walls" | "openings" | "components" |
+/// "rooms" | "elements" (every placed element with discipline).
+pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, String> {
+    let table = |title: &str, columns: &[&str], rows: Vec<Vec<String>>| ScheduleTable {
+        title: title.to_string(),
+        columns: columns.iter().map(|c| c.to_string()).collect(),
+        rows,
+    };
+    match category {
+        "walls" => {
+            let mut rows = Vec::new();
+            for element in project.elements() {
+                if !matches!(element.kind(), ElementKind::Wall { .. }) {
+                    continue;
+                }
+                let length = project.wall_length(element.id()).unwrap_or(0.0);
+                let height = project.wall_height(element.id()).unwrap_or(0.0);
+                let thickness = match element
+                    .kind()
+                    .type_id()
+                    .and_then(|id| project.type_by_id(id))
+                    .map(|t| &t.kind)
+                {
+                    Some(TypeKind::Wall { thickness, .. }) => thickness.value(),
+                    _ => 0.0,
+                };
+                rows.push(vec![
+                    element.name().to_string(),
+                    type_name(project, element),
+                    fmt(length),
+                    fmt(height),
+                    fmt(thickness),
+                    fmt(quantity(project, element.id(), Measure::Area)),
+                    fmt(quantity(project, element.id(), Measure::Volume)),
+                ]);
+            }
+            Ok(table(
+                "Wall Schedule",
+                &[
+                    "Name",
+                    "Type",
+                    "Length (m)",
+                    "Height (m)",
+                    "Thickness (m)",
+                    "Area (m²)",
+                    "Volume (m³)",
+                ],
+                rows,
+            ))
+        }
+        "openings" => {
+            let mut rows = Vec::new();
+            for element in project.elements() {
+                let (host_wall, offset) = match element.kind() {
+                    ElementKind::Door {
+                        host_wall,
+                        offset_along_wall,
+                        ..
+                    }
+                    | ElementKind::Window {
+                        host_wall,
+                        offset_along_wall,
+                        ..
+                    } => (*host_wall, offset_along_wall.value()),
+                    _ => continue,
+                };
+                let (width, height, sill) = match element
+                    .kind()
+                    .type_id()
+                    .and_then(|id| project.type_by_id(id))
+                    .map(|t| &t.kind)
+                {
+                    Some(TypeKind::Door { width, height }) => (width.value(), height.value(), 0.0),
+                    Some(TypeKind::Window {
+                        width,
+                        height,
+                        sill_height,
+                    }) => (width.value(), height.value(), sill_height.value()),
+                    _ => (0.0, 0.0, 0.0),
+                };
+                rows.push(vec![
+                    element.name().to_string(),
+                    element.kind().tag().to_string(),
+                    type_name(project, element),
+                    fmt(width),
+                    fmt(height),
+                    fmt(sill),
+                    project
+                        .element(host_wall)
+                        .map(|h| h.name().to_string())
+                        .unwrap_or_else(|| "—".into()),
+                    fmt(offset),
+                ]);
+            }
+            Ok(table(
+                "Door & Window Schedule",
+                &[
+                    "Name",
+                    "Kind",
+                    "Type",
+                    "Width (m)",
+                    "Height (m)",
+                    "Sill (m)",
+                    "Host Wall",
+                    "Offset (m)",
+                ],
+                rows,
+            ))
+        }
+        "components" => {
+            // Count by type: the procurement view.
+            let mut counts: Vec<(String, String, usize, f64)> = Vec::new();
+            for computed in project.components_computed() {
+                let element = project.element(computed.element_id);
+                let name = element.map(|e| type_name(project, e)).unwrap_or_default();
+                match counts
+                    .iter_mut()
+                    .find(|(key, _, _, _)| *key == computed.key)
+                {
+                    Some(entry) => {
+                        entry.2 += 1;
+                        entry.3 += computed.volume_m3;
+                    }
+                    None => counts.push((computed.key.clone(), name, 1, computed.volume_m3)),
+                }
+            }
+            counts.sort_by(|a, b| a.0.cmp(&b.0));
+            let rows = counts
+                .into_iter()
+                .map(|(key, name, count, volume)| vec![key, name, count.to_string(), fmt(volume)])
+                .collect();
+            Ok(table(
+                "Sanad Components Schedule",
+                &["Component", "Type", "Count", "Total Volume (m³)"],
+                rows,
+            ))
+        }
+        "rooms" => {
+            let computed = project.rooms_computed();
+            let mut rows = Vec::new();
+            for element in project.elements() {
+                if !matches!(element.kind(), ElementKind::Room { .. }) {
+                    continue;
+                }
+                let room = computed.iter().find(|r| r.element_id == element.id());
+                let cell = |value: Option<f64>| value.map(fmt).unwrap_or_else(|| "—".into());
+                rows.push(vec![
+                    element.name().to_string(),
+                    cell(room.and_then(|r| r.area_m2)),
+                    cell(room.and_then(|r| r.perimeter_m)),
+                    cell(room.and_then(|r| r.volume_m3)),
+                ]);
+            }
+            Ok(table(
+                "Room Schedule",
+                &["Name", "Area (m²)", "Perimeter (m)", "Volume (m³)"],
+                rows,
+            ))
+        }
+        "elements" => {
+            let rows = project
+                .elements()
+                .iter()
+                .filter(|e| !matches!(e.kind(), ElementKind::Generic))
+                .map(|element| {
+                    vec![
+                        element.name().to_string(),
+                        element.kind().tag().to_string(),
+                        discipline_of(project, element).to_string(),
+                        type_name(project, element),
+                        fmt(quantity(project, element.id(), Measure::Volume)),
+                    ]
+                })
+                .collect();
+            Ok(table(
+                "Element Schedule",
+                &["Name", "Kind", "Discipline", "Type", "Volume (m³)"],
+                rows,
+            ))
+        }
+        other => Err(format!(
+            "sheet.unknown_schedule: '{other}' (walls|openings|components|rooms|elements)"
+        )),
+    }
+}

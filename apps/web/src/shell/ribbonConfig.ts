@@ -117,6 +117,17 @@ export const RIBBON: RibbonTab[] = [
     ] },
     modifyPanel,
   ] },
+  { id: 'flowTab', panels: [
+    { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
+    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH')] },
+    { id: 'documentation', tools: [
+      live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
+      live('elevation', 'elevation', 'sheets:elevation'),
+      live('section', 'section', 'sheets:section'),
+      live('scheduleTool', 'schedule', 'sheets:plan'),
+    ] },
+    modifyPanel,
+  ] },
   { id: 'structure', panels: [
     { id: 'structure', tools: [
       live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),
@@ -180,8 +191,10 @@ export const RIBBON: RibbonTab[] = [
   { id: 'view', panels: [
     { id: 'create', tools: [
       live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
-      planned('elevation', 'elevation', 'M4'), planned('section', 'section', 'M4'),
-      planned('schedule', 'schedule', 'M4'), planned('sheet', 'sheet', 'M4'),
+      live('elevation', 'elevation', 'sheets:elevation'),
+      live('section', 'section', 'sheets:section'),
+      live('schedule', 'schedule', 'sheets:plan'),
+      live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
     ] },
     { id: 'graphics', tools: [
       live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
