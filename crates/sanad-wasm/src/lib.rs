@@ -19,6 +19,7 @@ use sanad_core::bim::{
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::model::ElementId;
+use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::units::{Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -209,6 +210,9 @@ struct Response {
     message: Option<String>,
     revision: u64,
     state: StateDto,
+    /// Additive within contract v1 (SA-017): deterministic core takeoff.
+    takeoff: Vec<QuantityLine>,
+    takeoff_totals: Vec<QuantityTotal>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -308,6 +312,8 @@ impl SessionCore {
                 materials: project.materials().to_vec(),
                 types: project.types().to_vec(),
             },
+            takeoff: project_takeoff(project),
+            takeoff_totals: takeoff_totals(project),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -448,6 +454,16 @@ mod tests {
         );
         assert_eq!(r["status"], "ok", "{r}");
         let revision = r["revision"].as_u64().unwrap();
+        // SA-017: core takeoff exposed additively (5x3 wall, 1x2.1 door).
+        let totals = r["takeoff_totals"].as_array().unwrap();
+        assert!(
+            totals
+                .iter()
+                .any(|t| t["measure"] == "area"
+                    && (t["value"].as_f64().unwrap() - 12.9).abs() < 1e-9),
+            "{r}"
+        );
+        assert!(!r["takeoff"].as_array().unwrap().is_empty());
 
         // Overlapping second door is rejected by the core, state untouched.
         let r = exec(
