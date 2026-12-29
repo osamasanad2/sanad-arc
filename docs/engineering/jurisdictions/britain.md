@@ -40,11 +40,14 @@ Research date: 2026-12-29. Verification labels are explicit.
 - OGL material may be reused with attribution. BSI/IET/CIBSE content:
   metadata only in this repository.
 
-## First-slice candidate categories
+## First slice implemented (SA-058, 2026-12-29)
 
-- A narrow Approved Document check for England (OGL source), gated on
-  reference cases and a reviewing engineer. Eurocode/BS 7671 slices wait
-  for lawful copies.
+- AD K 2013 (England) stair geometry checks implemented in core
+  (`uk.england.adk.stair`): Table 1.1, pitch, 2R+G, headroom,
+  handrail, guarding, flight risers. OGL source verified on GOV.UK.
+  Reviewing engineer: owner Sanad, sign-off pending
+  (ValidationStatus::Implemented). Eurocode/BS 7671 slices still
+  wait for lawful copies.
 
 ## Open verification items
 

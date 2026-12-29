@@ -151,6 +151,7 @@ export const RIBBON: RibbonTab[] = [
       live('loadCasesTool', 'load', 'analysis:open'),
       live('combinationsTool', 'load', 'analysis:open'),
       live('resultsTool', 'schedule', 'analysis:open'),
+      live('adkTool', 'schedule', 'adk:open', 'ADK'),
     ] },
     { id: 'structure', tools: [
       live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),

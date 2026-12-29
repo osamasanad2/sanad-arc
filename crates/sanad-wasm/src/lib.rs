@@ -16,6 +16,7 @@
 //!              "can_undo", "can_redo" }`
 //! State always comes from the core; the UI never reconstructs it.
 
+use sanad_core::adk::{adk_project_stair_reports, AdkStairReport, StairCategory};
 use sanad_core::analysis::{analyze, AnalysisInput, AnalysisReport};
 use sanad_core::annotation::{AlignedDimension, DimensionId, RefPoint};
 use sanad_core::bim::{
@@ -93,6 +94,9 @@ struct Request {
     analysis: Option<AnalysisInput>,
     #[serde(default)]
     planning: Option<PlanningInput>,
+    /// SA-058 AD K stair category (read-only op).
+    #[serde(default)]
+    adk_category: Option<StairCategory>,
     #[serde(default)]
     longitude: Option<f64>,
     #[serde(default)]
@@ -766,6 +770,9 @@ struct Response {
     /// SA-051 cost/schedule/simulation report (planning_report only).
     #[serde(skip_serializing_if = "Option::is_none")]
     planning: Option<PlanningReport>,
+    /// SA-058 AD K stair reports (adk_report only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adk: Option<Vec<AdkStairReport>>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -810,6 +817,7 @@ pub struct SessionCore {
     last_analysis: Option<AnalysisReport>,
     last_import_report: Option<ImportReport>,
     last_planning: Option<PlanningReport>,
+    last_adk: Option<Vec<AdkStairReport>>,
 }
 
 impl Default for SessionCore {
@@ -836,6 +844,7 @@ impl SessionCore {
             last_analysis: None,
             last_import_report: None,
             last_planning: None,
+            last_adk: None,
         }
     }
 
@@ -1049,6 +1058,14 @@ impl SessionCore {
                     }
                     Err(message) => self.respond("invalid", Some(message)),
                 }
+            }
+            // SA-058 read-only AD K (England 2013) stair checks.
+            "adk_report" => {
+                let category = request.adk_category.unwrap_or(StairCategory::Private);
+                self.last_adk = Some(adk_project_stair_reports(self.history.project(), category));
+                let r = self.respond("ok", None);
+                self.last_adk = None;
+                r
             }
             // SA-048: import an exchange file (IFC/OBJ/glTF/GLB/STL/
             // DXF/ASCII FBX) as one atomic ImportBatch command on the
@@ -1304,6 +1321,7 @@ impl SessionCore {
             analysis: self.last_analysis.clone(),
             import_report: self.last_import_report.clone(),
             planning: self.last_planning.clone(),
+            adk: self.last_adk.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
