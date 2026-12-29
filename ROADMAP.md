@@ -55,23 +55,23 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 - Results include jurisdiction, edition, inputs, units, provenance, engine/version, and validation status, plus formula/code reference where applicable.
 - Unsupported cases return `NotImplemented`; no AI-generated equation substitutes for missing implementation.
 
-### M4 — Manual 2D editor
+### M4 — BIM model, manual 2D editor, and 3D view
 
-**Status:** In Progress (live manual slice SA-013: create project, add elements, undo/redo via WASM core; 2D editing not yet implemented)
+**Status:** In Progress (live manual slice SA-013: create project, add elements, undo/redo via WASM core; BIM model and 2D/3D editing not yet implemented)
 
-**Scope:** Initial 2D web editing workflow connected to the Rust command path.
+**Scope:** The Revit-class BIM product track. SA-015 delivers BIM core model v1 in `sanad-core`: levels, grids, walls, floors, columns, beams, hosted openings (doors/windows), element types, instance/type parameters, and quantity take-off — all through the typed Command Bus with undo/redo. Then a 2D plan editor (draw/edit walls and openings on a level, snap to grids, dimensions) and a Three.js 3D view rendering core geometry. Geometry follows the own parametric prism kernel proposed in ADR-0007.
 
 **Acceptance criteria:**
 
-- A user can create, modify, and inspect the implemented project entities without AI.
-- UI edits dispatch validated commands and show validation outcomes.
-- Browser-level checks cover the implemented editing path.
+- A user can model a small building manually (levels, grids, walls, floors, columns, beams, hosted openings) without AI.
+- UI edits dispatch validated commands and show validation outcomes; quantities derive deterministically from the model.
+- Browser-level checks cover the implemented editing path; 3D view reflects core state only.
 
 ### M5 — Project persistence and backend
 
 **Status:** Planned
 
-**Scope:** Project persistence, Rust backend services where appropriate, PostgreSQL direction, and explicit tenant/project authorization.
+**Scope:** Project persistence (saved BIM models, replacing the in-memory-only label), Rust backend services where appropriate, PostgreSQL direction, and explicit tenant/project authorization. The server re-validates every command; WASM remains local preview/offline drafting (ADR-0006).
 
 **Acceptance criteria:**
 
@@ -83,7 +83,7 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 **Status:** Planned
 
-**Scope:** Python/FastAPI orchestration with provider adapter and command proposal workflow.
+**Scope:** Python/FastAPI orchestration with provider adapter and AI command proposals: the model proposes typed BIM commands, the core dry-runs them against a copy of the model, the user sees the diff/quantities impact and approves or rejects, and only approved commands enter the Command Bus. Zero LLM math; proposals are never engineering approval.
 
 **Acceptance criteria:**
 
@@ -133,7 +133,7 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 **Status:** Planned
 
-**Scope:** Open exchange formats and evaluated external geometry, CAD, and simulation integrations.
+**Scope:** IFC interoperability first (ADR-0007): own IFC4 Reference View STEP export subset in `crates/sanad-ifc`, then web-ifc-based import mapping with preserved GlobalIds and an unmapped-entity report; IfcOpenShell only server-side and LGPL-isolated if needed. Then evaluated external geometry/CAD/simulation adapters.
 
 **Acceptance criteria:**
 
