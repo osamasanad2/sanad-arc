@@ -18,7 +18,7 @@ export const COMMAND_SUGGESTIONS: { cmd: string; label: string }[] = [
   { cmd: 'HOME', label: 'Home view' }, { cmd: 'UNDO', label: 'Undo' },
   { cmd: 'REDO', label: 'Redo' }, { cmd: 'SAVE', label: 'Save locally' },
   { cmd: 'NEW', label: 'New project' }, { cmd: 'OPEN', label: 'Open project' },
-  { cmd: 'EXPORT', label: 'Export .sanad.json' },
+  { cmd: 'EXPORT', label: 'Export .sanad' },
   { cmd: 'DARK', label: 'Dark mode' }, { cmd: 'LIGHT', label: 'Light mode' },
   { cmd: 'LV', label: 'Add level' }, { cmd: 'UNITS', label: 'Units settings' },
   { cmd: 'THEME', label: 'Theme picker' }, { cmd: 'RENDER', label: 'Render + PNG' },

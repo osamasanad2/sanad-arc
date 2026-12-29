@@ -1236,7 +1236,9 @@ export async function exportClientTour(state: ProjectState): Promise<number> {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${(state.name || 'sanad-home').replace(/[^\w\- ]+/g, '')}-client-tour.html`;
+  // SA-057: Sanad client-tour format; .html suffix kept so clients can
+  // double-click it open in any browser with no install.
+  a.download = `${(state.name || 'sanad-home').replace(/[^\w\- ]+/g, '')}.sanadtour.html`;
   a.click();
   URL.revokeObjectURL(url);
   return blob.size;
