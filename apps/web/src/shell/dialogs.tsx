@@ -5,11 +5,14 @@ import type { Family, GridState, LevelState } from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 import { Icon } from './icons';
+import type { LengthUnit, UnitsConfig } from '../units';
+import { THEMES, type ThemeId } from '../themes';
+import type { RenderSettings } from '../render';
 import { NO_PROJECT_ACTIONS, RIBBON } from './ribbonConfig';
 
 export type DialogKind =
   | 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | 'newProject'
-  | 'editLevel' | 'editGrid' | null;
+  | 'editLevel' | 'editGrid' | 'units' | 'theme' | 'render' | null;
 
 function Modal({ title, closeLabel, onClose, children }: {
   title: string; closeLabel: string; onClose: () => void; children: React.ReactNode;
@@ -53,9 +56,18 @@ export interface DialogsProps {
   hasProject?: boolean;
   editLevel?: LevelState | null;
   editGrid?: GridState | null;
+  levels?: LevelState[];
+  units?: UnitsConfig;
+  onUnits?: (cfg: UnitsConfig) => void;
+  theme?: ThemeId;
+  onTheme?: (id: ThemeId) => void;
+  render?: RenderSettings;
+  onRender?: (cfg: RenderSettings) => void;
+  onRenderNow?: () => void;
+  rtl?: boolean;
 }
 
-export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, hasProject, editLevel, editGrid }: DialogsProps): JSX.Element | null {
+export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, hasProject, editLevel, editGrid, levels, units, onUnits, theme, onTheme, render, onRender, onRenderNow, rtl }: DialogsProps): JSX.Element | null {
   const [family, setFamily] = useState<Family>('wall');
   const [attempted, setAttempted] = useState(false);
   if (!kind) return null;
@@ -185,6 +197,104 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
       </Modal>
     );
   }
+  if (kind === 'units' && units && onUnits) {
+    return (
+      <Modal title={s.unitsTitle} closeLabel={s.close} onClose={onClose}>
+        <Field label={s.lengthUnit}>
+          <select value={units.unit} className={inputCls}
+            onChange={(e) => onUnits({ ...units, unit: e.target.value as LengthUnit })}>
+            <option value="mm">Millimetres (mm)</option>
+            <option value="cm">Centimetres (cm)</option>
+            <option value="m">Metres (m)</option>
+            <option value="ft">Feet (ft)</option>
+            <option value="in">Inches (in)</option>
+            <option value="ftin">Feet-inches (ft-in)</option>
+          </select>
+        </Field>
+        <Field label={s.decimals}>
+          <select value={units.decimals} className={inputCls}
+            onChange={(e) => onUnits({ ...units, decimals: Number(e.target.value) })}>
+            {[0, 1, 2, 3].map((d) => <option key={d} value={d}>{d}</option>)}
+          </select>
+        </Field>
+        <p className="mb-3 text-xs text-slate-500">{s.unitNote}</p>
+        <div className="mt-4 flex justify-end">
+          <button type="button" onClick={onClose}
+            className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.close}</button>
+        </div>
+      </Modal>
+    );
+  }
+  if (kind === 'theme' && theme && onTheme) {
+    return (
+      <Modal title={s.theme} closeLabel={s.close} onClose={onClose}>
+        <div className="grid grid-cols-2 gap-2">
+          {THEMES.map((th) => (
+            <button key={th.id} type="button" onClick={() => onTheme(th.id)}
+              aria-pressed={theme === th.id}
+              className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-start text-sm ${
+                theme === th.id ? 'border-sky-500 ring-2 ring-sky-300/60 font-semibold'
+                  : 'border-slate-300 hover:bg-slate-50'}`}>
+              <span className="h-7 w-7 shrink-0 rounded-md border border-slate-300 shadow-inner"
+                style={{ background: `linear-gradient(135deg, ${th.swatch} 55%, var(--sa-accent) 130%)` }} />
+              {rtl ? th.nameAr : th.nameEn}
+            </button>
+          ))}
+        </div>
+        <div className="mt-4 flex justify-end">
+          <button type="button" onClick={onClose}
+            className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.close}</button>
+        </div>
+      </Modal>
+    );
+  }
+  if (kind === 'render' && render && onRender) {
+    const set = (patch: Partial<RenderSettings>) => onRender({ ...render, ...patch });
+    const slider = (label: string, value: number, min: number, max: number, step: number,
+      apply: (v: number) => void) => (
+      <Field label={`${label}: ${value}`}>
+        <input type="range" min={min} max={max} step={step} value={value} dir="ltr"
+          onChange={(e) => apply(Number(e.target.value))} className="w-full" />
+      </Field>
+    );
+    return (
+      <Modal title={s.renderSettings} closeLabel={s.close} onClose={onClose}>
+        <p className="mb-3 rounded border border-sky-200 bg-sky-50 p-2.5 text-[13px] text-sky-900">{s.renderNote}</p>
+        <Field label={s.quality}>
+          <select value={render.quality} className={inputCls}
+            onChange={(e) => set({ quality: e.target.value as RenderSettings['quality'] })}>
+            <option value="draft">{s.draft}</option>
+            <option value="standard">{s.standard}</option>
+            <option value="high">{s.high}</option>
+          </select>
+        </Field>
+        <label className="mb-3 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={render.shadows}
+            onChange={(e) => set({ shadows: e.target.checked })} /> {s.shadows}
+        </label>
+        {slider(s.shadowSoftness, render.softness, 0, 1, 0.05, (v) => set({ softness: v }))}
+        <Field label={s.background}>
+          <select value={render.background} className={inputCls}
+            onChange={(e) => set({ background: e.target.value as RenderSettings['background'] })}>
+            <option value="theme">{s.bgTheme}</option>
+            <option value="sky">{s.bgSky}</option>
+            <option value="studio">{s.bgStudio}</option>
+            <option value="transparent">{s.bgTransparent}</option>
+          </select>
+        </Field>
+        {slider(s.sunAngle, render.sunAngle, 0, 360, 5, (v) => set({ sunAngle: v }))}
+        {slider(s.sunIntensity, render.sunIntensity, 0, 3, 0.1, (v) => set({ sunIntensity: v }))}
+        {slider(s.exposure, render.exposure, 0.4, 2, 0.02, (v) => set({ exposure: v }))}
+        {slider(s.resolutionScale, render.scale, 0.5, 3, 0.5, (v) => set({ scale: v }))}
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" onClick={onClose}
+            className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.close}</button>
+          <button type="button" onClick={() => { onClose(); onRenderNow?.(); }}
+            className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.renderNow}</button>
+        </div>
+      </Modal>
+    );
+  }
   const titles = { level: s.newLevel, grid: s.newGrid, type: s.newType, material: s.newMaterial };
   const submit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -193,7 +303,20 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
     const num = (key: string) => Number(fd.get(key));
     let command: unknown;
     if (kind === 'level') {
-      command = { type: 'CreateLevel', id: crypto.randomUUID(), name, elevation: num('elevation') };
+      const count = Math.max(1, Math.min(50, Math.floor(num('count') || 1)));
+      const spacing = num('spacing') || 3;
+      const baseName = name.trim();
+      const match = /^(.*?)(\d+)$/.exec(baseName);
+      let allOk = true;
+      for (let i = 0; i < count; i++) {
+        const levelName = i === 0 ? baseName
+          : match ? `${match[1]}${Number(match[2]) + i}` : `${baseName} ${i + 1}`;
+        const res = execute({ type: 'CreateLevel', id: crypto.randomUUID(),
+          name: levelName, elevation: num('elevation') + spacing * i });
+        if (res?.status !== 'ok') { allOk = false; break; }
+      }
+      if (allOk) { setAttempted(false); onClose(); } else setAttempted(true);
+      return;
     } else if (kind === 'grid') {
       const axis = String(fd.get('axis'));
       command = { type: 'CreateGrid', id: crypto.randomUUID(), name,
@@ -230,12 +353,25 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
         )}
         <Field label={s.name}>
           <input name="name" required autoFocus className={inputCls}
-            defaultValue={kind === 'level' ? 'L2' : kind === 'grid' ? 'A' : ''} />
+            defaultValue={kind === 'level' ? `L${levels?.length ?? 2}` : kind === 'grid' ? 'A' : ''} />
         </Field>
         {kind === 'level' && (
-          <Field label={s.elevationM}>
-            <input name="elevation" type="number" step="0.01" required defaultValue={6} className={inputCls} dir="ltr" />
-          </Field>
+          <>
+            <Field label={s.elevationM}>
+              <input name="elevation" type="number" step="0.01" required
+                defaultValue={(levels?.length
+                  ? Math.max(...levels.map((l) => l.elevation)) + 3 : 0)}
+                className={inputCls} dir="ltr" />
+            </Field>
+            <Field label={s.duplicateLevels}>
+              <input name="count" type="number" step="1" min="1" max="50"
+                defaultValue={1} className={inputCls} dir="ltr" />
+            </Field>
+            <Field label={s.floorSpacing}>
+              <input name="spacing" type="number" step="0.01" min="0.1"
+                defaultValue={3} className={inputCls} dir="ltr" />
+            </Field>
+          </>
         )}
         {kind === 'grid' && (
           <>

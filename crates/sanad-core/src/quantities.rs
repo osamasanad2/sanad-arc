@@ -1,9 +1,11 @@
 //! Deterministic quantity takeoff from the BIM model (SA-015).
 //!
 //! Pure geometry — no code clauses, so no jurisdiction gate applies.
-//! Documented limitation: wall/floor/column intersections are **not**
-//! deducted (gross quantities); hosted openings are deducted only from
-//! their host wall's net area/volume.
+//! SA-023: wall join overlaps are deducted (creation order is join
+//! priority — an earlier wall keeps the overlap, a later wall is
+//! deducted; height-mismatched overlaps deduct only the shared
+//! height). Hosted openings deduct from their host wall. Floor/column
+//! intersections remain gross. Rooms contribute derived area/count.
 
 use std::collections::BTreeMap;
 
@@ -84,15 +86,26 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 .filter(|e| e.kind().host_wall() == Some(id))
                 .map(|e| opening_area(project, e.id()))
                 .sum();
-            let net_area = length * height - openings_area;
-            lines.push(line(id, type_id, material_id, Measure::Length, length));
+            // Join-deducted effective length from the derived footprint.
+            let (eff_area, add_back) = crate::joins::effective_wall_areas(project)
+                .into_iter()
+                .find(|(wid, _, _)| *wid == id)
+                .map(|(_, a, b)| (a, b))
+                .unwrap_or((length * thickness, 0.0));
+            let eff_length = if thickness > 0.0 {
+                eff_area / thickness
+            } else {
+                length
+            };
+            let net_area = eff_length * height - openings_area;
+            lines.push(line(id, type_id, material_id, Measure::Length, eff_length));
             lines.push(line(id, type_id, material_id, Measure::Area, net_area));
             lines.push(line(
                 id,
                 type_id,
                 material_id,
                 Measure::Volume,
-                net_area * thickness,
+                net_area * thickness + add_back,
             ));
         }
         ElementKind::Floor { boundary, .. } => {
@@ -145,6 +158,22 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 length * width * depth,
             ));
         }
+        ElementKind::Room { .. } => {
+            if let Some(room) = project
+                .rooms_computed()
+                .into_iter()
+                .find(|r| r.element_id == id)
+            {
+                if let Some(area) = room.area_m2 {
+                    lines.push(line(id, None, None, Measure::Area, area));
+                }
+                if let Some(volume) = room.volume_m3 {
+                    lines.push(line(id, None, None, Measure::Volume, volume));
+                }
+            }
+            lines.push(line(id, None, None, Measure::Count, 1.0));
+        }
+        ElementKind::RoomSeparator { .. } => {}
         ElementKind::Door { .. } | ElementKind::Window { .. } => {
             lines.push(line(
                 id,

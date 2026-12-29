@@ -210,6 +210,17 @@ pub struct ElementType {
     pub parameters: Parameters,
 }
 
+/// Where a room boundary is measured (SA-023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryLocation {
+    /// Inner finish faces of bounding walls (default, Revit-like).
+    #[default]
+    FinishFace,
+    /// Wall centrelines.
+    Centerline,
+}
+
 /// Typed payload of a placed element. `Generic` is the pre-BIM element
 /// (and the serde default, so legacy project JSON still loads).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -255,6 +266,23 @@ pub enum ElementKind {
         host_wall: ElementId,
         offset_along_wall: Quantity<Length>,
     },
+    /// A room/space (SA-023): seed point only — the boundary is
+    /// derived from bounding walls/separators on every read, never
+    /// stored. No type (like Generic for ChangeType).
+    Room {
+        level: LevelId,
+        location: Point2,
+        upper_limit: Option<LevelId>,
+        limit_offset: Quantity<Length>,
+        #[serde(default)]
+        boundary_location: BoundaryLocation,
+    },
+    /// Invisible room-bounding line segment (SA-023).
+    RoomSeparator {
+        level: LevelId,
+        start: Point2,
+        end: Point2,
+    },
 }
 
 impl ElementKind {
@@ -268,12 +296,16 @@ impl ElementKind {
             ElementKind::Beam { .. } => "beam",
             ElementKind::Door { .. } => "door",
             ElementKind::Window { .. } => "window",
+            ElementKind::Room { .. } => "room",
+            ElementKind::RoomSeparator { .. } => "room_separator",
         }
     }
 
     pub fn type_id(&self) -> Option<TypeId> {
         match self {
-            ElementKind::Generic => None,
+            ElementKind::Generic | ElementKind::Room { .. } | ElementKind::RoomSeparator { .. } => {
+                None
+            }
             ElementKind::Wall { type_id, .. }
             | ElementKind::Floor { type_id, .. }
             | ElementKind::Column { type_id, .. }
@@ -289,7 +321,9 @@ impl ElementKind {
     pub fn with_type_id(&self, new_type_id: TypeId) -> Option<Self> {
         let mut kind = self.clone();
         match &mut kind {
-            ElementKind::Generic => return None,
+            ElementKind::Generic | ElementKind::Room { .. } | ElementKind::RoomSeparator { .. } => {
+                return None
+            }
             ElementKind::Wall { type_id, .. }
             | ElementKind::Floor { type_id, .. }
             | ElementKind::Column { type_id, .. }
@@ -402,6 +436,7 @@ impl Project {
             || self.materials().iter().any(|m| m.id.value() == id)
             || self.types().iter().any(|t| t.id.value() == id)
             || self.dimensions().iter().any(|d| d.id.value() == id)
+            || self.room_tags().iter().any(|t| t.id.value() == id)
     }
 
     pub fn level(&self, id: LevelId) -> Option<&Level> {
@@ -495,6 +530,7 @@ impl Project {
                 || !self.materials().is_empty()
                 || !self.types().is_empty()
                 || !self.dimensions().is_empty()
+                || !self.room_tags().is_empty()
             {
                 return Err(err(
                     "project.uninitialized_populated",
@@ -632,7 +668,26 @@ impl Project {
         for dimension in self.dimensions() {
             claim(dimension.id.value(), "dimension")?;
         }
+        for tag in self.room_tags() {
+            claim(tag.id.value(), "room_tag")?;
+        }
+        // Room numbers unique when set (instance parameter "number").
+        let mut room_numbers = HashSet::new();
+        for element in self.elements() {
+            if matches!(element.kind(), ElementKind::Room { .. }) {
+                if let Some(ParameterValue::Text(number)) = element.parameters().get("number") {
+                    if !number.trim().is_empty() && !room_numbers.insert(number.trim().to_string())
+                    {
+                        return Err(err(
+                            "room.number_duplicate",
+                            format!("room number '{}' is already used", number.trim()),
+                        ));
+                    }
+                }
+            }
+        }
         self.validate_openings()?;
+        self.validate_room_tags()?;
         self.validate_dimensions()
     }
 
@@ -846,6 +901,41 @@ impl Project {
                     sill,
                     sill + height,
                 )
+            }
+            ElementKind::Room {
+                level,
+                location,
+                upper_limit,
+                limit_offset,
+                ..
+            } => {
+                let base = self.require_level("room.level_not_found", *level)?;
+                if !location.x.is_finite() || !location.y.is_finite() {
+                    return Err(err("room.location_not_finite", "seed must be finite"));
+                }
+                if !limit_offset.is_finite() {
+                    return Err(err("room.limit_offset_not_finite", "offset must be finite"));
+                }
+                if let Some(upper_id) = upper_limit {
+                    let upper = self.require_level("room.upper_limit_not_found", *upper_id)?;
+                    if upper.elevation.value() + limit_offset.value() <= base.elevation.value() {
+                        return Err(err(
+                            "room.upper_not_above_base",
+                            "upper limit + offset must be above the room level",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            ElementKind::RoomSeparator { level, start, end } => {
+                self.require_level("room_separator.level_not_found", *level)?;
+                if start.distance_to(end) < 0.01 {
+                    return Err(err(
+                        "room_separator.too_short",
+                        "separator length must be >= 0.01 m",
+                    ));
+                }
+                Ok(())
             }
         }
     }

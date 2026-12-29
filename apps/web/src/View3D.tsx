@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
+import type { SkyPalette } from './themes';
+import type { RenderSettings } from './render';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 // SA-018: Three.js 3D view. Geometry is derived ONLY from core state
@@ -38,7 +40,10 @@ type ElementKind =
       end: Point;
       elevation_offset: number;
     }
-  | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number };
+  | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
+  | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
+      limit_offset: number; boundary_location: string }
+  | { kind: 'room_separator'; level: string; start: Point; end: Point };
 type ElementState = { id: string; name: string; kind: ElementKind };
 type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
@@ -50,16 +55,48 @@ export type View3DState = {
   elements: ElementState[];
   levels: { id: string; name: string; elevation: number }[];
   types: { id: string; name: string; kind: TypeKind }[];
+  rooms?: {
+    element_id: string; area_m2: number | null; volume_m3: number | null;
+    boundary: { outer: Point[]; holes: Point[][] } | null;
+  }[];
 };
 
-const COLORS: Record<string, number> = {
-  wall: 0xd6cdb8,
-  floor: 0xb8c0cc,
-  column: 0x8fa3b8,
-  beam: 0x7d94ad,
-  door: 0xb45309,
-  window: 0x7dd3fc,
+// SA-023 material palette: warm-white plaster walls, wood doors,
+// glass windows, concrete floors/columns/beams. Colors are picked a
+// touch saturated because ACES tone mapping softens them.
+const MATERIAL_SPECS: Record<string, {
+  color: number; roughness: number; metalness: number;
+  transparent?: boolean; opacity?: number;
+}> = {
+  wall: { color: 0xf3ecdd, roughness: 0.94, metalness: 0 },
+  floor: { color: 0xb4bac0, roughness: 0.96, metalness: 0 },
+  column: { color: 0xc7ccd2, roughness: 0.92, metalness: 0 },
+  beam: { color: 0xa9b1ba, roughness: 0.9, metalness: 0.02 },
+  door: { color: 0x9a5a2e, roughness: 0.62, metalness: 0.02 },
+  doorPanel: { color: 0x7e471f, roughness: 0.58, metalness: 0.02 },
+  frame: { color: 0xe8ebee, roughness: 0.45, metalness: 0.35 },
+  handle: { color: 0xc9a24b, roughness: 0.32, metalness: 0.85 },
+  window: {
+    color: 0x9fd0ee, roughness: 0.08, metalness: 0.1,
+    transparent: true, opacity: 0.42,
+  },
 };
+// Studio backdrop + presentation plinth palette (SA-023 owner pass:
+// compact plinth fitted to the model, no infinite ground/grid).
+const SKY = {
+  light: {
+    top: 0x5b9bd8, mid: 0xa9cbe8, horizon: 0xf4eee2,
+    plinth: 0xdde3ea, plinthTop: 0xf0f3f6, plinthEdge: 0xffffff,
+    grid: 0x9db4c9,
+  },
+  dark: {
+    top: 0x050c16, mid: 0x0f2238, horizon: 0x273c55,
+    plinth: 0x1a2a3d, plinthTop: 0x22364e, plinthEdge: 0x4d6d8d,
+    grid: 0x37536f,
+  },
+};
+
+type PlinthRole = 'plinth' | 'plinthTop' | 'plinthEdge' | 'grid';
 
 export interface OrientRequest { azimuth: number; polar: number; nonce: number }
 
@@ -72,6 +109,10 @@ export default function View3D({
   orientRequest,
   homeNonce,
   dark,
+  sky,
+  renderSettings,
+  renderRequest,
+  projectName,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -82,6 +123,10 @@ export default function View3D({
   orientRequest?: OrientRequest | null;
   homeNonce?: number;
   dark?: boolean;
+  sky?: SkyPalette;
+  renderSettings?: RenderSettings;
+  renderRequest?: { nonce: number } | null;
+  projectName?: string;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -95,19 +140,77 @@ export default function View3D({
   orientationRef.current = onOrientation;
   const lastAnglesRef = useRef<{ azimuth: number; polar: number } | null>(null);
   const homeRef = useRef<(() => void) | null>(null);
+  // Theme-driven scene pieces (sky gradient, fog, plinth, lights).
+  const skyMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const plinthRef = useRef<THREE.Group | null>(null);
+  const plinthMatsRef = useRef<
+    { mat: THREE.MeshStandardMaterial | THREE.LineBasicMaterial; role: PlinthRole }[]
+  >([]);
+  const hemiRef = useRef<THREE.HemisphereLight | null>(null);
+  const sunRef = useRef<THREE.DirectionalLight | null>(null);
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
+  const skyRef = useRef(sky);
+  skyRef.current = sky;
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const skyMeshRef = useRef<THREE.Mesh | null>(null);
+  const palette = () => skyRef.current ?? (darkRef.current ? SKY.dark : SKY.light);
 
   // Renderer/scene setup once.
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount) return;
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+    rendererRef.current = renderer;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xf1f5f9);
+    const palette0 = palette();
+    scene.fog = new THREE.Fog(palette0.horizon, 70, 240);
     sceneRef.current = scene;
+
+    // Studio backdrop dome: three-stop vertical gradient with a soft
+    // warm glow toward the sun side, darkening below the horizon so
+    // the plinth reads as sitting in a lit studio void.
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        topColor: { value: new THREE.Color(palette0.top) },
+        midColor: { value: new THREE.Color(palette0.mid) },
+        horizonColor: { value: new THREE.Color(palette0.horizon) },
+      },
+      vertexShader: `
+        varying vec3 vWorld;
+        void main() {
+          vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform vec3 topColor;
+        uniform vec3 midColor;
+        uniform vec3 horizonColor;
+        varying vec3 vWorld;
+        void main() {
+          vec3 dir = normalize(vWorld);
+          float h = dir.y;
+          vec3 col = mix(horizonColor, midColor, smoothstep(-0.02, 0.32, h));
+          col = mix(col, topColor, smoothstep(0.28, 0.85, h));
+          col *= mix(0.82, 1.0, smoothstep(-0.55, 0.02, h));
+          float glow = pow(max(dot(dir, normalize(vec3(0.45, 0.38, 0.3))), 0.0), 6.0);
+          col += vec3(1.0, 0.88, 0.7) * glow * 0.16;
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+    });
+    skyMatRef.current = skyMat;
+    const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(420, 32, 16), skyMat);
+    skyMeshRef.current = skyMesh;
+    scene.add(skyMesh);
 
     const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
     camera.position.set(10, 9, 12);
@@ -119,28 +222,36 @@ export default function View3D({
     controls.maxPolarAngle = Math.PI / 2 - 0.02;
     controlsRef.current = controls;
 
-    scene.add(new THREE.HemisphereLight(0xffffff, 0x94a3b8, 0.9));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(12, 18, 6);
+    // Lighting balance: sky/ground hemisphere bounce, warm key sun
+    // with soft shadows, cool fill from the opposite side, faint
+    // ambient so shadowed faces never go flat black.
+    const hemi = new THREE.HemisphereLight(0xdbeafe, 0xb8a88f, 0.85);
+    hemiRef.current = hemi;
+    scene.add(hemi);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.14));
+    const sun = new THREE.DirectionalLight(0xfff1da, 2.3);
+    sun.position.set(14, 20, 8);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.camera.left = -20;
-    sun.shadow.camera.right = 20;
-    sun.shadow.camera.top = 20;
-    sun.shadow.camera.bottom = -20;
+    sun.shadow.camera.left = -24;
+    sun.shadow.camera.right = 24;
+    sun.shadow.camera.top = 24;
+    sun.shadow.camera.bottom = -24;
+    sun.shadow.camera.near = 2;
+    sun.shadow.camera.far = 64;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.025;
+    sunRef.current = sun;
     scene.add(sun);
+    const fill = new THREE.DirectionalLight(0xcfe4f7, 0.38);
+    fill.position.set(-12, 9, -10);
+    scene.add(fill);
 
-    const grid = new THREE.GridHelper(40, 40, 0x94a3b8, 0xcbd5e1);
-    grid.position.y = -0.01;
-    scene.add(grid);
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(80, 80),
-      new THREE.ShadowMaterial({ opacity: 0.18 }),
-    );
-    ground.rotation.x = -Math.PI / 2;
-    ground.position.y = -0.02;
-    ground.receiveShadow = true;
-    scene.add(ground);
+    // Presentation plinth (rebuilt to fit model bounds on every state
+    // change; see buildPlinth). No infinite ground or grid.
+    const plinth = new THREE.Group();
+    scene.add(plinth);
+    plinthRef.current = plinth;
 
     const model = new THREE.Group();
     scene.add(model);
@@ -228,20 +339,51 @@ export default function View3D({
     for (const child of [...model.children]) {
       model.remove(child);
       child.traverse((node) => {
-        if (node instanceof THREE.Mesh) {
-          node.geometry.dispose();
-          (node.material as THREE.Material).dispose();
-        }
+        const disposable = node as THREE.Mesh;
+        disposable.geometry?.dispose();
+        (disposable.material as THREE.Material | undefined)?.dispose();
       });
     }
     buildModel(model, state, selectedId);
+
+    // Refit the presentation plinth to the model bounds (+ margin)
+    // and tighten the sun's shadow camera to match, so shadows stay
+    // soft and crisp at any model size.
+    const bounds = new THREE.Box3().setFromObject(model);
+    const plinth = plinthRef.current;
+    if (plinth) {
+      for (const child of [...plinth.children]) {
+        plinth.remove(child);
+        child.traverse((node) => {
+          const disposable = node as THREE.Mesh;
+          disposable.geometry?.dispose();
+          (disposable.material as THREE.Material | undefined)?.dispose();
+        });
+      }
+      plinthMatsRef.current = buildPlinth(
+        plinth,
+        bounds.isEmpty() ? null : bounds,
+        darkRef.current ?? false,
+        palette(),
+      );
+    }
+    const sun = sunRef.current;
+    if (sun && !bounds.isEmpty()) {
+      const size = bounds.getSize(new THREE.Vector3());
+      const extent = Math.max(size.x, size.z) * 0.85 + 3;
+      sun.shadow.camera.left = -extent;
+      sun.shadow.camera.right = extent;
+      sun.shadow.camera.top = extent;
+      sun.shadow.camera.bottom = -extent;
+      sun.shadow.camera.updateProjectionMatrix();
+    }
 
     // Frame the model once per project (first non-empty state).
     const camera = cameraRef.current;
     const controls = controlsRef.current;
     if (camera && controls && state.elements.length > 0 && framedForRef.current !== state.id) {
       framedForRef.current = state.id;
-      const box = new THREE.Box3().setFromObject(model);
+      const box = bounds;
       if (!box.isEmpty()) {
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3()).length();
@@ -273,10 +415,99 @@ export default function View3D({
     controls.update();
   }, [orientRequest]);
   useEffect(() => {
-    if (sceneRef.current) {
-      sceneRef.current.background = new THREE.Color(dark ? 0x0f172a : 0xf1f5f9);
+    const palette = sky ?? (dark ? SKY.dark : SKY.light);
+    const skyMat = skyMatRef.current;
+    if (skyMat) {
+      (skyMat.uniforms.topColor.value as THREE.Color).set(palette.top);
+      (skyMat.uniforms.midColor.value as THREE.Color).set(palette.mid);
+      (skyMat.uniforms.horizonColor.value as THREE.Color).set(palette.horizon);
     }
-  }, [dark]);
+    if (sceneRef.current?.fog instanceof THREE.Fog) {
+      sceneRef.current.fog.color.set(palette.horizon);
+    }
+    for (const { mat, role } of plinthMatsRef.current) mat.color.set(palette[role]);
+    if (hemiRef.current) hemiRef.current.intensity = dark ? 0.42 : 0.85;
+    if (sunRef.current) {
+      sunRef.current.intensity = dark ? 1.05 : 2.3;
+      sunRef.current.color.set(dark ? 0xdbeafe : 0xfff1da);
+    }
+  }, [dark, sky]);
+  // SA-023 real-time render: apply settings + capture PNG download.
+  const renderNonceRef = useRef(0);
+  useEffect(() => {
+    if (!renderRequest || renderRequest.nonce === renderNonceRef.current) return;
+    renderNonceRef.current = renderRequest.nonce;
+    const renderer = rendererRef.current;
+    const scene = sceneRef.current;
+    const camera = cameraRef.current;
+    const cfg = renderSettings;
+    if (!renderer || !scene || !camera || !cfg) return;
+    const mount = mountRef.current;
+    const w = mount?.clientWidth || 1280;
+    const h = mount?.clientHeight || 720;
+    const prevRatio = renderer.getPixelRatio();
+    renderer.shadowMap.enabled = cfg.shadows;
+    renderer.shadowMap.type = cfg.quality === 'draft' ? THREE.BasicShadowMap
+      : cfg.quality === 'high' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    renderer.toneMappingExposure = cfg.exposure;
+    const sun = sunRef.current;
+    if (sun) {
+      sun.castShadow = cfg.shadows;
+      sun.intensity = cfg.sunIntensity;
+      sun.shadow.radius = 1 + cfg.softness * 8;
+      const az = (cfg.sunAngle * Math.PI) / 180;
+      sun.position.set(Math.cos(az) * 22, 20, Math.sin(az) * 22);
+    }
+    const skyMesh = skyMeshRef.current;
+    const skyMat = skyMatRef.current;
+    const themePalette = sky ?? (dark ? SKY.dark : SKY.light);
+    if (cfg.background === 'transparent') {
+      if (skyMesh) skyMesh.visible = false;
+      scene.background = null;
+      renderer.setClearColor(0x000000, 0);
+    } else {
+      if (skyMesh) skyMesh.visible = true;
+      renderer.setClearColor(0x000000, 1);
+      const bg = cfg.background === 'sky' ? SKY.light
+        : cfg.background === 'studio'
+          ? { top: 0x3a3f46, mid: 0x6b7280, horizon: 0xd6d9de }
+          : themePalette;
+      if (skyMat) {
+        (skyMat.uniforms.topColor.value as THREE.Color).set(bg.top);
+        (skyMat.uniforms.midColor.value as THREE.Color).set(bg.mid);
+        (skyMat.uniforms.horizonColor.value as THREE.Color).set(bg.horizon);
+      }
+    }
+    const ratio = cfg.quality === 'draft' ? Math.min(1, cfg.scale) : cfg.scale;
+    renderer.setPixelRatio(ratio);
+    renderer.setSize(w, h);
+    scene.traverse((node) => {
+      const mesh = node as THREE.Mesh;
+      if (mesh.material) (mesh.material as THREE.Material).needsUpdate = true;
+    });
+    renderer.render(scene, camera);
+    renderer.domElement.toBlob((blob) => {
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${projectName || 'sanad-arc'}-render.png`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      // Restore live view (theme background + normal pixel ratio).
+      if (skyMesh) skyMesh.visible = true;
+      renderer.setClearColor(0x000000, 1);
+      if (skyMat) {
+        (skyMat.uniforms.topColor.value as THREE.Color).set(themePalette.top);
+        (skyMat.uniforms.midColor.value as THREE.Color).set(themePalette.mid);
+        (skyMat.uniforms.horizonColor.value as THREE.Color).set(themePalette.horizon);
+      }
+      renderer.setPixelRatio(prevRatio);
+      renderer.setSize(w, h);
+    }, 'image/png');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renderRequest]);
   const homeNonceRef = useRef(0);
   useEffect(() => {
     if (!homeNonce || homeNonce === homeNonceRef.current) return;
@@ -287,21 +518,202 @@ export default function View3D({
   return (
     <div className="relative h-full min-h-[240px] w-full" dir="ltr">
       <div ref={mountRef} className="absolute inset-0" />
-      <div className="pointer-events-none absolute bottom-3 left-3 rounded bg-white/90 px-3 py-1.5 text-xs text-slate-600 shadow">
+      <div className="sa-hint-pill pointer-events-none absolute bottom-3 left-3">
         {hint}
       </div>
     </div>
   );
 }
 
+function roundedRectShape(w: number, h: number, r: number): THREE.Shape {
+  const x = -w / 2;
+  const y = -h / 2;
+  const shape = new THREE.Shape();
+  shape.moveTo(x + r, y);
+  shape.lineTo(x + w - r, y);
+  shape.quadraticCurveTo(x + w, y, x + w, y + r);
+  shape.lineTo(x + w, y + h - r);
+  shape.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  shape.lineTo(x + r, y + h);
+  shape.quadraticCurveTo(x, y + h, x, y + h - r);
+  shape.lineTo(x, y + r);
+  shape.quadraticCurveTo(x, y, x + r, y);
+  return shape;
+}
+
+let blobShadowTexture: THREE.Texture | null = null;
+function getBlobShadowTexture(): THREE.Texture {
+  if (blobShadowTexture) return blobShadowTexture;
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const gradient = ctx.createRadialGradient(128, 128, 10, 128, 128, 128);
+    gradient.addColorStop(0, 'rgba(10,25,40,0.55)');
+    gradient.addColorStop(0.62, 'rgba(10,25,40,0.28)');
+    gradient.addColorStop(1, 'rgba(10,25,40,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 256, 256);
+  }
+  blobShadowTexture = new THREE.CanvasTexture(canvas);
+  return blobShadowTexture;
+}
+
+/** Compact presentation plinth fitted to the model bounds + a small
+ * margin: beveled rounded slab, lighter inlaid top with a subtle
+ * drafting grid clipped to the top face only, edge highlight, and a
+ * soft contact-shadow blob beneath. Returns theme-tracked materials. */
+function buildPlinth(
+  group: THREE.Group,
+  bounds: THREE.Box3 | null,
+  dark: boolean,
+  skyPalette?: SkyPalette,
+): { mat: THREE.MeshStandardMaterial | THREE.LineBasicMaterial; role: PlinthRole }[] {
+  const palette = skyPalette ?? (dark ? SKY.dark : SKY.light);
+  const mats: { mat: THREE.MeshStandardMaterial | THREE.LineBasicMaterial; role: PlinthRole }[] = [];
+  const track = <T extends THREE.MeshStandardMaterial | THREE.LineBasicMaterial>(
+    mat: T, role: PlinthRole,
+  ): T => {
+    mats.push({ mat, role });
+    return mat;
+  };
+
+  // Empty model: modest default plinth under the home target.
+  const minX = bounds ? bounds.min.x : -1.5;
+  const maxX = bounds ? bounds.max.x : 6.5;
+  const minZ = bounds ? bounds.min.z : -6;
+  const maxZ = bounds ? bounds.max.z : 2;
+  const topY = (bounds ? bounds.min.y : 0) - 0.015;
+  const spanX = Math.max(maxX - minX, 0.5);
+  const spanZ = Math.max(maxZ - minZ, 0.5);
+  const margin = Math.max(0.8, Math.min(2, Math.max(spanX, spanZ) * 0.13));
+  const w = spanX + margin * 2;
+  const d = spanZ + margin * 2;
+  const cx = (minX + maxX) / 2;
+  const cz = (minZ + maxZ) / 2;
+  const thickness = Math.max(0.24, Math.min(0.6, Math.hypot(w, d) * 0.035));
+  const radius = Math.min(0.4, w * 0.06, d * 0.06);
+  const bevel = Math.min(0.07, thickness * 0.3);
+
+  // Beveled slab: extruded rounded rect (shape Y maps to world -Z,
+  // extrusion depth to world +Y after the -90° X rotation).
+  const slabGeo = new THREE.ExtrudeGeometry(
+    roundedRectShape(w - bevel * 2, d - bevel * 2, radius),
+    {
+      depth: Math.max(thickness - bevel * 2, 0.05),
+      bevelEnabled: true,
+      bevelThickness: bevel,
+      bevelSize: bevel,
+      bevelSegments: 3,
+      curveSegments: 10,
+    },
+  );
+  const slab = new THREE.Mesh(
+    slabGeo,
+    track(new THREE.MeshStandardMaterial({
+      color: palette.plinth, roughness: 0.82, metalness: 0.02,
+    }), 'plinth'),
+  );
+  slab.rotation.x = -Math.PI / 2;
+  // Extrusion spans local z [-bevel, thickness-bevel]; offset so the
+  // slab's top peak lands exactly on topY.
+  slab.position.set(cx, topY - thickness + bevel, cz);
+  slab.castShadow = true;
+  slab.receiveShadow = true;
+  group.add(slab);
+
+  // Edge highlight along the slab rim.
+  const rim = new THREE.LineSegments(
+    new THREE.EdgesGeometry(slabGeo, 28),
+    track(new THREE.LineBasicMaterial({
+      color: palette.plinthEdge, transparent: true, opacity: 0.55,
+    }), 'plinthEdge'),
+  );
+  rim.rotation.copy(slab.rotation);
+  rim.position.copy(slab.position);
+  rim.raycast = () => undefined;
+  group.add(rim);
+
+  // Inlaid top face, inset from the bevel.
+  const inset = bevel + 0.09;
+  const topGeo = new THREE.ShapeGeometry(
+    roundedRectShape(w - inset * 2, d - inset * 2, Math.max(radius - inset * 0.5, 0.05)),
+    10,
+  );
+  const top = new THREE.Mesh(
+    topGeo,
+    track(new THREE.MeshStandardMaterial({
+      color: palette.plinthTop, roughness: 0.94, metalness: 0,
+    }), 'plinthTop'),
+  );
+  top.rotation.x = -Math.PI / 2;
+  top.position.set(cx, topY + 0.002, cz);
+  top.receiveShadow = true;
+  group.add(top);
+
+  // Subtle drafting grid on the plinth top only, clipped to the inset.
+  const gridW = w - inset * 2;
+  const gridD = d - inset * 2;
+  const spacing = Math.max(1, Math.ceil(Math.max(gridW, gridD) / 36));
+  const points: number[] = [];
+  for (let x = Math.ceil((cx - gridW / 2) / spacing) * spacing;
+    x <= cx + gridW / 2 + 0.001; x += spacing) {
+    points.push(x, topY + 0.006, cz - gridD / 2, x, topY + 0.006, cz + gridD / 2);
+  }
+  for (let z = Math.ceil((cz - gridD / 2) / spacing) * spacing;
+    z <= cz + gridD / 2 + 0.001; z += spacing) {
+    points.push(cx - gridW / 2, topY + 0.006, z, cx + gridW / 2, topY + 0.006, z);
+  }
+  const gridGeo = new THREE.BufferGeometry();
+  gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
+  const grid = new THREE.LineSegments(
+    gridGeo,
+    track(new THREE.LineBasicMaterial({
+      color: palette.grid, transparent: true, opacity: 0.34, depthWrite: false,
+    }), 'grid'),
+  );
+  grid.raycast = () => undefined;
+  group.add(grid);
+
+  // Soft contact shadow floating just beneath the plinth.
+  const blob = new THREE.Mesh(
+    new THREE.PlaneGeometry(w * 1.3, d * 1.3),
+    new THREE.MeshBasicMaterial({
+      map: getBlobShadowTexture(),
+      transparent: true,
+      opacity: dark ? 0.5 : 0.75,
+      depthWrite: false,
+    }),
+  );
+  blob.rotation.x = -Math.PI / 2;
+  blob.position.set(cx, topY - thickness - Math.max(0.3, thickness * 0.9), cz);
+  blob.raycast = () => undefined;
+  group.add(blob);
+
+  return mats;
+}
+
 function material(kind: string, selected: boolean): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({
-    color: selected ? 0xfca5a5 : (COLORS[kind] ?? 0xcccccc),
-    roughness: 0.85,
-    metalness: 0.02,
-    transparent: kind === 'window',
-    opacity: kind === 'window' ? 0.55 : 1,
+  const spec = MATERIAL_SPECS[kind] ?? { color: 0xcccccc, roughness: 0.85, metalness: 0.02 };
+  const mat = new THREE.MeshStandardMaterial({
+    color: spec.color,
+    roughness: spec.roughness,
+    metalness: spec.metalness,
+    transparent: spec.transparent ?? false,
+    opacity: spec.opacity ?? 1,
   });
+  if (kind === 'window') {
+    // Glass: slight sky reflection tint, never fully opaque.
+    mat.envMapIntensity = 1.2;
+    mat.side = THREE.DoubleSide;
+  }
+  if (selected) {
+    // Selection glow keeps the material readable (no flat red fill).
+    mat.emissive = new THREE.Color(0xb45309);
+    mat.emissiveIntensity = kind === 'window' ? 0.35 : 0.42;
+  }
+  return mat;
 }
 
 function box(
@@ -319,9 +731,19 @@ function box(
   if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), material(kind, selected));
   mesh.position.set(x, y, z);
-  mesh.castShadow = true;
+  mesh.castShadow = kind !== 'window';
   mesh.receiveShadow = true;
   mesh.userData.elementId = elementId;
+  if (selected) {
+    // Crisp amber edge outline on top of the emissive glow. Raycast
+    // disabled so selection clicks still land on the solid geometry.
+    const edges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(mesh.geometry),
+      new THREE.LineBasicMaterial({ color: 0xd97706 }),
+    );
+    edges.raycast = () => undefined;
+    mesh.add(edges);
+  }
   parent.add(mesh);
 }
 
@@ -382,9 +804,52 @@ function buildModel(model: THREE.Group, state: View3DState, selectedId: string |
         box(group, opening.id, 'wall', opening.id === selectedId,
           opening.width, height - lintelBase, thickness,
           cx, lintelBase + (height - lintelBase) / 2, 0);
-        box(group, opening.id, opening.kind, opening.id === selectedId,
-          opening.width, opening.oHeight, Math.min(0.05, thickness),
-          cx, opening.sill + opening.oHeight / 2, 0);
+        // Leaf/glass inset, framed: aluminum frame + mullion for
+        // windows; wood leaf with raised panels + brass handles for
+        // doors. All detail parts carry the opening's elementId.
+        const openingSelected = opening.id === selectedId;
+        const leafDepth = Math.min(0.05, thickness);
+        const frameDepth = Math.max(leafDepth, Math.min(thickness * 0.92, 0.14));
+        const frameW = 0.055;
+        const cy = opening.sill + opening.oHeight / 2;
+        box(group, opening.id, opening.kind, openingSelected,
+          opening.width, opening.oHeight, leafDepth, cx, cy, 0);
+        for (const sideSign of [-1, 1]) {
+          box(group, opening.id, 'frame', openingSelected,
+            frameW, opening.oHeight, frameDepth,
+            cx + sideSign * (opening.width / 2 - frameW / 2), cy, 0);
+        }
+        box(group, opening.id, 'frame', openingSelected,
+          opening.width, frameW, frameDepth,
+          cx, opening.sill + opening.oHeight - frameW / 2, 0);
+        if (opening.kind === 'window') {
+          box(group, opening.id, 'frame', openingSelected,
+            opening.width, frameW, frameDepth, cx, opening.sill + frameW / 2, 0);
+          if (opening.width > 0.7) {
+            box(group, opening.id, 'frame', openingSelected,
+              0.04, opening.oHeight - frameW * 2, frameDepth * 0.8, cx, cy, 0);
+          }
+        } else {
+          for (const panelY of [0.32, 0.72]) {
+            box(group, opening.id, 'doorPanel', openingSelected,
+              opening.width * 0.6, opening.oHeight * 0.3, leafDepth + 0.018,
+              cx, opening.sill + opening.oHeight * panelY, 0);
+          }
+          for (const sideSign of [-1, 1]) {
+            const handle = new THREE.Mesh(
+              new THREE.SphereGeometry(0.035, 16, 12),
+              material('handle', openingSelected),
+            );
+            handle.position.set(
+              opening.offset + opening.width - 0.13,
+              Math.min(1.02, opening.sill + opening.oHeight * 0.48),
+              sideSign * (leafDepth / 2 + 0.035),
+            );
+            handle.castShadow = true;
+            handle.userData.elementId = opening.id;
+            group.add(handle);
+          }
+        }
         cursor = opening.offset + opening.width;
       }
       const tail = length - cursor;
@@ -431,5 +896,35 @@ function buildModel(model: THREE.Group, state: View3DState, selectedId: string |
       box(group, el.id, 'beam', selected, length, depth, width, length / 2, -depth / 2, 0);
     }
     // door/window render inside their host wall decomposition; generic: none.
+  }
+  // SA-023: rooms as translucent volumes from the core-derived boundary.
+  for (const room of state.rooms ?? []) {
+    if (!room.boundary || room.boundary.outer.length < 3) continue;
+    const el = state.elements.find((e) => e.id === room.element_id);
+    if (!el || el.kind.kind !== 'room') continue;
+    const shape = new THREE.Shape();
+    room.boundary.outer.forEach((pt, i) =>
+      (i === 0 ? shape.moveTo(pt.x, pt.y) : shape.lineTo(pt.x, pt.y)));
+    shape.closePath();
+    for (const hole of room.boundary.holes) {
+      const path = new THREE.Path();
+      hole.forEach((pt, i) => (i === 0 ? path.moveTo(pt.x, pt.y) : path.lineTo(pt.x, pt.y)));
+      path.closePath();
+      shape.holes.push(path);
+    }
+    const height = room.area_m2 && room.volume_m3 && room.area_m2 > 0
+      ? room.volume_m3 / room.area_m2 : 2.7;
+    const geometry = new THREE.ExtrudeGeometry(shape, {
+      depth: Math.max(0.1, height - 0.05), bevelEnabled: false,
+    });
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+      color: room.element_id === selectedId ? 0xf59e0b : 0x38bdf8,
+      transparent: true, opacity: room.element_id === selectedId ? 0.22 : 0.1,
+      roughness: 0.4, depthWrite: false,
+    }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.y = elevation(el.kind.level) + 0.02;
+    mesh.userData.elementId = room.element_id;
+    model.add(mesh);
   }
 }

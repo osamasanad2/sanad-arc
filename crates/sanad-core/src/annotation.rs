@@ -98,11 +98,15 @@ impl Project {
         match reference {
             RefPoint::Free { point: p } => Some(*p),
             RefPoint::ElementStart { element_id } => match self.element(*element_id)?.kind() {
-                ElementKind::Wall { start, .. } | ElementKind::Beam { start, .. } => Some(*start),
+                ElementKind::Wall { start, .. }
+                | ElementKind::Beam { start, .. }
+                | ElementKind::RoomSeparator { start, .. } => Some(*start),
                 _ => None,
             },
             RefPoint::ElementEnd { element_id } => match self.element(*element_id)?.kind() {
-                ElementKind::Wall { end, .. } | ElementKind::Beam { end, .. } => Some(*end),
+                ElementKind::Wall { end, .. }
+                | ElementKind::Beam { end, .. }
+                | ElementKind::RoomSeparator { end, .. } => Some(*end),
                 _ => None,
             },
             RefPoint::ElementCenter { element_id } => {
@@ -154,6 +158,11 @@ impl Project {
                             start.y.value() + (end.y.value() - start.y.value()) / length * along,
                         )
                     }
+                    ElementKind::Room { location, .. } => Some(*location),
+                    ElementKind::RoomSeparator { start, end, .. } => point(
+                        (start.x.value() + end.x.value()) / 2.0,
+                        (start.y.value() + end.y.value()) / 2.0,
+                    ),
                     ElementKind::Generic => None,
                 }
             }

@@ -1,9 +1,10 @@
 // SA-019 Properties palette: type selector (SA-020: functional via core
 // ChangeType), dimensions from core state/takeoff, editable name
 // via RenameElement, view properties when nothing is selected, takeoff.
-import { fmt, type CoreResponse, type ElementState, type ProjectState } from '../model';
+import { type CoreResponse, type ElementState, type ProjectState } from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
+import { uQuantity } from '../units';
 
 interface Props {
   s: ShellStrings;
@@ -41,10 +42,10 @@ function Row({ k, v }: { k: string; v: string }): JSX.Element {
 
 export default function PropertiesPalette(p: Props): JSX.Element {
   const { s, t, state, selected } = p;
-  const family = selected && selected.kind.kind !== 'generic' ? selected.kind.kind : null;
+  const family = selected && 'type_id' in selected.kind ? selected.kind.kind : null;
   const familyTypes = family ? (state?.types ?? []).filter((ty) => ty.kind.family === family) : [];
   const currentTypeId =
-    selected && selected.kind.kind !== 'generic' ? selected.kind.type_id : '';
+    selected && 'type_id' in selected.kind ? selected.kind.type_id : '';
   return (
     <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-s border-slate-300 bg-white">
       <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
@@ -132,7 +133,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                         {t.measures[tot.measure]}
                       </td>
                       <td className={`py-1 font-mono ${p.rtl ? 'text-left' : 'text-right'}`} dir="ltr">
-                        {fmt(tot.value)} {tot.unit}
+                        {uQuantity(tot.value, tot.measure)}
                       </td>
                     </tr>
                   ))}

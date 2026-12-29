@@ -9,6 +9,8 @@ edition = "2021"
 # and v4 pulls a randomness source that blocks wasm32-unknown-unknown.
 uuid = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+# SA-023 polygon booleans (ADR-0007 Phase 2); wrapped by geometry2d.
+i_overlay = "9.5"
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
