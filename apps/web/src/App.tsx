@@ -15,6 +15,7 @@ import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
+import VoicePanel from './shell/VoicePanel';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
   studioDefinitionJson, defFromStudioJson,
@@ -351,7 +352,9 @@ export default function App(): JSX.Element {
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [aiMode, setAiMode] = useState<AiMode | null>(null);
+  const [aiMode, setAiMode] = useState<AiMode | 'image' | null>(null);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [arRequest, setArRequest] = useState<{ nonce: number } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [levelElevOpen, setLevelElevOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
@@ -1479,6 +1482,16 @@ export default function App(): JSX.Element {
       case 'ai:open': setAiMode('ask'); break;
       case 'ai:propose': setAiMode('propose'); break;
       case 'ai:check': setAiMode('check'); break;
+      case 'ai:image': setAiMode('image'); break;
+      case 'voice:open': setVoiceOpen(true); break;
+      case 'voice:home':
+        if (state?.initialized) { open3d(); setHomeNonce((n) => n + 1); }
+        else setHint(s.needProject);
+        break;
+      case 'ar:open':
+        if (state?.initialized) { open3d(); setArRequest({ nonce: Date.now() }); }
+        else setHint(s.needProject);
+        break;
       case 'undo': dispatch({ contract_version: 1, op: 'undo' }); break;
       case 'redo': dispatch({ contract_version: 1, op: 'redo' }); break;
       case 'delete': deleteSelected(); break;
@@ -1556,6 +1569,9 @@ export default function App(): JSX.Element {
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
       case 'AI': setAiMode('ask'); break;
+      case 'VOICE': setVoiceOpen(true); break;
+      case 'IMG2BIM': case 'IMAGE': setAiMode('image'); break;
+      case 'AR': dispatchAction('ar:open'); break;
       case 'CT': dispatchAction('discipline:cable_tray'); break;
       case 'DU': dispatchAction('discipline:duct_rectangular'); break;
       case 'PI': dispatchAction('discipline:pipe'); break;
@@ -2698,6 +2714,12 @@ export default function App(): JSX.Element {
           className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
           <Icon name="search" size={15} /> {s.searchCommands}
         </button>
+        <button type="button" onClick={() => setVoiceOpen(true)} aria-pressed={voiceOpen}
+          title={s.toolTips.voiceTool ?? s.tools.voiceTool} aria-label={s.tools.voiceTool}
+          className="ms-2 flex shrink-0 items-center gap-1.5 rounded-full bg-slate-800 px-2.5 py-1 text-[13px] font-semibold text-slate-100 hover:bg-slate-700">
+          <Icon name="mic" size={15} />
+          <span className="max-[1100px]:hidden">{s.tools.voiceTool}</span>
+        </button>
         <button type="button" disabled={!hasProject} aria-pressed={historyOpen}
           title={s.designHistoryTip} aria-label={s.tools.designHistory}
           onClick={() => setHistoryOpen(true)}
@@ -3326,7 +3348,7 @@ export default function App(): JSX.Element {
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings} env={env}
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
-                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay} animFrame={animFrame}
+                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay} animFrame={animFrame} arRequest={arRequest} lang={lang}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
                   onMeshDrag={(id, delta, indices) => {
                     if (meshSelection && meshSelection.elementId === id) {
@@ -4199,6 +4221,10 @@ export default function App(): JSX.Element {
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}
           selectedId={selectedId} activeLevelId={activeLevelId}
           dispatch={dispatch} execute={execute} onClose={() => setAiMode(null)} />
+      )}
+      {voiceOpen && (
+        <VoicePanel lang={lang} onAction={dispatchAction}
+          onClose={() => setVoiceOpen(false)} />
       )}
       {historyOpen && response && (
         <DesignHistoryPanel response={response} lang={lang} author={author}
