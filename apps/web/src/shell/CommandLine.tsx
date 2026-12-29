@@ -68,8 +68,8 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
       className="pointer-events-none absolute inset-x-0 bottom-3 z-30 flex justify-center px-2">
       <div className="pointer-events-auto origin-bottom transition-all duration-300 ease-out"
         style={{
-          width: expanded ? 'min(460px,100%)' : 'min(240px,70%)',
-          transform: expanded ? 'scale(1)' : 'scale(0.82)',
+          width: expanded ? 'min(560px,100%)' : 'min(300px,78%)',
+          transform: expanded ? 'scale(1)' : 'scale(0.9)',
           opacity: expanded ? 1 : 0.78,
         }}
         onMouseEnter={() => setHovered(true)}
@@ -96,7 +96,7 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
             ))}
           </div>
         )}
-        <div className={`flex items-center gap-2 rounded-xl border bg-white/95 py-1.5 pe-2 ps-3 shadow-2xl backdrop-blur transition ${
+        <div className={`flex items-center gap-2.5 rounded-2xl border bg-white/95 py-2.5 pe-3 ps-4 shadow-2xl backdrop-blur transition ${
           focused ? 'border-sky-500 ring-2 ring-sky-300/60' : 'border-slate-300/90'}`}>
           <span className="shrink-0 font-mono text-[13px] font-bold text-sky-800">
             {prompt}:
@@ -139,7 +139,7 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
             title={echo}
             aria-label={prompt}
             autoComplete="off" autoCapitalize="characters" spellCheck={false}
-            className="min-w-0 flex-1 bg-transparent font-mono text-[15px] font-medium uppercase outline-none placeholder:font-sans placeholder:text-[13px] placeholder:normal-case placeholder:text-slate-400"
+            className="min-w-0 flex-1 bg-transparent font-mono text-[17px] font-semibold uppercase outline-none placeholder:font-sans placeholder:text-[14px] placeholder:normal-case placeholder:text-slate-400"
           />
           <kbd className="hidden shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-500 sm:block">
             Enter

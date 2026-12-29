@@ -191,6 +191,14 @@ pub enum TypeKind {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
     },
+    /// SA-034 Sanad Component type: catalog key + parametric size.
+    Component {
+        component: String,
+        width: Quantity<Length>,
+        depth: Quantity<Length>,
+        height: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
     /// SA-033 editable mesh type; geometry lives on the instance.
     Mesh { material_id: Option<MaterialId> },
 }
@@ -219,6 +227,7 @@ impl TypeKind {
             TypeKind::Roof { .. } => "roof",
             TypeKind::Ramp { .. } => "ramp",
             TypeKind::Ceiling { .. } => "ceiling",
+            TypeKind::Component { .. } => "component",
             TypeKind::Mesh { .. } => "mesh",
         }
     }
@@ -233,7 +242,8 @@ impl TypeKind {
             | TypeKind::Roof { material_id, .. }
             | TypeKind::Ramp { material_id, .. }
             | TypeKind::Ceiling { material_id, .. }
-            | TypeKind::Mesh { material_id } => *material_id,
+            | TypeKind::Component { material_id, .. } => *material_id,
+            TypeKind::Mesh { material_id } => *material_id,
             TypeKind::Door { .. } | TypeKind::Window { .. } => None,
         }
     }
@@ -362,6 +372,16 @@ pub enum ElementKind {
         #[serde(default)]
         elevation_offset: Quantity<Length>,
     },
+    /// SA-034 placed Sanad Component (furniture/car/tree/fixture...).
+    Component {
+        type_id: TypeId,
+        level: LevelId,
+        position: Point2,
+        #[serde(default)]
+        rotation: Quantity<Angle>,
+        #[serde(default)]
+        elevation_offset: Quantity<Length>,
+    },
     /// SA-033 editable mesh: world-coordinate vertices + face index
     /// loops. `level` is the datum the mesh belongs to (plan
     /// visibility); vertex z is absolute elevation.
@@ -390,6 +410,7 @@ impl ElementKind {
             ElementKind::Roof { .. } => "roof",
             ElementKind::Ramp { .. } => "ramp",
             ElementKind::Ceiling { .. } => "ceiling",
+            ElementKind::Component { .. } => "component",
             ElementKind::Mesh { .. } => "mesh",
         }
     }
@@ -409,6 +430,7 @@ impl ElementKind {
             | ElementKind::Roof { type_id, .. }
             | ElementKind::Ramp { type_id, .. }
             | ElementKind::Ceiling { type_id, .. }
+            | ElementKind::Component { type_id, .. }
             | ElementKind::Mesh { type_id, .. } => Some(*type_id),
         }
     }
@@ -432,7 +454,8 @@ impl ElementKind {
             | ElementKind::Roof { type_id, .. }
             | ElementKind::Ramp { type_id, .. }
             | ElementKind::Ceiling { type_id, .. }
-            | ElementKind::Mesh { type_id, .. } => *type_id = new_type_id,
+            | ElementKind::Component { type_id, .. } => *type_id = new_type_id,
+            ElementKind::Mesh { type_id, .. } => *type_id = new_type_id,
         }
         Some(kind)
     }
@@ -743,6 +766,23 @@ impl Project {
                 TypeKind::Column { width, depth, .. } | TypeKind::Beam { width, depth, .. } => {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.depth_invalid", "depth", *depth)?;
+                }
+                TypeKind::Component {
+                    component,
+                    width,
+                    depth,
+                    height,
+                    ..
+                } => {
+                    if crate::components::catalog_entry(component).is_none() {
+                        return Err(err(
+                            "type.component_unknown",
+                            format!("unknown Sanad Component '{component}'"),
+                        ));
+                    }
+                    check_positive("type.width_invalid", "width", *width)?;
+                    check_positive("type.depth_invalid", "depth", *depth)?;
+                    check_positive("type.height_invalid", "height", *height)?;
                 }
                 TypeKind::Door { width, height } => {
                     check_positive("type.width_invalid", "width", *width)?;
@@ -1164,6 +1204,27 @@ impl Project {
                     return Err(err(
                         "ceiling.offset_invalid",
                         "ceiling offset must be finite within +/-10 m",
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Component {
+                type_id,
+                level,
+                position,
+                rotation,
+                elevation_offset,
+            } => {
+                self.require_type("component.type_not_found", *type_id, "component")?;
+                self.require_level("component.level_not_found", *level)?;
+                if !position.x.is_finite()
+                    || !position.y.is_finite()
+                    || !rotation.is_finite()
+                    || !elevation_offset.is_finite()
+                {
+                    return Err(err(
+                        "component.not_finite",
+                        "position/rotation/offset must be finite",
                     ));
                 }
                 Ok(())

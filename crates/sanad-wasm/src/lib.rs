@@ -23,6 +23,7 @@ use sanad_core::bim::{
 };
 use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
 use sanad_core::command::{Command, CopyToLevelItem, ValidationResult};
+use sanad_core::components::{component_catalog, ComponentCatalogEntry, ComponentComputed};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
@@ -539,6 +540,9 @@ struct StateDto {
     roofs: Vec<RoofComputed>,
     ramps: Vec<RampComputed>,
     ceilings: Vec<CeilingComputed>,
+    /// SA-034 Sanad Components catalog + computed instances.
+    component_catalog: Vec<ComponentCatalogEntry>,
+    components: Vec<ComponentComputed>,
     /// SA-033 derived mesh values, edges and manifold warnings.
     meshes: Vec<MeshComputed>,
 }
@@ -924,6 +928,8 @@ impl SessionCore {
                 roofs: project.roofs_computed(),
                 ramps: project.ramps_computed(),
                 ceilings: project.ceilings_computed(),
+                component_catalog: component_catalog(),
+                components: project.components_computed(),
                 meshes: project.meshes_computed(),
                 room_tags: project.room_tags().to_vec(),
             },

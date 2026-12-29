@@ -123,7 +123,8 @@ impl Project {
                         (start.x.value() + end.x.value()) / 2.0,
                         (start.y.value() + end.y.value()) / 2.0,
                     ),
-                    ElementKind::Column { position, .. } => Some(*position),
+                    ElementKind::Column { position, .. }
+                    | ElementKind::Component { position, .. } => Some(*position),
                     ElementKind::Floor { boundary, .. }
                     | ElementKind::Roof { boundary, .. }
                     | ElementKind::Ceiling { boundary, .. } => {

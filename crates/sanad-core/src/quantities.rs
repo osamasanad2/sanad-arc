@@ -256,6 +256,23 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
             }
         }
+        ElementKind::Component { .. } => {
+            if let Some(c) = project
+                .components_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Area,
+                    c.footprint_area_m2,
+                ));
+                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+                lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+            }
+        }
         ElementKind::Mesh {
             vertices, faces, ..
         } => {

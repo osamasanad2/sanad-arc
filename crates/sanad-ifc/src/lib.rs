@@ -653,6 +653,29 @@ impl Writer {
                 TypeKind::Ceiling { .. } => {
                     self.add("IFCCOVERINGTYPE", format!("{head},$,$,.CEILING."))
                 }
+                TypeKind::Component { component, .. } => {
+                    // SA-034: furnishing/light/sanitary types where IFC4
+                    // has them; proxy type otherwise (car/tree/curtain).
+                    let cat = sanad_core::components::catalog_entry(component)
+                        .map(|c| c.category)
+                        .unwrap_or("");
+                    match cat {
+                        "Lighting" => {
+                            self.add("IFCLIGHTFIXTURETYPE", format!("{head},$,$,.NOTDEFINED."))
+                        }
+                        "Bath" => self.add(
+                            "IFCSANITARYTERMINALTYPE",
+                            format!("{head},$,$,.NOTDEFINED."),
+                        ),
+                        "Furniture" | "Kitchen" | "Interior" => {
+                            self.add("IFCFURNITURETYPE", format!("{head},$,$,.NOTDEFINED."))
+                        }
+                        _ => self.add(
+                            "IFCBUILDINGELEMENTPROXYTYPE",
+                            format!("{head},$,$,.NOTDEFINED."),
+                        ),
+                    }
+                }
                 TypeKind::Mesh { .. } => self.add(
                     "IFCBUILDINGELEMENTPROXYTYPE",
                     format!("{head},$,$,.NOTDEFINED."),
@@ -1380,6 +1403,74 @@ impl Writer {
                     );
                     self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 }
+                (entity, key)
+            }
+            ElementKind::Component {
+                type_id,
+                level,
+                position,
+                rotation,
+                elevation_offset,
+            } => {
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let (comp_key, w, d, h) = match project.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Component {
+                        component,
+                        width,
+                        depth,
+                        height,
+                        ..
+                    }) => (
+                        component.clone(),
+                        width.value(),
+                        depth.value(),
+                        height.value(),
+                    ),
+                    _ => (String::new(), 0.0, 0.0, 0.0),
+                };
+                let cat = sanad_core::components::catalog_entry(&comp_key)
+                    .map(|c| c.category)
+                    .unwrap_or("");
+                let dir = (rotation.value().cos(), rotation.value().sin(), 0.0);
+                let placement = self.placement(
+                    Some(storey.placement),
+                    (
+                        position.x.value(),
+                        position.y.value(),
+                        elevation_offset.value(),
+                    ),
+                    Some(dir),
+                );
+                // Bounding-box body (footprint x height); detailed parts
+                // stay in the Sanad model / SanadParameters.
+                let profile = self.rect_profile(w, d, (0.0, 0.0));
+                let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                let shape = self.body_shape(profile, pos, h);
+                let (entity_name, predefined) = match cat {
+                    "Lighting" => ("IFCLIGHTFIXTURE", ".NOTDEFINED."),
+                    "Bath" => ("IFCSANITARYTERMINAL", ".NOTDEFINED."),
+                    "Furniture" | "Kitchen" | "Interior" => {
+                        ("IFCFURNISHINGELEMENT", ".NOTDEFINED.")
+                    }
+                    _ => ("IFCBUILDINGELEMENTPROXY", ".NOTDEFINED."),
+                };
+                let entity = self.add(
+                    entity_name,
+                    format!("{head},#{placement},#{shape},$,{predefined}"),
+                );
+                let qto = self.quantities(
+                    id,
+                    "Qto_ComponentBaseQuantities",
+                    &[
+                        ("Width", "length", w),
+                        ("Depth", "length", d),
+                        ("Height", "length", h),
+                        ("GrossArea", "area", w * d),
+                        ("GrossVolume", "volume", w * d * h),
+                    ],
+                );
+                self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 (entity, key)
             }
             ElementKind::Mesh {
@@ -2164,6 +2255,70 @@ mod tests {
             "IFCCOVERINGTYPE(",
             "Qto_StairFlightBaseQuantities",
             "Qto_RoofBaseQuantities",
+        ] {
+            assert!(ifc.contains(needle), "missing {needle}");
+        }
+        assert_structurally_valid(&ifc);
+    }
+
+    #[test]
+    fn component_export_entities() {
+        // SA-034: sofa -> furnishing, light -> light fixture, car -> proxy.
+        let mut project = Project::empty();
+        let mut apply = |command: Command| {
+            assert_eq!(
+                CommandBus::apply(&command, &mut project),
+                ValidationResult::Ok,
+                "{command:?}"
+            );
+        };
+        apply(Command::CreateProject {
+            id: uuid(1),
+            name: "P".into(),
+        });
+        apply(Command::CreateLevel {
+            id: LevelId::new(uuid(10)),
+            name: "L0".into(),
+            elevation: len(0.0),
+        });
+        for (n, name, key, w, d, h, z) in [
+            (40, "Sofa", "sofa", 2.0, 0.9, 0.85, 0.0),
+            (41, "Ceiling Light", "ceiling_light", 0.4, 0.4, 0.12, 2.6),
+            (42, "Car", "car", 4.5, 1.8, 1.45, 0.0),
+        ] {
+            apply(Command::CreateType {
+                id: TypeId::new(uuid(n)),
+                name: name.into(),
+                kind: TypeKind::Component {
+                    component: key.into(),
+                    width: len(w),
+                    depth: len(d),
+                    height: len(h),
+                    material_id: None,
+                },
+                parameters: Parameters::new(),
+            });
+            apply(Command::AddBimElement {
+                id: ElementId::new(uuid(100 + n)),
+                name: name.into(),
+                kind: ElementKind::Component {
+                    type_id: TypeId::new(uuid(n)),
+                    level: LevelId::new(uuid(10)),
+                    position: sanad_core::bim::Point2::new(n as f64, 1.0).unwrap(),
+                    rotation: sanad_core::units::Quantity::try_new(0.0).unwrap(),
+                    elevation_offset: len(z),
+                },
+                parameters: Parameters::new(),
+            });
+        }
+        let ifc = export_ifc(&project).unwrap();
+        for needle in [
+            "IFCFURNISHINGELEMENT(",
+            "IFCFURNITURETYPE(",
+            "IFCLIGHTFIXTURE(",
+            "IFCLIGHTFIXTURETYPE(",
+            "IFCBUILDINGELEMENTPROXY(",
+            "Qto_ComponentBaseQuantities",
         ] {
             assert!(ifc.contains(needle), "missing {needle}");
         }

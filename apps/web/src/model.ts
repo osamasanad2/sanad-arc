@@ -41,6 +41,8 @@ export type ElementKind =
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
   | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
       elevation_offset: number }
+  | { kind: 'component'; type_id: string; level: string; position: Point;
+      rotation: number; elevation_offset: number }
   | { kind: 'mesh'; type_id: string; level: string | null;
       vertices: Point3[]; faces: number[][] };
 export type ElementState = {
@@ -69,6 +71,8 @@ export type TypeKind =
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
+  | { family: 'component'; component: string; width: number; depth: number;
+      height: number; material_id: string | null }
   | { family: 'mesh'; material_id: string | null };
 export type TypeState = { id: string; name: string; kind: TypeKind };
 export type Family = TypeKind['family'];
@@ -141,7 +145,20 @@ export type ProjectState = {
   roofs?: RoofComputedState[];
   ramps?: RampComputedState[];
   ceilings?: CeilingComputedState[];
+  component_catalog?: ComponentCatalogEntry[];
+  components?: ComponentComputedState[];
   meshes?: MeshComputedState[];
+};
+export type ComponentCatalogEntry = {
+  key: string; name: string; category: string; width_m: number; depth_m: number;
+  height_m: number; elevation_offset_m: number; symbol: string;
+};
+export type ComponentPart = { shape: string; center: [number, number, number];
+  size: [number, number, number]; role: string };
+export type ComponentComputedState = {
+  element_id: string; key: string; category: string; width_m: number;
+  depth_m: number; height_m: number; footprint_area_m2: number; volume_m3: number;
+  footprint: Point[]; parts: ComponentPart[];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -195,7 +212,8 @@ export type CoreResponse = {
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
-  | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'mirror' | 'trim';
+  | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim' | 'component'
+  | 'meshBox' | 'meshPlane' | 'meshCylinder';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

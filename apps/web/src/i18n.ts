@@ -83,6 +83,7 @@ export const STRINGS = {
       meshCylinder: { label: 'Mesh Cylinder', hint: 'Click to place a mesh cylinder (r=1 m, h=3 m)' },
       mirror: { label: 'Mirror', hint: 'Select element(s), then click two points for the mirror axis' },
       trim: { label: 'Trim/Extend', hint: 'Click a linear element, then click the boundary element/line' },
+      component: { label: 'Sanad Component', hint: 'Click in the plan to place the chosen component; R rotates 15°' },
     },
     kinds: {
       generic: 'Generic element',
@@ -94,7 +95,7 @@ export const STRINGS = {
       window: 'Window',
       room: 'Room',
       room_separator: 'Room separator',
-      stair: 'Stair', roof: 'Roof', ramp: 'Ramp', ceiling: 'Ceiling', mesh: 'Mesh',
+      stair: 'Stair', roof: 'Roof', ramp: 'Ramp', ceiling: 'Ceiling', component: 'Sanad Component', mesh: 'Mesh',
     },
     measures: { length: 'length', area: 'net area', volume: 'volume', count: 'count' },
     props: {
@@ -195,6 +196,7 @@ export const STRINGS = {
       meshCylinder: { label: 'أسطوانة مش', hint: 'انقر لوضع أسطوانة مش (نصف قطر 1 م، ارتفاع 3 م)' },
       mirror: { label: 'انعكاس', hint: 'حدّد العناصر ثم انقر نقطتين لمحور الانعكاس' },
       trim: { label: 'قص/مد', hint: 'انقر عنصرًا خطيًا ثم انقر عنصر/خط الحد' },
+      component: { label: 'مكون سند', hint: 'انقر في المسقط لوضع المكون المختار؛ R يدور 15°' },
     },
     kinds: {
       generic: 'عنصر عام',
@@ -206,7 +208,7 @@ export const STRINGS = {
       window: 'نافذة',
       room: 'غرفة',
       room_separator: 'فاصل غرف',
-      stair: 'سلم', roof: 'سقف', ramp: 'منحدر', ceiling: 'سقف مستعار', mesh: 'مش',
+      stair: 'سلم', roof: 'سقف', ramp: 'منحدر', ceiling: 'سقف مستعار', component: 'مكون سند', mesh: 'مش',
     },
     measures: { length: 'طول', area: 'مساحة صافية', volume: 'حجم', count: 'عدد' },
     props: {

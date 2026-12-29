@@ -15,6 +15,8 @@ import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
+import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
+import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
 import { loadRender, RENDER_KEY, type RenderSettings } from './render';
@@ -23,8 +25,8 @@ import { LogoMark } from './shell/LogoMark';
 import {
   dist, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
-  type MeshSelection, type MeshSubMode, type ProjectState, type RefPointState,
-  type Tool, type ViewDef,
+  type ComponentCatalogEntry, type MeshSelection, type MeshSubMode,
+  type ProjectState, type RefPointState, type Tool, type ViewDef,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -53,8 +55,9 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
   se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
-  rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling', mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
-  mi: 'mirror', tr: 'trim',
+  rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling',
+  mi: 'mirror', tr: 'trim', cmp: 'component',
+  mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -89,6 +92,7 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
     case 'stair': case 'ramp':
       return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'column': return { ...kind, position: addPt(kind.position, offset) };
+    case 'component': return { ...kind, position: addPt(kind.position, offset) };
     case 'room': return { ...kind, location: addPt(kind.location, offset) };
     case 'room_separator':
       return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
@@ -116,7 +120,7 @@ function anchorPoints(kind: ElementKind): Point[] {
   if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator'
       || kind.kind === 'stair' || kind.kind === 'ramp')
     return [kind.start, kind.end];
-  if (kind.kind === 'column') return [kind.position];
+  if (kind.kind === 'column' || kind.kind === 'component') return [kind.position];
   if (kind.kind === 'room') return [kind.location];
   if (kind.kind === 'mesh') return kind.vertices.map((v) => ({ x: v.x, y: v.y }));
   if (kind.kind === 'floor' || kind.kind === 'roof' || kind.kind === 'ceiling') return kind.boundary;
@@ -245,6 +249,11 @@ export default function App(): JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
+  const [componentsPanel, setComponentsPanel] = useState<
+    { mode: PanelMode; category?: string } | null>(null);
+  const clipboardRef = useRef<string[]>([]);
+  const [pendingComponent, setPendingComponent] = useState<
+    { entry: ComponentCatalogEntry; rotationDeg: number } | null>(null);
   const [author, setAuthor] = useState(() => window.localStorage.getItem(AUTHOR_KEY) ?? '');
   const [openViews, setOpenViews] = useState<ViewDef[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
@@ -417,6 +426,31 @@ export default function App(): JSX.Element {
       if (!hasType('mesh'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Mesh',
           kind: { family: 'mesh', material_id: null } });
+      // SA-034 owner pass: wall/door/window type catalog (materials +
+      // types by name; existing projects gain them via the picker).
+      const materials = existing?.materials ?? state?.materials ?? [];
+      const matId = new Map(materials.map((m) => [m.name, m.id]));
+      for (const preset of WALL_PRESETS) {
+        if (!matId.has(preset.material)) {
+          const id = crypto.randomUUID();
+          execute({ type: 'CreateMaterial', id, name: preset.material,
+            category: preset.category, density_kg_m3: preset.density });
+          matId.set(preset.material, id);
+        }
+        if (!types.some((ty) => ty.name === preset.name))
+          execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
+            kind: { family: 'wall', thickness: preset.thickness,
+              material_id: matId.get(preset.material) ?? null } });
+      }
+      for (const preset of DOOR_PRESETS)
+        if (!types.some((ty) => ty.name === preset.name))
+          execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
+            kind: { family: 'door', width: preset.width, height: preset.height } });
+      for (const preset of WINDOW_PRESETS)
+        if (!types.some((ty) => ty.name === preset.name))
+          execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
+            kind: { family: 'window', width: preset.width, height: preset.height,
+              sill_height: preset.sill ?? 0.9 } });
     },
     [execute, state],
   );
@@ -687,7 +721,8 @@ export default function App(): JSX.Element {
     if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp')
       return k.base_level;
     if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
-        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling')
+        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
+        || k.kind === 'component')
       return k.level;
     if (k.kind === 'door' || k.kind === 'window') {
       const host = state?.elements.find((e) => e.id === k.host_wall);
@@ -819,6 +854,15 @@ export default function App(): JSX.Element {
       } else setDialog(what as DialogKind);
       return;
     }
+    if (action.startsWith('components:')) {
+      const cat = action.slice(11);
+      setComponentsPanel({ mode: 'library', category: cat === 'open' ? undefined : cat });
+      return;
+    }
+    if (action.startsWith('interior:')) {
+      setComponentsPanel({ mode: 'interior' });
+      return;
+    }
     switch (action) {
       case 'camera:orbit': case 'camera:walk': case 'camera:fly':
         if (state?.initialized) {
@@ -915,6 +959,8 @@ export default function App(): JSX.Element {
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
       case 'AI': setAiMode('ask'); break;
+      case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
+      case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
       case 'OFF': case 'OFFSET': dispatchAction('modify:offset'); break;
@@ -938,6 +984,35 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveNow(); return; }
       if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInputRef.current?.click(); return; }
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
+      // SA-034 keyboard: copy/paste/select-all/print. Input guard above
+      // already returns for INPUT/TEXTAREA/SELECT (incl. command bar).
+      if (mod && e.key.toLowerCase() === 'c' && state?.initialized) {
+        const ids = selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []);
+        if (ids.length) { e.preventDefault(); clipboardRef.current = ids; setHint(`${ids.length} copied — Ctrl+V pastes`); }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'v' && state?.initialized) {
+        if (clipboardRef.current.length) {
+          e.preventDefault();
+          const pasted: string[] = [];
+          for (const sourceId of clipboardRef.current) {
+            const newId = crypto.randomUUID();
+            const res = execute({ type: 'CopyElement', source_id: sourceId,
+              new_id: newId, offset: { x: 0.5, y: 0.5 } });
+            if (res?.status === 'ok') pasted.push(newId);
+          }
+          if (pasted.length) setSelection(pasted);
+        }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'a' && state?.initialized) {
+        e.preventDefault();
+        setSelection(state.elements.filter((el) => el.kind.kind !== 'generic').map((el) => el.id));
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'p') {
+        e.preventDefault(); window.print(); return;
+      }
       if (e.key === 'Escape') {
         setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null); setMirrorAxis(null); setTrimTarget(null); setSelectionBox(null);
         setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null);
@@ -951,6 +1026,9 @@ export default function App(): JSX.Element {
         e.preventDefault(); dispatch({ contract_version: 1, op: 'redo' });
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedDimensionId || selectedTagId)) {
         e.preventDefault(); deleteSelected();
+      } else if (!mod && e.key.toLowerCase() === 'r' && pendingComponent) {
+        setPendingComponent((pc) => pc
+          ? { ...pc, rotationDeg: (pc.rotationDeg + 15) % 360 } : pc);
       } else if (!mod && /^[a-z]$/i.test(e.key) && state?.initialized) {
         const now = Date.now();
         const seq = keySeqRef.current;
@@ -967,7 +1045,7 @@ export default function App(): JSX.Element {
       window.removeEventListener('keyup', onKey);
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
-    newProject, activateTool, state?.initialized, selectedTagId]);
+    newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     const cat = categoryOf(el);
@@ -978,7 +1056,8 @@ export default function App(): JSX.Element {
     if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp')
       return k.base_level === activeLevelId;
     if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
-        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling')
+        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
+        || k.kind === 'component')
       return k.level === activeLevelId;
     if (k.kind === 'door' || k.kind === 'window') {
       const host = state.elements.find((e) => e.id === k.host_wall);
@@ -1020,6 +1099,10 @@ export default function App(): JSX.Element {
         { x: a.x + ux * (k.offset_along_wall + width),
           y: a.y + uy * (k.offset_along_wall + width) },
       ]];
+    }
+    if (k.kind === 'component') {
+      const computed = (state?.components ?? []).find((c) => c.element_id === el.id);
+      return computed ? poly(computed.footprint) : [];
     }
     if (k.kind === 'room') {
       const computed = (state?.rooms ?? []).find((r) => r.element_id === el.id);
@@ -1119,6 +1202,10 @@ export default function App(): JSX.Element {
           && segmentProjection(p, el.kind.start, el.kind.end).d <= tol) return el;
     }
     for (const el of els) {
+      if (el.kind.kind === 'component') {
+        const computed = (state.components ?? []).find((c) => c.element_id === el.id);
+        if (computed && pointInPolygon(p, computed.footprint)) return el;
+      }
       if (el.kind.kind === 'mesh') {
         const mk = el.kind;
         const inFace = mk.faces.some((f) => pointInPolygon(p,
@@ -1380,6 +1467,30 @@ export default function App(): JSX.Element {
         setSelectedTagId(tagId);
       }
       setSelectedId(roomEl.id);
+      return;
+    }
+    if (tool === 'component') {
+      if (!pendingComponent) { setComponentsPanel({ mode: 'library' }); return; }
+      const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+      if (!levelId) { setHint(t.hintDefaultsFirst); return; }
+      const entry = pendingComponent.entry;
+      let type = state.types.find((ty) => ty.kind.family === 'component'
+        && ty.kind.component === entry.key);
+      if (!type) {
+        const typeId = crypto.randomUUID();
+        const res = execute({ type: 'CreateType', id: typeId, name: entry.name,
+          kind: { family: 'component', component: entry.key, width: entry.width_m,
+            depth: entry.depth_m, height: entry.height_m, material_id: null } });
+        if (res?.status !== 'ok') return;
+        type = { id: typeId, name: entry.name,
+          kind: { family: 'component', component: entry.key, width: entry.width_m,
+            depth: entry.depth_m, height: entry.height_m, material_id: null } };
+      }
+      const p = snap(raw, e.shiftKey);
+      execute({ type: 'AddBimElement', id: crypto.randomUUID(), name: entry.name,
+        kind: { kind: 'component', type_id: type.id, level: levelId, position: p,
+          rotation: pendingComponent.rotationDeg * Math.PI / 180,
+          elevation_offset: entry.elevation_offset_m } });
       return;
     }
     if (tool === 'pan') return;
@@ -1810,6 +1921,16 @@ export default function App(): JSX.Element {
       }
       rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
     }
+    if (k.kind === 'component') {
+      const c = (state?.components ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([t.props.size, `${uLen(c.width_m)} × ${uLen(c.depth_m)} × ${uLen(c.height_m)}`]);
+        rows.push([t.props.area, uArea(c.footprint_area_m2)]);
+        rows.push([t.props.volume, uVol(c.volume_m3)]);
+      }
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+      rows.push([t.props.position, `(${uLen(k.position.x)}, ${uLen(k.position.y)})`]);
+    }
     if (k.kind === 'mesh') {
       const c = (state?.meshes ?? []).find((x) => x.element_id === selected.id);
       if (c) {
@@ -2019,9 +2140,55 @@ export default function App(): JSX.Element {
           <label className="flex items-center gap-1.5">
             <span className="text-slate-500">{s.optionsType}:</span>
             <select value={chosenType(toolFamily)?.id ?? ''}
-              onChange={(e) => setTypeChoice((c) => ({ ...c, [toolFamily]: e.target.value }))}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (!v.startsWith('preset:')) {
+                  setTypeChoice((c) => ({ ...c, [toolFamily]: v }));
+                  return;
+                }
+                // Catalog preset: create material + type in the core,
+                // then select the new type for drawing.
+                const key = v.slice('preset:'.length);
+                const newTypeId = crypto.randomUUID();
+                if (toolFamily === 'wall') {
+                  const preset = WALL_PRESETS.find((x) => x.key === key)!;
+                  let materialId = state?.materials.find(
+                    (m) => m.name === preset.material)?.id ?? null;
+                  if (!materialId) {
+                    materialId = crypto.randomUUID();
+                    execute({ type: 'CreateMaterial', id: materialId,
+                      name: preset.material, category: preset.category,
+                      density_kg_m3: preset.density });
+                  }
+                  execute({ type: 'CreateType', id: newTypeId, name: preset.name,
+                    kind: { family: 'wall', thickness: preset.thickness,
+                      material_id: materialId } });
+                } else if (toolFamily === 'door') {
+                  const preset = DOOR_PRESETS.find((x) => x.key === key)!;
+                  execute({ type: 'CreateType', id: newTypeId, name: preset.name,
+                    kind: { family: 'door', width: preset.width, height: preset.height } });
+                } else if (toolFamily === 'window') {
+                  const preset = WINDOW_PRESETS.find((x) => x.key === key)!;
+                  execute({ type: 'CreateType', id: newTypeId, name: preset.name,
+                    kind: { family: 'window', width: preset.width, height: preset.height,
+                      sill_height: preset.sill ?? 0.9 } });
+                }
+                setTypeChoice((c) => ({ ...c, [toolFamily]: newTypeId }));
+              }}
               className="rounded border border-slate-300 bg-white px-1.5 py-0.5">
               {familyTypes.map((ty) => <option key={ty.id} value={ty.id}>{ty.name}</option>)}
+              {(toolFamily === 'wall' || toolFamily === 'door' || toolFamily === 'window') && (
+                <optgroup label={toolFamily === 'wall' ? 'Wall types' : 'Catalog'}>
+                  {(toolFamily === 'wall' ? WALL_PRESETS
+                    : toolFamily === 'door' ? DOOR_PRESETS : WINDOW_PRESETS)
+                    .filter((preset) => !familyTypes.some((ty) => ty.name === preset.name))
+                    .map((preset) => (
+                      <option key={preset.key} value={`preset:${preset.key}`}>
+                        + {preset.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
             </select>
           </label>
         )}
@@ -2474,6 +2641,38 @@ export default function App(): JSX.Element {
                           fill={isSel ? '#fecaca' : '#334155'} stroke={isSel ? '#dc2626' : '#0f172a'} opacity={ghost ? 0.55 : 1} />
                       );
                     }
+                    if (k.kind === 'component') {
+                      const computed = (state!.components ?? [])
+                        .find((c) => c.element_id === el.id);
+                      const type = typeById(k.type_id);
+                      const w = computed?.width_m ?? (type && 'width' in type.kind ? type.kind.width : 0.5);
+                      const d = computed?.depth_m ?? (type && 'depth' in type.kind ? type.kind.depth : 0.5);
+                      const pos = ghost ? k.position : k.position;
+                      const corners = computed && !ghost ? computed.footprint
+                        : [[-w/2,-d/2],[w/2,-d/2],[w/2,d/2],[-w/2,d/2]].map(([x,y]) => {
+                            const cos = Math.cos(k.rotation); const sin = Math.sin(k.rotation);
+                            return { x: pos.x + x*cos - y*sin, y: pos.y + x*sin + y*cos };
+                          });
+                      const pts = corners.map((pt) => toScreen(pt))
+                        .map((pt) => `${pt.x},${pt.y}`).join(' ');
+                      const c = toScreen(pos);
+                      const key = computed?.key ?? '';
+                      const round = key === 'tree' || key === 'plant' || key === 'ceiling_light'
+                        || key === 'floor_lamp' || key === 'toilet';
+                      return (
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                          {round
+                            ? <ellipse cx={c.x} cy={c.y} rx={Math.max(5, w*view.scale/2)}
+                                ry={Math.max(5, d*view.scale/2)}
+                                fill={key === 'tree' || key === 'plant' ? '#bbf7d0' : '#fef3c7'}
+                                stroke={isSel ? '#dc2626' : '#166534'} strokeWidth={isSel ? 2 : 1.2} />
+                            : <polygon points={pts} fill="#fde68a" fillOpacity={0.75}
+                                stroke={isSel ? '#dc2626' : '#92400e'} strokeWidth={isSel ? 2 : 1.2} />}
+                          <text x={c.x} y={c.y + 4} textAnchor="middle" fontSize={10}
+                            fill="#78350f">{el.name}</text>
+                        </g>
+                      );
+                    }
                     if (k.kind === 'door' || k.kind === 'window') {
                       const host = state!.elements.find((e) => e.id === k.host_wall);
                       const type = typeById(k.type_id);
@@ -2727,7 +2926,8 @@ export default function App(): JSX.Element {
           <Icon name="close" size={18} />
         </button>
         <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
-          selected={selected} infoRows={selectedInfo}
+          selected={selected} infoRows={selectedInfo} error={error}
+          onExecute={(command) => execute(command)}
           onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
           onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
           onRenameProject={(name) => execute({ type: 'RenameProject', name })}
@@ -2811,6 +3011,19 @@ export default function App(): JSX.Element {
         selectedCount={selectedIds.length} activeLevelId={activeLevelId}
         onCopyFloor={copyFloor} onRotate={rotateSelected}
         onArray={arraySelected} onOffset={offsetSelected} />
+      {componentsPanel && (
+        <ComponentsPanel response={response} lang={lang} mode={componentsPanel.mode}
+          initialCategory={componentsPanel.category} selectedId={selectedId}
+          execute={execute}
+          onPlace={(entry, rotationDeg) => {
+            setPendingComponent({ entry, rotationDeg });
+            setComponentsPanel(null);
+            dispatchAction('view:2d');
+            activateTool('component');
+            setHint(entry.name);
+          }}
+          onClose={() => setComponentsPanel(null)} />
+      )}
       {aiMode && response && (
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}
           selectedId={selectedId} activeLevelId={activeLevelId}
