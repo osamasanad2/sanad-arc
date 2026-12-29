@@ -61,6 +61,29 @@ export const RIBBON: RibbonTab[] = [
     { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
     modifyPanel,
   ] },
+  { id: 'view', panels: [
+    { id: 'create', tools: [
+      live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
+      live('elevation', 'elevation', 'sheets:elevation'),
+      live('section', 'section', 'sheets:section'),
+      live('schedule', 'schedule', 'sheets:plan'),
+      live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
+    ] },
+    { id: 'graphics', tools: [
+      live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
+      live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
+      live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
+      live('themeTool', 'settings', 'create:theme'),
+    ] },
+    { id: 'camera', tools: [
+      live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
+      live('cameraFly', 'view3d', 'camera:fly'),
+    ] },
+    { id: 'render', tools: [
+      live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
+      live('exportImageTool', 'export', 'render:export'),
+    ] },
+  ] },
   { id: 'architecture', panels: [
     { id: 'build', tools: [
       live('wall', 'wall', 'tool:wall', 'WA'), live('floor', 'floor', 'tool:floor', 'FL'),
@@ -104,27 +127,6 @@ export const RIBBON: RibbonTab[] = [
       live('furniture', 'room', 'components:Furniture'),
       live('curtains', 'window', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),
-    ] },
-    modifyPanel,
-  ] },
-  { id: 'environment', panels: [
-    { id: 'climate', tools: [
-      live('sunTool', 'sun', 'env:open', 'ENV'), live('northTool', 'north', 'env:open'),
-      live('weatherTool', 'sun', 'env:open'),
-    ] },
-    { id: 'landscape', tools: [
-      live('terrainTool', 'tree', 'env:open'), live('landscapeTool', 'tree', 'components:Landscape'),
-    ] },
-    modifyPanel,
-  ] },
-  { id: 'flowTab', panels: [
-    { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
-    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH')] },
-    { id: 'documentation', tools: [
-      live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
-      live('elevation', 'elevation', 'sheets:elevation'),
-      live('section', 'section', 'sheets:section'),
-      live('scheduleTool', 'schedule', 'sheets:plan'),
     ] },
     modifyPanel,
   ] },
@@ -195,6 +197,20 @@ export const RIBBON: RibbonTab[] = [
     { id: 'equipment', tools: [planned('plumbEquipment', 'panel', 'M9')] },
     { id: 'utilities', tools: [planned('drainage', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
   ] },
+  { id: 'environment', panels: [
+    { id: 'climate', tools: [
+      live('sunTool', 'sun', 'env:open', 'ENV'), live('northTool', 'north', 'env:open'),
+      live('weatherTool', 'sun', 'env:open'),
+    ] },
+    { id: 'landscape', tools: [
+      live('terrainTool', 'tree', 'env:open'), live('landscapeTool', 'tree', 'components:Landscape'),
+    ] },
+    modifyPanel,
+  ] },
+  { id: 'materialsTab', panels: [
+    { id: 'types', tools: [live('materialsTool', 'material', 'materials:open', 'MAT'),
+      live('createMaterial', 'material', 'create:material')] },
+  ] },
   { id: 'annotate', panels: [
     { id: 'dimension', tools: [live('dimAligned', 'dimension', 'tool:dimension', 'DI'),
       planned('dimLinear', 'dimension', 'M4'), planned('dimAngular', 'dimension', 'M4')] },
@@ -202,34 +218,23 @@ export const RIBBON: RibbonTab[] = [
       planned('keynote', 'tag', 'M4'), planned('detailLine', 'dimension', 'M4')] },
     modifyPanel,
   ] },
-  { id: 'view', panels: [
-    { id: 'create', tools: [
-      live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
+  { id: 'ai', panels: [
+    { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
+      live('aiPropose', 'ai', 'ai:propose')] },
+    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
+      live('modelAudit', 'check', 'ai:check')] },
+  ] },
+  { id: 'flowTab', panels: [
+    { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
+    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH')] },
+    { id: 'documentation', tools: [
+      live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
       live('elevation', 'elevation', 'sheets:elevation'),
       live('section', 'section', 'sheets:section'),
-      live('schedule', 'schedule', 'sheets:plan'),
-      live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
+      live('scheduleTool', 'schedule', 'sheets:plan'),
     ] },
-    { id: 'graphics', tools: [
-      live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
-      live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
-      live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
-      live('themeTool', 'settings', 'create:theme'),
-    ] },
-    { id: 'camera', tools: [
-      live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
-      live('cameraFly', 'view3d', 'camera:fly'),
-    ] },
-    { id: 'render', tools: [
-      live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
-      live('exportImageTool', 'export', 'render:export'),
-    ] },
+    modifyPanel,
   ] },
-  { id: 'window', panels: [{ id: 'windows', tools: [
-    live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),
-    live('nextView', 'windowTab', 'window:next'), live('closeView', 'close', 'window:close'),
-    live('closeOthers', 'close', 'window:closeOthers'),
-  ] }] },
   { id: 'manage', panels: [
     { id: 'types', tools: [live('createType', 'type', 'create:type'),
       live('createMaterial', 'material', 'create:material'),
@@ -242,12 +247,11 @@ export const RIBBON: RibbonTab[] = [
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
       planned('importIfc', 'import', 'M10')] },
   ] },
-  { id: 'ai', panels: [
-    { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
-      live('aiPropose', 'ai', 'ai:propose')] },
-    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
-      live('modelAudit', 'check', 'ai:check')] },
-  ] },
+  { id: 'window', panels: [{ id: 'windows', tools: [
+    live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),
+    live('nextView', 'windowTab', 'window:next'), live('closeView', 'close', 'window:close'),
+    live('closeOthers', 'close', 'window:closeOthers'),
+  ] }] },
   { id: 'help', panels: [{ id: 'help', tools: [
     live('about', 'about', 'help:about'), live('shortcuts', 'keyboard', 'help:shortcuts'),
   ] }] },

@@ -399,3 +399,112 @@ fn invalid_mesh_and_copy_and_legacy_load() {
     let loaded: sanad_core::model::Project = serde_json::from_str(&json).unwrap();
     assert_eq!(&loaded, h.project());
 }
+
+#[test]
+fn sa039_modifiers_and_materials() {
+    use sanad_core::bim::{MaterialAppearance, MaterialCategory, MaterialId};
+    let mut h = setup();
+    add_box(&mut h); // 2x3x4 box, V=24
+    let edit = |h: &mut CommandHistory, operation: MeshOperation| {
+        ok(
+            h,
+            &Command::EditMesh {
+                id: ElementId::new(uuid(BOX)),
+                operation,
+            },
+        );
+    };
+    // Array x3 -> volume triples.
+    edit(
+        &mut h,
+        MeshOperation::Array {
+            count: 3,
+            delta: v(3.0, 0.0, 0.0),
+        },
+    );
+    let m = h.project().meshes_computed().remove(0);
+    assert!((m.volume_m3 - 72.0).abs() < 1e-9, "{}", m.volume_m3);
+    // Mirror doubles again.
+    edit(&mut h, MeshOperation::Mirror { axis: MeshAxis::X });
+    let m = h.project().meshes_computed().remove(0);
+    assert!((m.volume_m3 - 144.0).abs() < 1e-6, "{}", m.volume_m3);
+    // Taper/twist/bend/lattice/smooth keep a valid closed mesh.
+    edit(&mut h, MeshOperation::Taper { factor: 0.5 });
+    edit(&mut h, MeshOperation::Twist { angle_rad: 0.5 });
+    edit(&mut h, MeshOperation::Bend { angle_rad: 0.3 });
+    edit(
+        &mut h,
+        MeshOperation::Lattice {
+            factors: [1.0, 1.0, 1.5],
+        },
+    );
+    edit(
+        &mut h,
+        MeshOperation::Smooth {
+            iterations: 2,
+            lambda: 0.5,
+        },
+    );
+    let m = h.project().meshes_computed().remove(0);
+    assert!(m.is_closed && m.volume_m3 > 0.0);
+    // Wireframe: edges become beams, still closed solids.
+    edit(&mut h, MeshOperation::Wireframe { thickness: 0.05 });
+    let m = h.project().meshes_computed().remove(0);
+    assert!(m.face_count >= 6 && m.surface_area_m2 > 0.0);
+    // Decimate with tiny tolerance is a no-op weld.
+    let before = m.vertex_count;
+    edit(&mut h, MeshOperation::Decimate { tolerance: 1e-6 });
+    assert!(h.project().meshes_computed().remove(0).vertex_count <= before);
+    // Invalid modifier rejected, state untouched.
+    let msg = invalid(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::Array {
+                count: 0,
+                delta: v(1.0, 0.0, 0.0),
+            },
+        },
+    );
+    assert!(msg.starts_with("mesh.array_invalid"), "{msg}");
+
+    // Materials: create with appearance, apply to mesh type, update.
+    let mat_id = MaterialId::new(uuid(500));
+    ok(
+        &mut h,
+        &Command::CreateMaterial {
+            id: mat_id,
+            name: "Red Brick".into(),
+            category: MaterialCategory::Masonry,
+            density_kg_m3: None,
+            appearance: MaterialAppearance {
+                color: None,
+                roughness: Some(0.9),
+                metalness: Some(0.0),
+                opacity: None,
+                texture_key: Some("brick_wall_001".into()),
+                texture_repeat_m: Some(2.0),
+            },
+        },
+    );
+    ok(
+        &mut h,
+        &Command::SetTypeMaterial {
+            type_id: TypeId::new(uuid(MESH_T)),
+            material_id: Some(mat_id),
+        },
+    );
+    assert_eq!(h.project().types()[0].kind.material_id(), Some(mat_id));
+    // Bad appearance rejected.
+    let msg = invalid(
+        &mut h,
+        &Command::UpdateMaterialAppearance {
+            id: mat_id,
+            appearance: MaterialAppearance {
+                roughness: Some(2.0),
+                ..Default::default()
+            },
+        },
+    );
+    assert!(msg.starts_with("material.roughness_invalid"), "{msg}");
+}

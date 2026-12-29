@@ -32,6 +32,26 @@ export default function MeshPanel({
   const [angle, setAngle] = useState(15);
   const [axis, setAxis] = useState<'x' | 'y' | 'z'>('z');
   const [factor, setFactor] = useState(1.2);
+  // SA-039 modifier stack: non-destructive list, applied in order.
+  const [stack, setStack] = useState<{ name: string; op: MeshOperation }[]>([]);
+  const [modKind, setModKind] = useState('mirror');
+  const addModifier = () => {
+    const ops: Record<string, MeshOperation> = {
+      mirror: { operation: 'mirror', axis },
+      array: { operation: 'array', count: 3, delta: { x: dx || 3, y: dy, z: dz } },
+      bevel: { operation: 'bevel_face', face: indices[0] ?? 0, amount },
+      subdivision: { operation: 'subdivide' },
+      solidify: { operation: 'solidify', thickness: amount },
+      twist: { operation: 'twist', angle_rad: (angle * Math.PI) / 180 },
+      bend: { operation: 'bend', angle_rad: (angle * Math.PI) / 180 },
+      taper: { operation: 'taper', factor },
+      lattice: { operation: 'lattice', factors: [factor, factor, factor] },
+      smooth: { operation: 'smooth', iterations: 2, lambda: 0.5 },
+      decimate: { operation: 'decimate', tolerance: amount / 10 },
+      wireframe: { operation: 'wireframe', thickness: amount / 10 },
+    };
+    setStack((st) => [...st, { name: modKind, op: ops[modKind] }]);
+  };
   const L = rtl
     ? {
         object: 'كائن', vertex: 'نقطة', edge: 'حافة', face: 'وجه',
@@ -139,6 +159,37 @@ export default function MeshPanel({
           })}>
           {L.scale}
         </button>
+      </span>
+      <span className="flex flex-wrap items-center gap-1" dir="ltr">
+        <span className="font-semibold">{rtl ? 'المعدّلات' : 'Modifiers'}:</span>
+        <select value={modKind} className={num} aria-label="modifier"
+          onChange={(e) => setModKind(e.target.value)}>
+          {['mirror', 'array', 'bevel', 'subdivision', 'solidify', 'twist', 'bend',
+            'taper', 'lattice', 'smooth', 'decimate', 'wireframe'].map((m) => (
+            <option key={m} value={m}>{m}</option>
+          ))}
+        </select>
+        <button type="button" className={btn} onClick={addModifier}>+ {rtl ? 'أضف' : 'Add'}</button>
+        {stack.map((m, i) => (
+          <span key={i} className="flex items-center gap-0.5 rounded border bg-white px-1">
+            {i + 1}. {m.name}
+            <button type="button" aria-label="up" disabled={i === 0}
+              onClick={() => setStack((st) => { const n = [...st]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; return n; })}>↑</button>
+            <button type="button" aria-label="down" disabled={i === stack.length - 1}
+              onClick={() => setStack((st) => { const n = [...st]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; return n; })}>↓</button>
+            <button type="button" aria-label="remove"
+              onClick={() => setStack((st) => st.filter((_, j) => j !== i))}>✕</button>
+          </span>
+        ))}
+        {stack.length > 0 && (
+          <button type="button" className={`${btn} border-sky-600 bg-sky-600 font-semibold text-white`}
+            onClick={() => { stack.forEach((m) => onEdit(m.op)); setStack([]); }}>
+            {rtl ? 'تطبيق الكل' : 'Apply stack'}
+          </button>
+        )}
+        <span className="text-slate-500">
+          {rtl ? 'Boolean: تقرير تعارض فقط حاليًا' : 'Boolean: clash report only for now'}
+        </span>
       </span>
       {computed && computed.warnings.length > 0 && (
         <span className="text-amber-700" dir="ltr">⚠ {computed.warnings.join(' · ')}</span>

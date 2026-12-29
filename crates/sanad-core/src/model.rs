@@ -348,6 +348,15 @@ impl Project {
         self.types.push(element_type);
     }
 
+    pub(crate) fn replace_material(&mut self, material: Material) -> bool {
+        if let Some(slot) = self.materials.iter_mut().find(|m| m.id == material.id) {
+            *slot = material;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn replace_type_kind(
         &mut self,
         id: crate::bim::TypeId,

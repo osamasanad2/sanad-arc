@@ -82,6 +82,7 @@ fn setup() -> CommandHistory {
             name: "خرسانة".into(),
             category: MaterialCategory::Concrete,
             density_kg_m3: Some(2400.0),
+            appearance: Default::default(),
         },
     );
     let types = [
@@ -299,6 +300,7 @@ fn zero_or_negative_thickness_and_density_rejected() {
             name: "مادة".into(),
             category: MaterialCategory::Other,
             density_kg_m3: Some(-1.0),
+            appearance: Default::default(),
         },
         "material.density_invalid",
     );

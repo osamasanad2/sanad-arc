@@ -136,6 +136,16 @@ enum CommandDto {
         name: String,
         category: MaterialCategory,
         density_kg_m3: Option<f64>,
+        #[serde(default)]
+        appearance: sanad_core::bim::MaterialAppearance,
+    },
+    UpdateMaterialAppearance {
+        id: Uuid,
+        appearance: sanad_core::bim::MaterialAppearance,
+    },
+    SetTypeMaterial {
+        type_id: Uuid,
+        material_id: Option<Uuid>,
     },
     CreateType {
         id: Uuid,
@@ -330,11 +340,26 @@ impl From<CommandDto> for Command {
                 name,
                 category,
                 density_kg_m3,
+                appearance,
             } => Command::CreateMaterial {
                 id: MaterialId::new(id),
                 name,
                 category,
                 density_kg_m3,
+                appearance,
+            },
+            CommandDto::UpdateMaterialAppearance { id, appearance } => {
+                Command::UpdateMaterialAppearance {
+                    id: MaterialId::new(id),
+                    appearance,
+                }
+            }
+            CommandDto::SetTypeMaterial {
+                type_id,
+                material_id,
+            } => Command::SetTypeMaterial {
+                type_id: TypeId::new(type_id),
+                material_id: material_id.map(MaterialId::new),
             },
             CommandDto::CreateType {
                 id,

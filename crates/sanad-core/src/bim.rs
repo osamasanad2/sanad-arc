@@ -116,7 +116,36 @@ pub enum MaterialCategory {
     Timber,
     Glass,
     Gypsum,
+    Stone,
+    Ceramic,
+    Metal,
+    Paint,
+    Plaster,
+    Asphalt,
+    Ground,
+    Fabric,
+    Plastic,
     Other,
+}
+
+/// SA-039 visual appearance of a material (rendering only; physical
+/// properties remain user-supplied). `texture_key` names a bundled
+/// CC0 texture in the web material library.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct MaterialAppearance {
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub roughness: Option<f64>,
+    #[serde(default)]
+    pub metalness: Option<f64>,
+    #[serde(default)]
+    pub opacity: Option<f64>,
+    #[serde(default)]
+    pub texture_key: Option<String>,
+    /// World metres covered by one texture tile (repeat scale).
+    #[serde(default)]
+    pub texture_repeat_m: Option<f64>,
 }
 
 /// A material definition. Physical properties are user-supplied only;
@@ -127,6 +156,8 @@ pub struct Material {
     pub name: String,
     pub category: MaterialCategory,
     pub density_kg_m3: Option<f64>,
+    #[serde(default)]
+    pub appearance: MaterialAppearance,
 }
 
 /// A typed parameter value (type or instance).
@@ -401,6 +432,28 @@ impl TypeKind {
             TypeKind::Component { .. } => "component",
             TypeKind::Mesh { .. } => "mesh",
             TypeKind::Discipline { .. } => "discipline",
+        }
+    }
+
+    /// SA-039: set/clear the material of kinds that carry one.
+    /// Returns false for door/window (no material slot).
+    pub fn set_material_id(&mut self, material: Option<MaterialId>) -> bool {
+        match self {
+            TypeKind::Wall { material_id, .. }
+            | TypeKind::Floor { material_id, .. }
+            | TypeKind::Column { material_id, .. }
+            | TypeKind::Beam { material_id, .. }
+            | TypeKind::Stair { material_id, .. }
+            | TypeKind::Roof { material_id, .. }
+            | TypeKind::Ramp { material_id, .. }
+            | TypeKind::Ceiling { material_id, .. }
+            | TypeKind::Component { material_id, .. }
+            | TypeKind::Mesh { material_id }
+            | TypeKind::Discipline { material_id, .. } => {
+                *material_id = material;
+                true
+            }
+            TypeKind::Door { .. } | TypeKind::Window { .. } => false,
         }
     }
 
@@ -915,6 +968,37 @@ impl Project {
         for material in self.materials() {
             claim(material.id.value(), "material")?;
             check_name("material.name_empty", &material.name)?;
+            {
+                let a = &material.appearance;
+                for (code, v) in [
+                    ("material.roughness_invalid", a.roughness),
+                    ("material.metalness_invalid", a.metalness),
+                    ("material.opacity_invalid", a.opacity),
+                ] {
+                    if let Some(v) = v {
+                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                            return Err(err(code, format!("value must be within 0..=1, got {v}")));
+                        }
+                    }
+                }
+                if let Some(r) = a.texture_repeat_m {
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(err(
+                            "material.texture_repeat_invalid",
+                            format!("texture repeat must be finite and > 0 m, got {r}"),
+                        ));
+                    }
+                }
+                if let Some(c) = &a.color {
+                    let hex = c.strip_prefix('#').unwrap_or("");
+                    if hex.len() != 6 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                        return Err(err(
+                            "material.color_invalid",
+                            format!("color must be #rrggbb, got {c}"),
+                        ));
+                    }
+                }
+            }
             if let Some(density) = material.density_kg_m3 {
                 if !density.is_finite() || density <= 0.0 {
                     return Err(err(

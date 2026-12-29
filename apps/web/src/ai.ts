@@ -267,7 +267,7 @@ export interface AiProposal {
 
 const ALLOWED_COMMANDS = new Set([
   'RenameProject', 'RenameElement', 'RemoveElement', 'CreateLevel', 'CreateGrid',
-  'CreateMaterial', 'CreateType', 'AddBimElement', 'SetParameter', 'DeleteElement',
+  'CreateMaterial', 'UpdateMaterialAppearance', 'SetTypeMaterial', 'CreateType', 'AddBimElement', 'SetParameter', 'DeleteElement',
   'UpdateElement', 'ChangeType', 'CopyElement', 'AddDimension', 'DeleteDimension',
   'CreateMeshPrimitive', 'EditMesh', 'BakeFlow',
   'UpdateLevel', 'UpdateGrid', 'DeleteGrid', 'AddRoomTag', 'DeleteRoomTag', 'UpdateRoomTag',
