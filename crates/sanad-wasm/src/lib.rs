@@ -16,6 +16,7 @@
 //!              "can_undo", "can_redo" }`
 //! State always comes from the core; the UI never reconstructs it.
 
+use sanad_core::analysis::{analyze, AnalysisInput, AnalysisReport};
 use sanad_core::annotation::{AlignedDimension, DimensionId, RefPoint};
 use sanad_core::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
@@ -85,6 +86,9 @@ struct Request {
     view: Option<SheetView>,
     #[serde(default)]
     category: Option<String>,
+    /// SA-038 analysis inputs (read-only op; nothing mutates).
+    #[serde(default)]
+    analysis: Option<AnalysisInput>,
     #[serde(default)]
     longitude: Option<f64>,
     #[serde(default)]
@@ -669,6 +673,10 @@ struct Response {
     sheet: Option<SheetProjection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule_table: Option<ScheduleTable>,
+    /// Additive within contract v1 (SA-038): linear-elastic analysis
+    /// report, present only on analysis_run. Not code design/check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analysis: Option<AnalysisReport>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -710,6 +718,7 @@ pub struct SessionCore {
     last_clash: Option<ClashReport>,
     last_sheet: Option<SheetProjection>,
     last_schedule: Option<ScheduleTable>,
+    last_analysis: Option<AnalysisReport>,
 }
 
 impl Default for SessionCore {
@@ -733,6 +742,7 @@ impl SessionCore {
             last_clash: None,
             last_sheet: None,
             last_schedule: None,
+            last_analysis: None,
         }
     }
 
@@ -920,6 +930,20 @@ impl SessionCore {
                     r
                 }
                 Err(message) => self.respond("invalid", Some(message)),
+            },
+            // SA-038 read-only linear-elastic analysis (direct
+            // stiffness). NOT code design/check (M3 gate).
+            "analysis_run" => match &request.analysis {
+                Some(input) => match analyze(self.history.project(), input) {
+                    Ok(report) => {
+                        self.last_analysis = Some(report);
+                        let r = self.respond("ok", None);
+                        self.last_analysis = None;
+                        r
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                },
+                None => self.respond("malformed", Some("analysis_run requires analysis".into())),
             },
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
@@ -1124,6 +1148,7 @@ impl SessionCore {
             clash: self.last_clash.clone(),
             sheet: self.last_sheet.clone(),
             schedule_table: self.last_schedule.clone(),
+            analysis: self.last_analysis.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1896,6 +1921,15 @@ mod tests {
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"schedule","category":"walls"}"#));
         assert_eq!(r["schedule_table"]["rows"].as_array().unwrap().len(), 3);
         assert_eq!(r["schedule_table"]["rows"][0][2], "6.00");
+        // SA-038 analysis on a wall-only model: honest no-members error.
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"analysis_run","analysis":{"e_kpa":30000000,"load_cases":[{"name":"D"}]}}"#,
+        ));
+        assert_eq!(r["status"], "invalid", "{r}");
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("analysis.no_members"));
         // One-shot payloads do not leak into the next response.
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
         assert!(r.get("flow").is_none() && r.get("clash").is_none());

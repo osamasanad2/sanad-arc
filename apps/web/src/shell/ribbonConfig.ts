@@ -136,9 +136,23 @@ export const RIBBON: RibbonTab[] = [
       live('truss', 'beam', 'discipline:truss_member'),
     ] },
     { id: 'reinforcement', tools: [live('rebar', 'rebar', 'discipline:rebar')] },
-    { id: 'analysis', tools: [planned('analytical', 'load', 'M9'), planned('loads', 'load', 'M9'),
-      planned('supports', 'foundation', 'M9')] },
+    { id: 'analysis', tools: [live('analytical', 'load', 'analysis:open', 'ANL'),
+      live('loads', 'load', 'analysis:open'), live('supports', 'foundation', 'analysis:open')] },
     datumPanel, modifyPanel,
+  ] },
+  { id: 'analysisTab', panels: [
+    { id: 'analysis', tools: [
+      live('analysisTool', 'load', 'analysis:open', 'ANL'),
+      live('loadCasesTool', 'load', 'analysis:open'),
+      live('combinationsTool', 'load', 'analysis:open'),
+      live('resultsTool', 'schedule', 'analysis:open'),
+    ] },
+    { id: 'structure', tools: [
+      live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),
+      live('foundation', 'foundation', 'discipline:foundation'),
+      live('brace', 'beam', 'discipline:brace'), live('truss', 'beam', 'discipline:truss_member'),
+    ] },
+    modifyPanel,
   ] },
   { id: 'civil', panels: [
     { id: 'site', tools: [live('terrain', 'terrain', 'discipline:terrain'), planned('grading', 'terrain', 'M9'),

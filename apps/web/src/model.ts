@@ -233,6 +233,8 @@ export type CoreResponse = {
   clash?: ClashReport;
   sheet?: SheetProjection;
   schedule_table?: ScheduleTable;
+  /** SA-038 linear-elastic analysis report (analysis_run only). */
+  analysis?: AnalysisReport;
   can_undo: boolean;
   can_redo: boolean;
 };
@@ -291,3 +293,39 @@ export interface ViewDef {
 
 export const dist = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 export const fmt = (n: number) => (Math.round(n * 100) / 100).toFixed(2);
+
+/** SA-038 Sanad Analysis (core direct-stiffness; NOT code design). */
+export type AnalysisInput = {
+  e_kpa: number; poisson: number;
+  support_mode: 'fixed' | 'pinned' | 'none';
+  self_weight_kn_m3: number | null;
+  load_cases: { name: string;
+    nodal_loads: { element_id: string; end: number; force: number[] }[];
+    member_loads: { element_id: string; w_kn_m: number }[] }[];
+  combinations: { name: string; factors: [string, number][] }[];
+  support_overrides: { node: number; restrained: boolean[] }[];
+};
+export type AnalysisStation = { t: number; n_kn: number; vy_kn: number;
+  vz_kn: number; my_knm: number; mz_knm: number };
+export type AnalysisCase = {
+  name: string; is_combination: boolean;
+  nodes: { index: number; displacement: number[]; reaction: number[] }[];
+  members: { element_id: string | null; name: string;
+    end_forces_local: number[]; max_abs_moment_knm: number;
+    stations: AnalysisStation[] }[];
+  max_displacement_m: number; equilibrium_residual_kn: number;
+};
+export type AnalysisReport = {
+  method: string; disclaimer: string;
+  nodes: { index: number; position: number[]; restrained: boolean[] }[];
+  members: { element_id: string | null; name: string; kind: string;
+    n1: number; n2: number; length_m: number; area_m2: number;
+    iy_m4: number; iz_m4: number }[];
+  excluded: { name: string; kind: string; reason: string }[];
+  warnings: string[]; cases: AnalysisCase[];
+};
+/** Deformed-shape / colour-map overlay handed to the 3D view. */
+export type AnalysisOverlay = {
+  report: AnalysisReport; caseIndex: number;
+  scale: number; colorBy: 'moment' | 'displacement';
+};
