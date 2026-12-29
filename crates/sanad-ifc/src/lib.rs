@@ -982,6 +982,77 @@ impl Writer {
             ElementKind::Door { .. } | ElementKind::Window { .. } => {
                 unreachable!("hosted openings are exported in the second pass")
             }
+            ElementKind::Room { level, .. } => {
+                // SA-023: derived boundary -> IfcSpace prism + Qto.
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let computed = project
+                    .rooms_computed()
+                    .into_iter()
+                    .find(|r| r.element_id == element.id());
+                let (entity, area, perimeter, volume) = match computed
+                    .as_ref()
+                    .and_then(|c| c.boundary.as_ref().map(|b| (c, b)))
+                {
+                    Some((c, boundary)) => {
+                        let mut points: Vec<(f64, f64)> = boundary
+                            .outer
+                            .iter()
+                            .map(|p| (p.x.value(), p.y.value()))
+                            .collect();
+                        if polygon_signed_area(&boundary.outer) < 0.0 {
+                            points.reverse();
+                        }
+                        let area = c.area_m2.unwrap_or(0.0);
+                        let volume = c.volume_m3.unwrap_or(0.0);
+                        let height = if area > 0.0 && volume > 0.0 {
+                            volume / area
+                        } else {
+                            3.0
+                        };
+                        let placement =
+                            self.placement(Some(storey.placement), (0.0, 0.0, 0.0), None);
+                        let profile = self.poly_profile(&points);
+                        let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                        let shape = self.body_shape(profile, pos, height);
+                        let entity = self.add(
+                            "IFCSPACE",
+                            format!("{head},#{placement},#{shape},$,.ELEMENT.,.SPACE.,$"),
+                        );
+                        (entity, area, c.perimeter_m.unwrap_or(0.0), volume)
+                    }
+                    None => {
+                        let placement =
+                            self.placement(Some(storey.placement), (0.0, 0.0, 0.0), None);
+                        let entity = self.add(
+                            "IFCSPACE",
+                            format!("{head},#{placement},$,$,.ELEMENT.,.SPACE.,$"),
+                        );
+                        (entity, 0.0, 0.0, 0.0)
+                    }
+                };
+                let qto = self.quantities(
+                    id,
+                    "Qto_SpaceBaseQuantities",
+                    &[
+                        ("NetPerimeter", "length", perimeter),
+                        ("NetFloorArea", "area", area),
+                        ("NetVolume", "volume", volume),
+                    ],
+                );
+                self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                (entity, key)
+            }
+            ElementKind::RoomSeparator { level, .. } => {
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let placement = self.placement(Some(storey.placement), (0.0, 0.0, 0.0), None);
+                let entity = self.add(
+                    "IFCBUILDINGELEMENTPROXY",
+                    format!("{head},#{placement},$,$,.NOTDEFINED."),
+                );
+                (entity, key)
+            }
         };
 
         contained

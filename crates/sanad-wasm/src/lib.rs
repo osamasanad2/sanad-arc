@@ -21,8 +21,10 @@ use sanad_core::bim::{
 };
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
+use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
+use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
 use sanad_core::units::{Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -139,6 +141,20 @@ enum CommandDto {
     },
     DeleteGrid {
         id: Uuid,
+    },
+    // Additive within contract v1 (SA-023 room tags).
+    AddRoomTag {
+        id: Uuid,
+        room_id: Uuid,
+        position: Point2,
+        level: Uuid,
+    },
+    DeleteRoomTag {
+        id: Uuid,
+    },
+    UpdateRoomTag {
+        id: Uuid,
+        position: Point2,
     },
 }
 
@@ -272,6 +288,24 @@ impl From<CommandDto> for Command {
             CommandDto::DeleteGrid { id } => Command::DeleteGrid {
                 id: sanad_core::bim::GridId::new(id),
             },
+            CommandDto::AddRoomTag {
+                id,
+                room_id,
+                position,
+                level,
+            } => Command::AddRoomTag {
+                id: RoomTagId::new(id),
+                room_id: ElementId::new(room_id),
+                position,
+                level: LevelId::new(level),
+            },
+            CommandDto::DeleteRoomTag { id } => Command::DeleteRoomTag {
+                id: RoomTagId::new(id),
+            },
+            CommandDto::UpdateRoomTag { id, position } => Command::UpdateRoomTag {
+                id: RoomTagId::new(id),
+                position,
+            },
         }
     }
 }
@@ -309,6 +343,11 @@ struct StateDto {
     materials: Vec<Material>,
     types: Vec<ElementType>,
     dimensions: Vec<DimensionDto>,
+    /// SA-023 derived wall join footprints (core geometry).
+    wall_footprints: Vec<WallFootprint>,
+    /// SA-023 derived room values/boundaries.
+    rooms: Vec<RoomComputed>,
+    room_tags: Vec<RoomTag>,
 }
 
 #[derive(Serialize)]
@@ -481,6 +520,9 @@ impl SessionCore {
                         b_point: project.resolve_ref_point(&d.b),
                     })
                     .collect(),
+                wall_footprints: wall_footprints(project),
+                rooms: project.rooms_computed(),
+                room_tags: project.room_tags().to_vec(),
             },
             takeoff: project_takeoff(project),
             takeoff_totals: takeoff_totals(project),

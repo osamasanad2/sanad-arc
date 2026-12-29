@@ -7,6 +7,7 @@ use crate::bim::{
     Parameters, Point2, TypeId, TypeKind,
 };
 use crate::model::{Element, ElementId, Project};
+use crate::rooms::{RoomTag, RoomTagId};
 use crate::units::{Length, Quantity};
 
 /// Outcome of validating a command before any mutation occurs.
@@ -161,6 +162,22 @@ pub enum Command {
     /// model, so deletion never cascades.
     DeleteGrid {
         id: crate::bim::GridId,
+    },
+    /// Add a room tag (SA-023 annotation; text computed at render).
+    AddRoomTag {
+        id: RoomTagId,
+        room_id: ElementId,
+        position: Point2,
+        level: crate::bim::LevelId,
+    },
+    /// Delete a room tag by id.
+    DeleteRoomTag {
+        id: RoomTagId,
+    },
+    /// Move a room tag (SA-023).
+    UpdateRoomTag {
+        id: RoomTagId,
+        position: Point2,
     },
 }
 
@@ -333,6 +350,24 @@ fn copied_element(
                 }
             }
         }
+        ElementKind::Room {
+            level,
+            location,
+            upper_limit,
+            limit_offset,
+            boundary_location,
+        } => ElementKind::Room {
+            level: *level,
+            location: shift(location)?,
+            upper_limit: *upper_limit,
+            limit_offset: *limit_offset,
+            boundary_location: *boundary_location,
+        },
+        ElementKind::RoomSeparator { level, start, end } => ElementKind::RoomSeparator {
+            level: *level,
+            start: shift(start)?,
+            end: shift(end)?,
+        },
     };
     Ok(Element::with_kind(
         new_id,
@@ -621,12 +656,13 @@ impl Command {
                     Ok(element) => element,
                     Err(result) => return result,
                 };
-                // Editable implies non-generic, so with_type_id succeeds;
-                // candidate validation checks existence + family + fit.
-                let kind = existing
-                    .kind()
-                    .with_type_id(*type_id)
-                    .expect("non-generic kind has a type");
+                // Rooms/separators have no type; candidate validation
+                // checks existence + family + fit for typed kinds.
+                let Some(kind) = existing.kind().with_type_id(*type_id) else {
+                    return invalid(
+                        "element.no_type: this element kind has no type to change".into(),
+                    );
+                };
                 let id = *id;
                 validate_candidate(project, |c| {
                     c.replace_element_kind(id, kind);
@@ -752,6 +788,60 @@ impl Command {
                 }
                 ValidationResult::Ok
             }
+            Command::AddRoomTag {
+                id,
+                room_id,
+                position,
+                level,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let tag = RoomTag {
+                    id: *id,
+                    room_id: *room_id,
+                    position: *position,
+                    level: *level,
+                };
+                if let Some(existing) = project.room_tag(*id) {
+                    return if *existing == tag {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: room tag id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_room_tag(tag))
+            }
+            Command::DeleteRoomTag { id } => {
+                if id.is_nil() {
+                    return invalid("id.nil: room tag id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.room_tag(*id).is_none() {
+                    return invalid("room_tag.not_found: room tag not found".into());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateRoomTag { id, position } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let Some(existing) = project.room_tag(*id).cloned() else {
+                    return invalid("room_tag.not_found: room tag not found".into());
+                };
+                let tag = RoomTag {
+                    position: *position,
+                    ..existing
+                };
+                validate_candidate(project, |c| {
+                    c.replace_room_tag(tag);
+                })
+            }
         }
     }
 }
@@ -794,7 +884,10 @@ impl CommandBus {
                 ValidationResult::Ok
             }
             Command::RemoveElement { id } | Command::DeleteElement { id } => {
-                // Validation guaranteed the element exists and hosts nothing.
+                // Validation guaranteed the element exists and hosts
+                // nothing. Deleting a room cascades its tags only
+                // (annotation, documented SA-023 exception).
+                project.remove_room_tags_for(*id);
                 let removed = project.remove_element(*id);
                 debug_assert!(removed);
                 ValidationResult::Ok
@@ -895,7 +988,7 @@ impl CommandBus {
                     .iter()
                     .find(|e| e.id() == *id)
                     .and_then(|e| e.kind().with_type_id(*type_id))
-                    .expect("validation guaranteed an editable element");
+                    .expect("validation guaranteed a typed element");
                 let applied = project.replace_element_kind(*id, kind);
                 debug_assert!(applied);
                 ValidationResult::Ok
@@ -969,6 +1062,37 @@ impl CommandBus {
             Command::DeleteGrid { id } => {
                 let removed = project.remove_grid(*id);
                 debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::AddRoomTag {
+                id,
+                room_id,
+                position,
+                level,
+            } => {
+                if project.room_tag(*id).is_none() {
+                    project.add_room_tag(RoomTag {
+                        id: *id,
+                        room_id: *room_id,
+                        position: *position,
+                        level: *level,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::DeleteRoomTag { id } => {
+                let removed = project.remove_room_tag(*id);
+                debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::UpdateRoomTag { id, position } => {
+                if let Some(existing) = project.room_tag(*id).cloned() {
+                    let applied = project.replace_room_tag(RoomTag {
+                        position: *position,
+                        ..existing
+                    });
+                    debug_assert!(applied);
+                }
                 ValidationResult::Ok
             }
         }

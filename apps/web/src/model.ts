@@ -31,7 +31,10 @@ export type ElementKind =
       end: Point;
       elevation_offset: number;
     }
-  | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number };
+  | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
+  | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
+      limit_offset: number; boundary_location: 'finish_face' | 'centerline' }
+  | { kind: 'room_separator'; level: string; start: Point; end: Point };
 export type ElementState = {
   id: string;
   name: string;
@@ -66,6 +69,19 @@ export type DimensionState = {
   level: string | null; value: number | null;
   a_point: Point | null; b_point: Point | null;
 };
+/** SA-023 core-derived wall footprint (joins applied) + room computation. */
+export type WallFootprintState = {
+  element_id: string; polygon: Point[];
+  joins: { at: string; kind: string; others: string[] }[];
+};
+export type RoomComputedState = {
+  element_id: string;
+  status: 'enclosed' | 'not_enclosed' | 'redundant';
+  area_m2: number | null; perimeter_m: number | null; volume_m3: number | null;
+  boundary: { outer: Point[]; holes: Point[][] } | null;
+  segments: { element_id: string; length_m: number }[];
+};
+export type RoomTagState = { id: string; room_id: string; position: Point; level: string };
 export type ProjectState = {
   initialized: boolean;
   id: string | null;
@@ -76,6 +92,9 @@ export type ProjectState = {
   materials: MaterialState[];
   types: TypeState[];
   dimensions: DimensionState[];
+  wall_footprints?: WallFootprintState[];
+  rooms?: RoomComputedState[];
+  room_tags?: RoomTagState[];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -98,7 +117,7 @@ export type CoreResponse = {
 };
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
-  | 'dimension' | 'grid';
+  | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

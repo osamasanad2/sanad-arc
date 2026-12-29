@@ -1,27 +1,29 @@
-// SA-021 ViewCube: Revit/Word-style orientation cube overlay, fixed at
-// the physical top-right of the canvas in both LTR and RTL. In 3D it
-// rotates with the camera; clicking a face/edge orients the camera to
-// that view and dragging orbits. In 2D plan a click switches to 3D.
-// Own rendering (projected cube faces), no Autodesk assets.
-import { useRef } from 'react';
+// SA-023 ViewCube: shaded orientation cube overlay, fixed at the
+// physical top-right of the canvas in both LTR and RTL. In 3D it
+// rotates with the camera (rAF-lerped so face clicks glide instead of
+// snapping); clicking a face/edge orients the camera to that view and
+// dragging orbits. In 2D plan a click switches to 3D. Own rendering
+// (projected, gradient-shaded cube faces + compass ring), no
+// Autodesk assets.
+import { useEffect, useId, useRef, useState } from 'react';
 import type { ShellStrings } from './i18n-shell';
 
 export interface CubeOrientation { azimuth: number; polar: number }
 
 type Vec = [number, number, number];
-const FACES: { key: 'cubeTop' | 'cubeBottom' | 'cubeFront' | 'cubeBack' | 'cubeRight' | 'cubeLeft';
-  normal: Vec; corners: Vec[]; fill: string }[] = [
-  { key: 'cubeTop', normal: [0, 1, 0], fill: '#e0f2fe',
+type FaceKey = 'cubeTop' | 'cubeBottom' | 'cubeFront' | 'cubeBack' | 'cubeRight' | 'cubeLeft';
+const FACES: { key: FaceKey; normal: Vec; corners: Vec[]; base: string }[] = [
+  { key: 'cubeTop', normal: [0, 1, 0], base: '#e9f2fc',
     corners: [[-1, 1, -1], [1, 1, -1], [1, 1, 1], [-1, 1, 1]] },
-  { key: 'cubeBottom', normal: [0, -1, 0], fill: '#cbd5e1',
+  { key: 'cubeBottom', normal: [0, -1, 0], base: '#8ba3ba',
     corners: [[-1, -1, 1], [1, -1, 1], [1, -1, -1], [-1, -1, -1]] },
-  { key: 'cubeFront', normal: [0, 0, 1], fill: '#f1f5f9',
+  { key: 'cubeFront', normal: [0, 0, 1], base: '#f5f7fa',
     corners: [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]] },
-  { key: 'cubeBack', normal: [0, 0, -1], fill: '#e2e8f0',
+  { key: 'cubeBack', normal: [0, 0, -1], base: '#b3c3d6',
     corners: [[1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]] },
-  { key: 'cubeRight', normal: [1, 0, 0], fill: '#dbeafe',
+  { key: 'cubeRight', normal: [1, 0, 0], base: '#c9d9ec',
     corners: [[1, -1, 1], [1, -1, -1], [1, 1, -1], [1, 1, 1]] },
-  { key: 'cubeLeft', normal: [-1, 0, 0], fill: '#e0e7ff',
+  { key: 'cubeLeft', normal: [-1, 0, 0], base: '#dae5f2',
     corners: [[-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1]] },
 ];
 const EDGES: [Vec, Vec][] = [];
@@ -33,6 +35,19 @@ const EDGES: [Vec, Vec][] = [];
     if (d === 2) EDGES.push([c[i], c[j]]);
   }
 }
+// Compass: plan north is +y-plan, which maps to -z in world space.
+const CARDINALS: { label: string; dir: Vec; north?: boolean }[] = [
+  { label: 'N', dir: [0, 0, -1], north: true },
+  { label: 'E', dir: [1, 0, 0] },
+  { label: 'S', dir: [0, 0, 1] },
+  { label: 'W', dir: [-1, 0, 0] },
+];
+const LIGHT: Vec = (() => {
+  const v: Vec = [-0.45, 0.85, 0.55];
+  const l = Math.hypot(...v);
+  return [v[0] / l, v[1] / l, v[2] / l];
+})();
+
 const dot = (a: Vec, b: Vec) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a: Vec, b: Vec): Vec => [
   a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0],
@@ -41,6 +56,16 @@ const norm = (a: Vec): Vec => {
   const l = Math.hypot(...a) || 1;
   return [a[0] / l, a[1] / l, a[2] / l];
 };
+
+/** Multiply a #rrggbb color's brightness (f>1 lightens toward white). */
+function shade(hex: string, f: number): string {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => {
+    const scaled = f <= 1 ? v * f : v + (255 - v) * (f - 1);
+    return Math.max(0, Math.min(255, Math.round(scaled)));
+  });
+  return `rgb(${ch[0]},${ch[1]},${ch[2]})`;
+}
 
 /** Camera direction (target -> camera) for spherical azimuth/polar,
  * matching THREE.Spherical: x=r sinφ sinθ, y=r cosφ, z=r sinφ cosθ. */
@@ -59,6 +84,11 @@ export function orientationFromDir(d: Vec): CubeOrientation {
   };
 }
 
+const SIZE = 140;
+const CENTER = SIZE / 2;
+const CUBE_SCALE = 31;
+const RING_R = 57;
+
 export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d, onHome }: {
   s: ShellStrings;
   mode: '2d' | '3d';
@@ -68,16 +98,54 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
   onHome: () => void;
 }): JSX.Element {
   const dragRef = useRef<{ x: number; y: number; moved: boolean; o: CubeOrientation } | null>(null);
-  const shown = mode === '3d' ? orientation : { azimuth: Math.PI / 4, polar: 0.96 };
+  const [dragging, setDragging] = useState(false);
+  const [hoverFace, setHoverFace] = useState<FaceKey | null>(null);
+  const [hoverEdge, setHoverEdge] = useState<number | null>(null);
+  const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
+
+  const target = mode === '3d' ? orientation : { azimuth: Math.PI / 4, polar: 0.96 };
+  // Displayed orientation chases the target with an rAF lerp: face/edge
+  // clicks and the 2D<->3D switch glide; drags stay responsive because
+  // the chase factor is high and the target keeps moving.
+  const [shown, setShown] = useState<CubeOrientation>(target);
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const frameRef = useRef(0);
+  useEffect(() => {
+    const step = () => {
+      const cur = shownRef.current;
+      const tgt = targetRef.current;
+      let dAz = tgt.azimuth - cur.azimuth;
+      dAz = Math.atan2(Math.sin(dAz), Math.cos(dAz)); // shortest way round
+      const dPol = tgt.polar - cur.polar;
+      if (Math.abs(dAz) < 0.0015 && Math.abs(dPol) < 0.0015) {
+        if (cur.azimuth !== tgt.azimuth || cur.polar !== tgt.polar) setShown(tgt);
+        frameRef.current = 0;
+        return;
+      }
+      const k = dragRef.current?.moved ? 0.55 : 0.22;
+      setShown({ azimuth: cur.azimuth + dAz * k, polar: cur.polar + dPol * k });
+      frameRef.current = requestAnimationFrame(step);
+    };
+    if (!frameRef.current) frameRef.current = requestAnimationFrame(step);
+  }, [target.azimuth, target.polar]);
+  useEffect(() => () => cancelAnimationFrame(frameRef.current), []);
+
   const viewDir = dirFromOrientation(shown);
   const up0: Vec = Math.abs(viewDir[1]) > 0.98 ? [0, 0, viewDir[1] > 0 ? -1 : 1] : [0, 1, 0];
   const right = norm(cross(up0, viewDir));
   const up = cross(viewDir, right);
   const project = (v: Vec) => ({
-    x: 52 + dot(v, right) * 26,
-    y: 52 - dot(v, up) * 26,
+    x: CENTER + dot(v, right) * CUBE_SCALE,
+    y: CENTER - dot(v, up) * CUBE_SCALE,
     depth: dot(v, viewDir),
   });
+  // Screen-space light direction, for per-face gradient orientation.
+  const lightX = dot(LIGHT, right);
+  const lightY = -dot(LIGHT, up);
+
   const faces = FACES
     .map((f) => ({ ...f, facing: dot(f.normal, viewDir), pts: f.corners.map(project) }))
     .filter((f) => f.facing > 0.02)
@@ -90,13 +158,39 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
     onOrient({ azimuth: o.azimuth, polar: Math.max(0.12, Math.min(Math.PI - 0.12, o.polar)) });
   };
 
+  // Compass ring: project horizontal directions, then normalize onto
+  // the ring so letters/ticks rotate with azimuth on a flat circle.
+  const ringPoint = (dir: Vec, r: number) => {
+    const x = dot(dir, right);
+    const y = -dot(dir, up);
+    const l = Math.hypot(x, y) || 1;
+    return { x: CENTER + (x / l) * r, y: CENTER + (y / l) * r, depth: dot(dir, viewDir) };
+  };
+  const ticks = Array.from({ length: 24 }, (_, i) => {
+    const a = (i / 24) * Math.PI * 2;
+    const dir: Vec = [Math.sin(a), 0, -Math.cos(a)]; // a=0 -> north
+    const cardinal = i % 6 === 0;
+    return {
+      inner: ringPoint(dir, cardinal ? RING_R - 6 : RING_R - 3.5),
+      outer: ringPoint(dir, RING_R),
+      cardinal,
+    };
+  });
+
   return (
-    <div className="absolute right-3 top-3 z-20 flex flex-col items-center gap-1" dir="ltr">
-      <svg width={104} height={104} role="button" aria-label={s.viewCube}
-        className="cursor-pointer touch-none select-none drop-shadow"
+    <div className="absolute right-2 top-2 z-20 flex flex-col items-center" dir="ltr">
+      <svg width={SIZE} height={SIZE} role="button" tabIndex={0} aria-label={s.viewCube}
+        className={`touch-none select-none outline-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            if (mode === '2d') onActivate3d(); else onHome();
+          }
+        }}
         onPointerDown={(e) => {
           (e.target as Element).setPointerCapture?.(e.pointerId);
-          dragRef.current = { x: e.clientX, y: e.clientY, moved: false, o: shown };
+          dragRef.current = { x: e.clientX, y: e.clientY, moved: false, o: targetRef.current };
+          setDragging(true);
         }}
         onPointerMove={(e) => {
           const drag = dragRef.current;
@@ -111,18 +205,85 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
             });
           }
         }}
-        onPointerUp={() => { setTimeout(() => { dragRef.current = null; }, 0); }}
+        onPointerUp={() => {
+          setDragging(false);
+          setTimeout(() => { dragRef.current = null; }, 0);
+        }}
+        onPointerLeave={() => { setHoverFace(null); setHoverEdge(null); }}
         onClick={() => { if (mode === '2d' && !dragRef.current?.moved) onActivate3d(); }}
       >
+        <defs>
+          <radialGradient id={`disc-${uid}`} cx="38%" cy="32%" r="80%">
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.82" />
+            <stop offset="70%" stopColor="#e8eef5" stopOpacity="0.62" />
+            <stop offset="100%" stopColor="#cbd8e6" stopOpacity="0.55" />
+          </radialGradient>
+          <radialGradient id={`shadow-${uid}`} cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stopColor="#0f2438" stopOpacity="0.34" />
+            <stop offset="65%" stopColor="#0f2438" stopOpacity="0.14" />
+            <stop offset="100%" stopColor="#0f2438" stopOpacity="0" />
+          </radialGradient>
+          {faces.map((f) => {
+            const cx = f.pts.reduce((sum, p) => sum + p.x, 0) / 4;
+            const cy = f.pts.reduce((sum, p) => sum + p.y, 0) / 4;
+            const lit = 0.74 + 0.4 * Math.max(0, dot(f.normal, LIGHT));
+            const hovered = hoverFace === f.key;
+            const boost = hovered ? 0.16 : 0;
+            return (
+              <linearGradient key={f.key} id={`face-${uid}-${f.key}`}
+                gradientUnits="userSpaceOnUse"
+                x1={cx - lightX * 30} y1={cy - lightY * 30}
+                x2={cx + lightX * 30} y2={cy + lightY * 30}>
+                <stop offset="0%" stopColor={shade(f.base, lit * 0.82 + boost)} />
+                <stop offset="55%" stopColor={shade(f.base, lit + boost)} />
+                <stop offset="100%" stopColor={shade(f.base, lit * 1.14 + boost)} />
+              </linearGradient>
+            );
+          })}
+        </defs>
+
+        {/* Frosted compass disc + soft ground shadow under the cube. */}
+        <circle cx={CENTER} cy={CENTER} r={RING_R + 7} fill={`url(#disc-${uid})`}
+          stroke="rgba(71,95,122,0.35)" strokeWidth={1} />
+        <ellipse cx={CENTER} cy={CENTER + CUBE_SCALE + 9} rx={36} ry={8}
+          fill={`url(#shadow-${uid})`} />
+        <circle cx={CENTER} cy={CENTER} r={RING_R} fill="none"
+          stroke="rgba(71,95,122,0.4)" strokeWidth={1} />
+        {ticks.map((t, i) => (
+          <line key={i} x1={t.inner.x} y1={t.inner.y} x2={t.outer.x} y2={t.outer.y}
+            stroke={t.cardinal ? 'rgba(51,74,99,0.75)' : 'rgba(100,124,150,0.5)'}
+            strokeWidth={t.cardinal ? 1.6 : 1} strokeLinecap="round" />
+        ))}
+        {CARDINALS.map((c) => {
+          const p = ringPoint(c.dir, RING_R - 13);
+          const far = p.depth < -0.25;
+          return (
+            <text key={c.label} x={p.x} y={p.y + 3.5} textAnchor="middle"
+              fontSize={c.north ? 11.5 : 10} fontWeight={c.north ? 800 : 650}
+              fill={c.north ? '#b91c1c' : '#3d5875'}
+              opacity={far ? 0.38 : 0.95} pointerEvents="none">
+              {c.label}
+            </text>
+          );
+        })}
+
         {faces.map((f) => {
           const cx = f.pts.reduce((sum, p) => sum + p.x, 0) / 4;
           const cy = f.pts.reduce((sum, p) => sum + p.y, 0) / 4;
+          const hovered = hoverFace === f.key;
+          const bevel = f.pts.map((p) => ({
+            x: cx + (p.x - cx) * 0.8,
+            y: cy + (p.y - cy) * 0.8,
+          }));
           return (
             <g key={f.key}>
               <polygon
                 points={f.pts.map((p) => `${p.x},${p.y}`).join(' ')}
-                fill={f.fill} stroke="#64748b" strokeWidth={1.2} strokeLinejoin="round"
-                className="hover:fill-sky-200"
+                fill={`url(#face-${uid}-${f.key})`}
+                stroke={hovered ? '#0284c7' : '#40576e'}
+                strokeWidth={hovered ? 2 : 1.3} strokeLinejoin="round"
+                onPointerEnter={() => setHoverFace(f.key)}
+                onPointerLeave={() => setHoverFace(null)}
                 onClick={(e) => {
                   if (dragRef.current?.moved) return;
                   e.stopPropagation();
@@ -131,9 +292,19 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
               >
                 <title>{s[f.key]}</title>
               </polygon>
-              {f.facing > 0.35 && (
-                <text x={cx} y={cy + 3} textAnchor="middle" fontSize={10}
-                  fontWeight={600} fill="#334155" pointerEvents="none">
+              {/* Beveled inner panel: catches a highlight along its rim. */}
+              <polygon
+                points={bevel.map((p) => `${p.x},${p.y}`).join(' ')}
+                fill={hovered ? 'rgba(186,230,253,0.5)' : 'rgba(255,255,255,0.28)'}
+                stroke="rgba(255,255,255,0.65)" strokeWidth={0.9}
+                strokeLinejoin="round" pointerEvents="none"
+              />
+              {f.facing > 0.32 && (
+                <text x={cx} y={cy + 3.5} textAnchor="middle" fontSize={10.5}
+                  fontWeight={hovered ? 750 : 620}
+                  fill={hovered ? '#075985' : '#1d3a54'}
+                  stroke="rgba(255,255,255,0.55)" strokeWidth={2.4}
+                  paintOrder="stroke" pointerEvents="none">
                   {s[f.key]}
                 </text>
               )}
@@ -148,21 +319,30 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
             (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2,
           ];
           return (
-            <line key={i} x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
-              stroke="transparent" strokeWidth={9} className="cursor-pointer"
-              onClick={(e) => {
-                if (dragRef.current?.moved) return;
-                e.stopPropagation();
-                orientTo(dir);
-              }}
-            />
+            <g key={i}>
+              {hoverEdge === i && (
+                <line x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
+                  stroke="#38bdf8" strokeWidth={3.4} strokeLinecap="round"
+                  opacity={0.85} pointerEvents="none" />
+              )}
+              <line x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
+                stroke="transparent" strokeWidth={10} className="cursor-pointer"
+                onPointerEnter={() => setHoverEdge(i)}
+                onPointerLeave={() => setHoverEdge(null)}
+                onClick={(e) => {
+                  if (dragRef.current?.moved) return;
+                  e.stopPropagation();
+                  orientTo(dir);
+                }}
+              />
+            </g>
           );
         })}
       </svg>
       <button type="button" onClick={onHome} title={s.homeView} aria-label={s.homeView}
-        className="flex items-center gap-1 rounded bg-white/95 px-2 py-1 text-xs font-medium text-slate-700 shadow hover:bg-sky-50">
-        <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        className="sa-viewcube-pill -mt-3">
+        <svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M4 11l8-7 8 7 M6 9.5V20h12V9.5" />
         </svg>
         {s.homeView}

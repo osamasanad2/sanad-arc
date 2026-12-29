@@ -12,9 +12,12 @@ import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
+import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
+import { loadRender, RENDER_KEY, type RenderSettings } from './render';
+import { loadUnits, setUnitsConfig, uArea, uLen, uVol, unitLabel, UNITS_KEY, type UnitsConfig } from './units';
 import { LogoMark } from './shell/LogoMark';
 import {
-  dist, fmt, type Category, type CoreResponse, type DimensionState, type ElementKind,
+  dist, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ProjectState, type RefPointState, type Tool, type ViewDef,
 } from './model';
@@ -41,6 +44,7 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
   se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
+  rm: 'room', rs: 'roomSeparator', tg: 'roomTag',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -70,6 +74,9 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
     case 'beam': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'floor': return { ...kind, boundary: kind.boundary.map((pt) => addPt(pt, offset)) };
     case 'column': return { ...kind, position: addPt(kind.position, offset) };
+    case 'room': return { ...kind, location: addPt(kind.location, offset) };
+    case 'room_separator':
+      return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'door': case 'window': {
       const host = elements.find((e) => e.id === kind.host_wall);
       if (host?.kind.kind !== 'wall') return kind;
@@ -84,13 +91,16 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
   }
 }
 function endpointKind(kind: ElementKind, which: 'start' | 'end', p: Point): ElementKind {
-  if (kind.kind === 'wall' || kind.kind === 'beam') return { ...kind, [which]: p };
+  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator')
+    return { ...kind, [which]: p };
   return kind;
 }
 /** Snap anchor points of a kind (for endpoint-snap while dragging). */
 function anchorPoints(kind: ElementKind): Point[] {
-  if (kind.kind === 'wall' || kind.kind === 'beam') return [kind.start, kind.end];
+  if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator')
+    return [kind.start, kind.end];
   if (kind.kind === 'column') return [kind.position];
+  if (kind.kind === 'room') return [kind.location];
   if (kind.kind === 'floor') return kind.boundary;
   return [];
 }
@@ -145,8 +155,16 @@ export default function App(): JSX.Element {
     const saved = window.localStorage.getItem(LANG_KEY);
     return isLang(saved) ? saved : 'en';
   });
-  const [dark, setDark] = useState<boolean>(() =>
-    window.localStorage.getItem(THEME_KEY) === 'dark');
+  const [theme, setTheme] = useState<ThemeId>(() => loadTheme(THEME_KEY));
+  const dark = themeById(theme).dark;
+  const setDark = (v: boolean) => setTheme(v ? 'dark' : 'light');
+  const [renderSettings, setRenderSettings] = useState<RenderSettings>(() => loadRender());
+  const [renderRequest, setRenderRequest] = useState<{ nonce: number } | null>(null);
+  const [units, setUnits] = useState<UnitsConfig>(() => loadUnits());
+  setUnitsConfig(units);
+  useEffect(() => {
+    window.localStorage.setItem(UNITS_KEY, JSON.stringify(units));
+  }, [units]);
   const t = stringsFor(lang);
   const s = shellStrings(lang);
   const rtl = isRtl(lang);
@@ -162,6 +180,9 @@ export default function App(): JSX.Element {
   // SA-021 dimension placement: two picked references, then line offset.
   const [dimPicks, setDimPicks] = useState<{ ref: RefPointState; point: Point }[]>([]);
   const [gridStart, setGridStart] = useState<Point | null>(null);
+  const [sepStart, setSepStart] = useState<Point | null>(null);
+  const [selectedTagId, setSelectedTagId] = useState<string | null>(null);
+  const [tagDrag, setTagDrag] = useState<{ id: string; pos: Point; moved: boolean } | null>(null);
   const [editLevel, setEditLevel] = useState<LevelState | null>(null);
   const [editGrid, setEditGrid] = useState<GridState | null>(null);
   // SA-021 ViewCube orientation sync with the 3D camera.
@@ -205,8 +226,11 @@ export default function App(): JSX.Element {
     window.localStorage.setItem(LANG_KEY, lang);
   }, [lang, rtl]);
   useEffect(() => {
-    window.localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
-  }, [dark]);
+    window.localStorage.setItem(THEME_KEY, theme);
+  }, [theme]);
+  useEffect(() => {
+    window.localStorage.setItem(RENDER_KEY, JSON.stringify(renderSettings));
+  }, [renderSettings]);
 
   useEffect(() => {
     let cancelled = false;
@@ -448,6 +472,11 @@ export default function App(): JSX.Element {
   );
 
   const deleteSelected = useCallback(() => {
+    if (selectedTagId) {
+      execute({ type: 'DeleteRoomTag', id: selectedTagId });
+      setSelectedTagId(null);
+      return;
+    }
     if (selectedDimensionId) {
       execute({ type: 'DeleteDimension', id: selectedDimensionId });
       setSelectedDimensionId(null);
@@ -456,7 +485,7 @@ export default function App(): JSX.Element {
     if (!selected) return;
     execute({ type: 'DeleteElement', id: selected.id });
     setSelectedId(null);
-  }, [selected, selectedDimensionId, execute]);
+  }, [selected, selectedDimensionId, selectedTagId, execute]);
 
   const closeFloor = useCallback(() => {
     const floorType = chosenType('floor');
@@ -569,6 +598,7 @@ export default function App(): JSX.Element {
     setFloorPoints([]);
     setDimPicks([]);
     setGridStart(null);
+    setSepStart(null);
     setDrag(null);
     if (viewMode === '3d') {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
@@ -592,6 +622,10 @@ export default function App(): JSX.Element {
       return;
     }
     switch (action) {
+      case 'render:now': case 'render:export':
+        if (state?.initialized) { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }
+        else setHint(s.needProject);
+        break;
       case 'new': newProject(); break;
       case 'open': fileInputRef.current?.click(); break;
       case 'save': saveNow(); break;
@@ -641,7 +675,8 @@ export default function App(): JSX.Element {
       FLOOR: 'floor', BM: 'beam', BEAM: 'beam', DI: 'dimension',
       DIMENSION: 'dimension', DIM: 'dimension', GR: 'grid', GRID: 'grid',
       MV: 'move', MOVE: 'move', CO: 'copy', COPY: 'copy', SE: 'select',
-      SELECT: 'select', PA: 'pan', PAN: 'pan',
+      SELECT: 'select', PA: 'pan', PAN: 'pan', RM: 'room', ROOM: 'room',
+      RS: 'roomSeparator', SEPARATOR: 'roomSeparator', TG: 'roomTag', TAG: 'roomTag',
     };
     if (toolCommands[cmd]) {
       if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
@@ -660,10 +695,14 @@ export default function App(): JSX.Element {
       case 'NEW': newProject(); break;
       case 'OPEN': fileInputRef.current?.click(); break;
       case 'EXPORT': exportFile(); break;
+      case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setDialog('level'); else setHint(s.needProject); break;
+      case 'UNITS': setDialog('units'); break;
+      case 'THEME': setDialog('theme'); break;
+      case 'RENDER': if (Boolean(state?.initialized)) { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); } else setHint(s.needProject); break;
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
       case 'HELP': case '?': setHint(t.commandHelp); break;
-      case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); break;
+      case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); setSepStart(null); break;
       default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
     }
   }, [state?.initialized, activateTool, deleteSelected, open3d, dispatchAction, dispatch,
@@ -682,7 +721,7 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
       if (e.key === 'Escape') {
         setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedDimensionId(null);
-        setDimPicks([]); setGridStart(null); setDrag(null);
+        setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null);
         setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
       } else if (e.key === 'Enter' && floorPoints.length >= 3) {
         e.preventDefault(); closeFloor();
@@ -691,7 +730,7 @@ export default function App(): JSX.Element {
         dispatch({ contract_version: 1, op: e.shiftKey ? 'redo' : 'undo' });
       } else if (mod && e.key.toLowerCase() === 'y') {
         e.preventDefault(); dispatch({ contract_version: 1, op: 'redo' });
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedDimensionId)) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedDimensionId || selectedTagId)) {
         e.preventDefault(); deleteSelected();
       } else if (!mod && /^[a-z]$/i.test(e.key) && state?.initialized) {
         const now = Date.now();
@@ -709,7 +748,7 @@ export default function App(): JSX.Element {
       window.removeEventListener('keyup', onKey);
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
-    newProject, activateTool, state?.initialized]);
+    newProject, activateTool, state?.initialized, selectedTagId]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     const cat = categoryOf(el);
@@ -717,7 +756,8 @@ export default function App(): JSX.Element {
     if (showAllLevels || !activeLevelId || !state) return true;
     const k = el.kind;
     if (k.kind === 'wall' || k.kind === 'column') return k.base_level === activeLevelId;
-    if (k.kind === 'floor' || k.kind === 'beam') return k.level === activeLevelId;
+    if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
+        || k.kind === 'room_separator') return k.level === activeLevelId;
     if (k.kind === 'door' || k.kind === 'window') {
       const host = state.elements.find((e) => e.id === k.host_wall);
       return host?.kind.kind === 'wall' && host.kind.base_level === activeLevelId;
@@ -774,7 +814,19 @@ export default function App(): JSX.Element {
       }
     }
     for (const el of els) {
+      if (el.kind.kind === 'room_separator'
+          && segmentProjection(p, el.kind.start, el.kind.end).d <= tol) return el;
+    }
+    for (const el of els) {
       if (el.kind.kind === 'floor' && pointInPolygon(p, el.kind.boundary)) return el;
+    }
+    // Rooms last (boundary fill / seed) so walls etc. win inside them.
+    for (const el of els) {
+      if (el.kind.kind !== 'room') continue;
+      const computed = (state.rooms ?? []).find((r) => r.element_id === el.id);
+      if (computed?.boundary && pointInPolygon(p, computed.boundary.outer)
+          && !computed.boundary.holes.some((h) => pointInPolygon(p, h))) return el;
+      if (dist(p, el.kind.location) <= tol) return el;
     }
     return null;
   }
@@ -851,9 +903,73 @@ export default function App(): JSX.Element {
     const raw = toPlan(px, py);
     setHint(null);
     if (tool === 'select' || tool === 'move' || tool === 'copy') {
+      const tol = Math.max(0.3, 14 / view.scale);
+      const tag = tool === 'select'
+        ? (state.room_tags ?? []).find((tg) => dist(raw, tg.position) <= tol) : undefined;
+      if (tag) {
+        setSelectedTagId(tag.id); setSelectedId(tag.room_id);
+        setSelectedDimensionId(null);
+        return;
+      }
+      setSelectedTagId(null);
       const dim = tool === 'select' ? hitDimension(raw) : null;
       setSelectedDimensionId(dim?.id ?? null);
       setSelectedId(dim ? null : (hitTest(raw)?.id ?? null));
+      return;
+    }
+    if (tool === 'room') {
+      const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+      if (!levelId) { setHint(t.hintDefaultsFirst); return; }
+      const rooms = state.elements.filter((e) => e.kind.kind === 'room');
+      const usedNumbers = new Set(rooms.map((e) => {
+        const v = (e.parameters as Record<string, { value?: unknown }>)?.number;
+        return String(v?.value ?? '');
+      }));
+      let n = rooms.length + 1;
+      while (usedNumbers.has(String(n))) n++;
+      const roomId = crypto.randomUUID();
+      const res = execute({
+        type: 'AddBimElement', id: roomId, name: `Room ${n}`,
+        kind: { kind: 'room', level: levelId, location: raw,
+          upper_limit: null, limit_offset: 0, boundary_location: 'finish_face' },
+      });
+      if (res?.status === 'ok') {
+        execute({ type: 'SetParameter', element_id: roomId, key: 'number',
+          value: { value_type: 'text', value: String(n) } });
+        execute({ type: 'AddRoomTag', id: crypto.randomUUID(), room_id: roomId,
+          position: raw, level: levelId });
+        setSelectedId(roomId);
+      }
+      return;
+    }
+    if (tool === 'roomSeparator') {
+      const p = snap(raw, e.shiftKey);
+      if (!sepStart) { setSepStart(p); return; }
+      const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+      if (!levelId) { setHint(t.hintDefaultsFirst); return; }
+      const res = execute({
+        type: 'AddBimElement', id: crypto.randomUUID(), name: 'Room separator',
+        kind: { kind: 'room_separator', level: levelId, start: sepStart, end: p },
+      });
+      if (res?.status === 'ok') setSepStart(null);
+      return;
+    }
+    if (tool === 'roomTag') {
+      const hit = hitTest(raw);
+      const roomEl = hit?.kind.kind === 'room' ? hit
+        : state.elements.find((e) => e.id === selectedId && e.kind.kind === 'room');
+      if (!roomEl || roomEl.kind.kind !== 'room') { setHint(t.toolsList.roomTag.hint); return; }
+      const existing = (state.room_tags ?? []).find((tg) => tg.room_id === roomEl.id);
+      if (existing) {
+        execute({ type: 'UpdateRoomTag', id: existing.id, position: raw });
+        setSelectedTagId(existing.id);
+      } else {
+        const tagId = crypto.randomUUID();
+        execute({ type: 'AddRoomTag', id: tagId, room_id: roomEl.id,
+          position: raw, level: roomEl.kind.level });
+        setSelectedTagId(tagId);
+      }
+      setSelectedId(roomEl.id);
       return;
     }
     if (tool === 'pan') return;
@@ -960,7 +1076,8 @@ export default function App(): JSX.Element {
       const tol = Math.max(0.15, 10 / view.scale);
       let best: { el: ElementState; which: 'start' | 'end'; d: number } | null = null;
       for (const el of state.elements.filter(elementVisible)) {
-        if (el.kind.kind !== 'wall' && el.kind.kind !== 'beam') continue;
+        if (el.kind.kind !== 'wall' && el.kind.kind !== 'beam'
+            && el.kind.kind !== 'room_separator') continue;
         for (const which of ['start', 'end'] as const) {
           const d = dist(raw, el.kind[which]);
           if (d <= tol && (!best || d < best.d)) best = { el, which, d };
@@ -973,6 +1090,15 @@ export default function App(): JSX.Element {
           origKind: best.el.kind, previewKind: best.el.kind,
           offset: { x: 0, y: 0 }, moved: false,
         });
+        return;
+      }
+    }
+    if (tool !== 'copy') {
+      const tol = Math.max(0.3, 14 / view.scale);
+      const tag = (state.room_tags ?? []).find((tg) => dist(raw, tg.position) <= tol);
+      if (tag) {
+        setSelectedTagId(tag.id); setSelectedId(tag.room_id);
+        setTagDrag({ id: tag.id, pos: tag.position, moved: false });
         return;
       }
     }
@@ -996,10 +1122,16 @@ export default function App(): JSX.Element {
       return;
     }
     const raw = toPlan(px, py);
+    if (tagDrag) {
+      setTagDrag({ ...tagDrag, pos: snap(raw, e.shiftKey), moved: true });
+      setCursor(snap(raw, e.shiftKey));
+      return;
+    }
     if (drag && state) {
       const movedPx = dist(raw, drag.startPlan) * view.scale;
       if (drag.mode === 'endpoint' && drag.endpoint) {
         const other = drag.origKind.kind === 'wall' || drag.origKind.kind === 'beam'
+          || drag.origKind.kind === 'room_separator'
           ? drag.origKind[drag.endpoint === 'start' ? 'end' : 'start'] : undefined;
         const p = snap(raw, e.shiftKey, drag.id, other);
         setDrag({
@@ -1049,6 +1181,14 @@ export default function App(): JSX.Element {
     setCursor(snap(raw, e.shiftKey));
   }
   function onMouseUp(): void {
+    if (tagDrag) {
+      const finished = tagDrag;
+      setTagDrag(null);
+      if (finished.moved) {
+        suppressClickRef.current = true;
+        execute({ type: 'UpdateRoomTag', id: finished.id, position: finished.pos });
+      }
+    }
     if (drag) {
       const finished = drag;
       setDrag(null);
@@ -1101,36 +1241,61 @@ export default function App(): JSX.Element {
     if (!selected) return null;
     const k = selected.kind;
     const rows: [string, string][] = [[t.props.kind, t.kinds[k.kind]]];
-    if (k.kind !== 'generic') rows.push([t.props.type, typeById(k.type_id)?.name ?? k.type_id]);
+    if ('type_id' in k) rows.push([t.props.type, typeById(k.type_id)?.name ?? k.type_id]);
     if (k.kind === 'wall' || k.kind === 'beam') {
-      rows.push([t.props.length, `${fmt(dist(k.start, k.end))} ${t.props.metre}`]);
+      rows.push([t.props.length, uLen(dist(k.start, k.end))]);
     }
     if (k.kind === 'wall' || k.kind === 'column') {
       const base = levelById(k.base_level)?.elevation ?? 0;
       const top = k.top_level ? levelById(k.top_level)?.elevation : undefined;
       const height = top !== undefined ? top - base : (k.unconnected_height ?? 0);
-      rows.push([t.props.height, `${fmt(height)} ${t.props.metre}`]);
+      rows.push([t.props.height, uLen(height)]);
       rows.push([t.props.baseLevel, levelById(k.base_level)?.name ?? '—']);
       if (k.top_level) rows.push([s.topLevel, levelById(k.top_level)?.name ?? '—']);
     }
     if (k.kind === 'door' || k.kind === 'window') {
       const type = typeById(k.type_id);
       if (type && 'height' in type.kind) {
-        rows.push([t.props.size, `${fmt(type.kind.width)} × ${fmt(type.kind.height)} ${t.props.metre}`]);
+        rows.push([t.props.size, `${uLen(type.kind.width)} × ${uLen(type.kind.height)}`]);
       }
-      rows.push([t.props.offset, `${fmt(k.offset_along_wall)} ${t.props.metre}`]);
+      rows.push([t.props.offset, uLen(k.offset_along_wall)]);
     }
     if (k.kind === 'column') {
-      rows.push([t.props.position, `(${fmt(k.position.x)}, ${fmt(k.position.y)}) ${t.props.metre}`]);
+      rows.push([t.props.position, `(${uLen(k.position.x)}, ${uLen(k.position.y)})`]);
     }
     if (k.kind === 'floor') {
-      rows.push([t.props.area, `${fmt(Math.abs(shoelace(k.boundary)))} ${t.props.sqMetre}`]);
+      rows.push([t.props.area, uArea(Math.abs(shoelace(k.boundary)))]);
       rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
       rows.push([t.props.boundaryPoints, String(k.boundary.length)]);
     }
     if (k.kind === 'beam') rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+    if (k.kind === 'room_separator') {
+      rows.push([t.props.length, uLen(dist(k.start, k.end))]);
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+    }
+    if (k.kind === 'room') {
+      const params = Object.fromEntries(Object.entries(
+        selected.parameters as Record<string, { value?: unknown }>)
+        .map(([key, v]) => [key, v?.value]));
+      const computed = (state?.rooms ?? []).find((r) => r.element_id === selected.id);
+      if (params?.number) rows.push([t.props.number, String(params.number)]);
+      if (params?.department) rows.push([t.props.department, String(params.department)]);
+      rows.push([t.props.status, computed?.status === 'enclosed' ? t.props.roomEnclosed
+        : computed?.status === 'redundant' ? t.props.roomRedundant : t.props.roomNotEnclosed]);
+      rows.push([t.props.area, computed?.area_m2 != null
+        ? uArea(computed.area_m2) : '—']);
+      rows.push([t.props.perimeter, computed?.perimeter_m != null
+        ? uLen(computed.perimeter_m) : '—']);
+      rows.push([t.props.volume, computed?.volume_m3 != null
+        ? uVol(computed.volume_m3) : '—']);
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+      rows.push([t.props.upperLimit, k.upper_limit
+        ? (levelById(k.upper_limit)?.name ?? '—') : '—']);
+      rows.push([t.props.boundaryLocation, k.boundary_location === 'centerline'
+        ? t.props.centerline : t.props.finishFace]);
+    }
     return rows;
-  }, [selected, typeById, levelById, t, s]);
+  }, [selected, typeById, levelById, t, s, state]);
 
   // SA-020 render list: dragged element shows its preview kind; a copy
   // drag adds a translucent ghost while the original stays in place.
@@ -1156,7 +1321,7 @@ export default function App(): JSX.Element {
   const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   return (
-    <div className={`${dark ? 'dark ' : ''}flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900`} dir={rtl ? 'rtl' : 'ltr'}>
+    <div className={`${dark ? 'dark ' : ''}theme-${theme} flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900`} dir={rtl ? 'rtl' : 'ltr'}>
       <input ref={fileInputRef} type="file" accept=".json,.sanad.json,application/json"
         className="hidden"
         onChange={(e) => {
@@ -1221,6 +1386,13 @@ export default function App(): JSX.Element {
             <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z" /></svg>
           )}
         </button>
+        <select value={theme} aria-label={s.theme} title={s.theme}
+          onChange={(e) => setTheme(e.target.value as ThemeId)}
+          className="max-w-32 shrink-0 rounded border border-slate-600 bg-slate-800 px-1.5 py-1 text-sm text-slate-100 max-[640px]:hidden">
+          {THEMES.map((th) => (
+            <option key={th.id} value={th.id}>{rtl ? th.nameAr : th.nameEn}</option>
+          ))}
+        </select>
         <select value={lang} aria-label={t.language} title={t.language}
           onChange={(e) => setLang(e.target.value as Lang)}
           className="max-w-28 shrink-0 rounded border border-slate-600 bg-slate-800 px-1.5 py-1 text-sm text-slate-100">
@@ -1280,7 +1452,7 @@ export default function App(): JSX.Element {
             </select>
           </label>
         )}
-        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'floor') && (
+        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'floor' || tool === 'room' || tool === 'roomSeparator') && (
           <label className="flex items-center gap-1.5">
             <span className="text-slate-500">{s.baseLevel}:</span>
             <select value={baseLevelId ?? ''} onChange={(e) => setBaseLevelId(e.target.value)}
@@ -1371,6 +1543,9 @@ export default function App(): JSX.Element {
           </div>
 
           <div className="relative min-h-0 flex-1" dir="ltr">
+            <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
+              echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
+              onCommand={runCommandLine} />
             {hasProject && activeView && (
               <ViewCube s={s} mode={viewMode} orientation={cubeOrientation}
                 onOrient={(o) => setOrientRequest({ ...o, nonce: Date.now() + Math.random() })}
@@ -1417,7 +1592,9 @@ export default function App(): JSX.Element {
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
                 <View3D state={state!} selectedId={selectedId} onSelect={setSelectedId} hint={t.view3dHint}
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
-                  orientRequest={orientRequest} homeNonce={homeNonce} dark={dark} />
+                  orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
+                  sky={themeById(theme).sky} renderSettings={renderSettings}
+                  renderRequest={renderRequest} projectName={state?.name} />
               </Suspense>
             )}
 
@@ -1457,6 +1634,26 @@ export default function App(): JSX.Element {
                     );
                   })}
 
+                  {(state?.rooms ?? []).map((room) => {
+                    const el = state!.elements.find((e) => e.id === room.element_id);
+                    if (!el || !elementVisible(el) || !room.boundary) return null;
+                    const ring = (pts: Point[]) => pts.map((pt) => toScreen(pt))
+                      .map((pt) => `${pt.x},${pt.y}`).join(' ');
+                    const isSel = el.id === selectedId;
+                    return (
+                      <g key={`room-${room.element_id}`}>
+                        <polygon points={ring(room.boundary.outer)}
+                          fill={room.status === 'redundant' ? '#f59e0b' : '#38bdf8'}
+                          fillOpacity={isSel ? 0.28 : 0.14}
+                          stroke={isSel ? '#dc2626' : '#0284c7'} strokeWidth={isSel ? 2 : 1}
+                          strokeDasharray={room.status === 'redundant' ? '5 3' : undefined} />
+                        {room.boundary.holes.map((hole, i) => (
+                          <polygon key={i} points={ring(hole)} fill="#ffffff" fillOpacity={0.85}
+                            stroke="#0284c7" strokeWidth={0.8} />
+                        ))}
+                      </g>
+                    );
+                  })}
                   {renderItems.map(({ el, k, ghost }) => {
                     const isSel = !ghost && el.id === selectedId;
                     const itemKey = ghost ? `${el.id}-copy-preview` : el.id;
@@ -1467,19 +1664,56 @@ export default function App(): JSX.Element {
                           stroke={isSel ? '#dc2626' : '#64748b'} strokeWidth={isSel ? 2 : 1} />
                       );
                     }
-                    if (k.kind === 'wall' || k.kind === 'beam') {
+                    if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'room_separator') {
                       const a = toScreen(k.start);
                       const b = toScreen(k.end);
                       const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
                       const thicknessPx = k.kind === 'wall' ? Math.max(2, wallThickness(el) * view.scale) : 4;
+                      // SA-023: joined wall footprint polygon from the core
+                      // (miter/butt joins); drag preview falls back to stroke.
+                      const footprint = k.kind === 'wall' && !ghost
+                        && !(drag && drag.id === el.id)
+                        ? (state!.wall_footprints ?? []).find((f) => f.element_id === el.id)
+                        : undefined;
                       return (
                         <g key={itemKey}>
-                          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
-                            stroke={isSel ? '#dc2626' : k.kind === 'wall' ? '#1e293b' : '#0369a1'}
-                            strokeWidth={thicknessPx} strokeLinecap="square" strokeOpacity={ghost ? 0.55 : 1} />
-                          <text x={mid.x} y={mid.y - thicknessPx / 2 - 4} textAnchor="middle" fontSize={11} fill="#475569">
-                            {fmt(dist(k.start, k.end))} m
-                          </text>
+                          {footprint ? (
+                            <polygon
+                              points={footprint.polygon.map((pt) => toScreen(pt))
+                                .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                              fill={isSel ? '#fecaca' : '#334155'}
+                              stroke={isSel ? '#dc2626' : '#0f172a'} strokeWidth={1}
+                              strokeLinejoin="round" />
+                          ) : (
+                            <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                              stroke={isSel ? '#dc2626'
+                                : k.kind === 'wall' ? '#1e293b'
+                                : k.kind === 'beam' ? '#0369a1' : '#d97706'}
+                              strokeWidth={k.kind === 'room_separator' ? 1.6 : thicknessPx}
+                              strokeLinecap="square" strokeOpacity={ghost ? 0.55 : 1}
+                              strokeDasharray={k.kind === 'room_separator' ? '7 4' : undefined} />
+                          )}
+                          {k.kind !== 'room_separator' && (
+                            <text x={mid.x} y={mid.y - thicknessPx / 2 - 4} textAnchor="middle" fontSize={11} fill="#475569">
+                              {uLen(dist(k.start, k.end))}
+                            </text>
+                          )}
+                        </g>
+                      );
+                    }
+                    if (k.kind === 'room') {
+                      const computed = (state!.rooms ?? [])
+                        .find((r) => r.element_id === el.id);
+                      if (computed?.boundary && !ghost) return null;
+                      const c = toScreen(k.location);
+                      return (
+                        <g key={itemKey}>
+                          <circle cx={c.x} cy={c.y} r={7} fill="#fee2e2"
+                            stroke={isSel ? '#dc2626' : '#b91c1c'} strokeWidth={1.6} />
+                          <text x={c.x} y={c.y + 4} textAnchor="middle" fontSize={11}
+                            fontWeight={700} fill="#b91c1c">!</text>
+                          <text x={c.x} y={c.y + 22} textAnchor="middle" fontSize={11}
+                            fill="#b91c1c">{el.name}</text>
                         </g>
                       );
                     }
@@ -1551,7 +1785,35 @@ export default function App(): JSX.Element {
                           fill="#ffffff" opacity={0.9} rx={3} />
                         <text x={mid.x} y={mid.y + 3.5} textAnchor="middle" fontSize={11}
                           fontWeight={600} fill={color}>
-                          {d.value !== null ? `${fmt(d.value)} m` : '—'}
+                          {d.value !== null ? uLen(d.value) : '—'}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {(state?.room_tags ?? []).map((tag) => {
+                    const roomEl = state!.elements.find((e) => e.id === tag.room_id);
+                    if (!roomEl || !elementVisible(roomEl)) return null;
+                    const computed = (state!.rooms ?? [])
+                      .find((r) => r.element_id === tag.room_id);
+                    const pos = tagDrag && tagDrag.id === tag.id ? tagDrag.pos : tag.position;
+                    const c = toScreen(pos);
+                    const number = (roomEl.parameters as Record<string, { value?: unknown }>)
+                      ?.number?.value;
+                    const isSel = tag.id === selectedTagId || tag.room_id === selectedId;
+                    return (
+                      <g key={tag.id} className="cursor-move">
+                        <rect x={c.x - 52} y={c.y - 20} width={104} height={40} rx={6}
+                          fill="#ffffff" fillOpacity={0.92}
+                          stroke={isSel ? '#dc2626' : '#0284c7'} strokeWidth={isSel ? 1.8 : 1} />
+                        <text x={c.x} y={c.y - 4} textAnchor="middle" fontSize={12}
+                          fontWeight={600} fill="#0c4a6e">
+                          {number ? `${number} · ` : ''}{roomEl.name}
+                        </text>
+                        <text x={c.x} y={c.y + 12} textAnchor="middle" fontSize={11}
+                          fill="#0369a1">
+                          {computed?.area_m2 != null
+                            ? uArea(computed.area_m2)
+                            : t.props.roomNotEnclosed}
                         </text>
                       </g>
                     );
@@ -1581,23 +1843,29 @@ export default function App(): JSX.Element {
                               stroke="#0f766e" strokeWidth={1.2} strokeDasharray="5 3" />
                             <text x={(la.x + lb.x) / 2} y={(la.y + lb.y) / 2 - 6}
                               textAnchor="middle" fontSize={11} fontWeight={600} fill="#0f766e">
-                              {fmt(len)} m
+                              {uLen(len)}
                             </text>
                           </g>
                         );
                       })()}
                     </g>
                   )}
+                  {tool === 'roomSeparator' && sepStart && cursor && (
+                    <line {...lineProps(toScreen(sepStart), toScreen(cursor))}
+                      stroke="#d97706" strokeWidth={1.6} strokeDasharray="7 4" />
+                  )}
                   {tool === 'grid' && gridStart && cursor && (
                     <line {...lineProps(toScreen(gridStart), toScreen(cursor))}
                       stroke="#7c3aed" strokeWidth={1.4} strokeDasharray="10 4 2 4" />
                   )}
 
-                  {selected && (selected.kind.kind === 'wall' || selected.kind.kind === 'beam') &&
+                  {selected && (selected.kind.kind === 'wall' || selected.kind.kind === 'beam'
+                    || selected.kind.kind === 'room_separator') &&
                     (tool === 'select' || tool === 'move') && (() => {
                       const k = drag && drag.id === selected.id && drag.mode !== 'copy'
                         ? drag.previewKind : selected.kind;
-                      if (k.kind !== 'wall' && k.kind !== 'beam') return null;
+                      if (k.kind !== 'wall' && k.kind !== 'beam'
+                          && k.kind !== 'room_separator') return null;
                       return (
                         <g>
                           {[k.start, k.end].map((pt, i) => {
@@ -1630,7 +1898,7 @@ export default function App(): JSX.Element {
                         stroke="#2563eb" strokeWidth={Math.max(2, 0.2 * view.scale)} strokeOpacity={0.55} />
                       <circle {...circleProps(toScreen(wallStart))} r={4} fill="#2563eb" />
                       <text x={toScreen(cursor).x + 10} y={toScreen(cursor).y - 10} fontSize={12} fill="#1d4ed8">
-                        {fmt(dist(wallStart, cursor))} m
+                        {uLen(dist(wallStart, cursor))}
                       </text>
                     </g>
                   )}
@@ -1639,16 +1907,16 @@ export default function App(): JSX.Element {
                   )}
                 </svg>
                 <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-4 rounded bg-white/90 px-3 py-1.5 font-mono text-xs text-slate-600 shadow">
-                  <span>{cursor ? `x ${fmt(cursor.x)} m · y ${fmt(cursor.y)} m` : 'x — · y —'}</span>
+                  <span>{cursor ? `x ${uLen(cursor.x)} · y ${uLen(cursor.y)}` : 'x — · y —'}</span>
                   <span className="flex items-center gap-1">
                     <span className="inline-block h-1 bg-slate-700" style={{ width: view.scale }} />
                     1 m
                   </span>
                   <span>{Math.round(view.scale)} px/m</span>
-                  {wallStart && cursor && <span>{fmt(dist(wallStart, cursor))} m</span>}
+                  {wallStart && cursor && <span>{uLen(dist(wallStart, cursor))}</span>}
                   {floorPoints.length > 0 && <span>floor: {floorPoints.length} pts</span>}
                   {drag?.moved && (
-                    <span>{drag.mode} Δx {fmt(drag.offset.x)} m · Δy {fmt(drag.offset.y)} m</span>
+                    <span>{drag.mode} Δx {uLen(drag.offset.x)} · Δy {uLen(drag.offset.y)}</span>
                   )}
                 </div>
               </>
@@ -1674,10 +1942,6 @@ export default function App(): JSX.Element {
           scaleLabel={scalePreset.label} />
         </div>
       </div>
-
-      <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
-        echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
-        onCommand={runCommandLine} />
 
       {/* Status bar */}
       <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
@@ -1725,13 +1989,19 @@ export default function App(): JSX.Element {
         </label>
         <span dir="ltr">{s.zoom} {Math.round((view.scale / 40) * 100)}%</span>
         <span className="truncate">
-          {s.selection}: {selectedDimensionId
-            ? `${s.dimensionNode} · ${fmt(state?.dimensions.find((d) => d.id === selectedDimensionId)?.value ?? 0)} m`
+          {s.selection}: {selectedTagId
+            ? `${s.tools.tagRoom} · ${selected?.name ?? ''}`
+            : selectedDimensionId
+            ? `${s.dimensionNode} · ${uLen(state?.dimensions.find((d) => d.id === selectedDimensionId)?.value ?? 0)}`
             : selected ? `${selected.name} · ${t.kinds[selected.kind.kind]}` : s.none}
         </span>
         <span className={savedLocally ? 'text-emerald-300' : 'text-amber-300'}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
         </span>
+        <button type="button" onClick={() => setDialog('units')} title={s.unitsTitle}
+          className="rounded bg-slate-700 px-2 py-0.5 font-mono text-slate-100 hover:bg-slate-600" dir="ltr">
+          {unitLabel()}
+        </button>
         {hasProject && (
           <span className="ms-auto font-mono" dir="ltr">{s.revision} {response?.revision}</span>
         )}
@@ -1739,7 +2009,10 @@ export default function App(): JSX.Element {
 
       <Dialogs kind={dialog} s={s} t={t} error={error} onClose={() => setDialog(null)}
         execute={execute} onCreateProject={createProject} hasProject={hasProject}
-        editLevel={editLevel} editGrid={editGrid} />
+        editLevel={editLevel} editGrid={editGrid} levels={state?.levels ?? []}
+        units={units} onUnits={setUnits} theme={theme} onTheme={setTheme}
+        render={renderSettings} onRender={setRenderSettings} rtl={rtl}
+        onRenderNow={() => { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }} />
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}
           onAction={dispatchAction} onClose={() => setPaletteOpen(false)} />

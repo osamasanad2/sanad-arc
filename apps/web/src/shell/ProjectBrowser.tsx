@@ -1,8 +1,9 @@
 // SA-019 Project Browser: pure projection of core state + view registry.
 import { useMemo, useState } from 'react';
-import { fmt, type Family, type GridState, type LevelState, type ProjectState } from '../model';
+import { type Family, type GridState, type LevelState, type ProjectState } from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
+import { uArea, uLen } from '../units';
 
 interface Props {
   s: ShellStrings;
@@ -145,24 +146,38 @@ export default function ProjectBrowser(p: Props): JSX.Element {
             </Node>
             <Node label={p.s.levelsGrids}>
               {p.state.levels.map((l) => (
-                <ActionRow key={l.id} label={`${l.name} · ${fmt(l.elevation)} m`}
+                <ActionRow key={l.id} label={`${l.name} · ${uLen(l.elevation)}`}
                   active={p.viewMode === '2d' && p.activeLevelId === l.id}
                   onClick={() => p.onOpenPlan(l.id)}
                   actions={[{ label: '✎', title: p.s.editLevel, onClick: () => p.onEditLevel(l) }]} />
               ))}
               {p.state.grids.map((g) => (
                 <ActionRow key={g.id}
-                  label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${fmt(g.axis.x)}` : `y=${fmt(g.axis.y)}`} m`}
+                  label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${uLen(g.axis.x)}` : `y=${uLen(g.axis.y)}`}`}
                   actions={[
                     { label: '✎', title: p.s.editGrid, onClick: () => p.onEditGrid(g) },
                     { label: '✕', title: p.s.tools.delete, onClick: () => p.onDeleteGrid(g) },
                   ]} />
               ))}
             </Node>
+            <Node label={`${p.s.roomsNode} (${p.state.elements.filter((e) => e.kind.kind === 'room').length})`}>
+              {p.state.elements.filter((e) => e.kind.kind === 'room' && match(e.name)).map((el) => {
+                const computed = (p.state!.rooms ?? []).find((r) => r.element_id === el.id);
+                const number = (el.parameters as Record<string, { value?: unknown }>)
+                  ?.number?.value;
+                return (
+                  <Leaf key={el.id}
+                    label={`${number ? `${number} · ` : ''}${el.name} · ${
+                      computed?.area_m2 != null ? uArea(computed.area_m2)
+                        : p.t.props.roomNotEnclosed}`}
+                    active={el.id === p.selectedId} onClick={() => p.onSelect(el.id)} />
+                );
+              })}
+            </Node>
             <Node label={`${p.s.annotations} (${p.state.dimensions.length})`}>
               {p.state.dimensions.map((d, i) => (
                 <Leaf key={d.id}
-                  label={`${p.s.dimensionNode} ${i + 1} · ${d.value !== null ? fmt(d.value) : '—'} m`}
+                  label={`${p.s.dimensionNode} ${i + 1} · ${d.value !== null ? uLen(d.value) : '—'}`}
                   active={d.id === p.selectedDimensionId}
                   onClick={() => p.onSelectDimension(d.id)} />
               ))}

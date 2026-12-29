@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 use crate::annotation::AlignedDimension;
 use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue, Parameters};
+use crate::rooms::RoomTag;
 
 /// Stable UUID identity for engineering elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,6 +143,8 @@ pub struct Project {
     /// SA-021 associative dimension annotations (serde-default so
     /// pre-SA-021 project JSON still loads).
     pub(crate) dimensions: Vec<AlignedDimension>,
+    /// SA-023 room tags (annotation; serde-default for legacy JSON).
+    pub(crate) room_tags: Vec<RoomTag>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -165,6 +168,8 @@ impl<'de> serde::Deserialize<'de> for Project {
             types: Vec<ElementType>,
             #[serde(default)]
             dimensions: Vec<AlignedDimension>,
+            #[serde(default)]
+            room_tags: Vec<RoomTag>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
@@ -178,6 +183,7 @@ impl<'de> serde::Deserialize<'de> for Project {
             materials: raw.materials,
             types: raw.types,
             dimensions: raw.dimensions,
+            room_tags: raw.room_tags,
         };
         // Same shared invariants as command validation: a corrupt or
         // hand-edited project file can never load into an invalid model.
@@ -202,6 +208,7 @@ impl Project {
             materials: Vec::new(),
             types: Vec::new(),
             dimensions: Vec::new(),
+            room_tags: Vec::new(),
         }
     }
 
@@ -253,6 +260,36 @@ impl Project {
             }
             None => false,
         }
+    }
+
+    pub(crate) fn add_room_tag(&mut self, tag: RoomTag) {
+        self.room_tags.push(tag);
+    }
+
+    pub(crate) fn remove_room_tag(&mut self, id: crate::rooms::RoomTagId) -> bool {
+        match self.room_tags.iter().position(|t| t.id == id) {
+            Some(index) => {
+                self.room_tags.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn replace_room_tag(&mut self, tag: RoomTag) -> bool {
+        match self.room_tags.iter_mut().find(|t| t.id == tag.id) {
+            Some(existing) => {
+                *existing = tag;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cascade used only when a room element is deleted: its tags are
+    /// annotation, not model (documented SA-023 exception).
+    pub(crate) fn remove_room_tags_for(&mut self, room_id: ElementId) {
+        self.room_tags.retain(|t| t.room_id != room_id);
     }
 
     pub(crate) fn replace_level(&mut self, level: Level) -> bool {
