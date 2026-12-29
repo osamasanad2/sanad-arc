@@ -40,7 +40,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use sanad_core::bim::{
-    polygon_signed_area, ElementKind, ParameterValue, Parameters, RoofShape, TypeKind,
+    polygon_signed_area, DisciplineItem, DisciplineShape, ElementKind, ParameterValue, Parameters,
+    RoofShape, TypeKind,
 };
 use sanad_core::model::{Element, Project};
 use uuid::Uuid;
@@ -204,6 +205,57 @@ fn list(items: &[String]) -> String {
 
 fn refs(ids: &[usize]) -> String {
     list(&ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>())
+}
+
+/// SA-035 IFC4 mapping for discipline items: (element, type, predefined).
+/// Items without a precise Reference-View entity use the closest
+/// distribution/structural entity; terrain/road/rebar stay proxy with
+/// quantities + SanadParameters (documented, never dropped).
+fn discipline_ifc(item: DisciplineItem) -> (&'static str, &'static str, &'static str) {
+    use DisciplineItem::*;
+    match item {
+        CableTray => (
+            "IFCCABLECARRIERSEGMENT",
+            "IFCCABLECARRIERSEGMENTTYPE",
+            ".CABLETRAY.",
+        ),
+        Conduit => (
+            "IFCCABLECARRIERSEGMENT",
+            "IFCCABLECARRIERSEGMENTTYPE",
+            ".CONDUIT.",
+        ),
+        ElectricalPanel => (
+            "IFCELECTRICDISTRIBUTIONBOARD",
+            "IFCELECTRICDISTRIBUTIONBOARDTYPE",
+            ".NOTDEFINED.",
+        ),
+        ElectricalDevice => ("IFCLIGHTFIXTURE", "IFCLIGHTFIXTURETYPE", ".NOTDEFINED."),
+        DuctRectangular | DuctRound => ("IFCDUCTSEGMENT", "IFCDUCTSEGMENTTYPE", ".RIGIDSEGMENT."),
+        MechanicalEquipment => (
+            "IFCUNITARYEQUIPMENT",
+            "IFCUNITARYEQUIPMENTTYPE",
+            ".NOTDEFINED.",
+        ),
+        Pipe | NetworkPipe => ("IFCPIPESEGMENT", "IFCPIPESEGMENTTYPE", ".RIGIDSEGMENT."),
+        PlumbingFixture => (
+            "IFCSANITARYTERMINAL",
+            "IFCSANITARYTERMINALTYPE",
+            ".NOTDEFINED.",
+        ),
+        Valve => ("IFCVALVE", "IFCVALVETYPE", ".NOTDEFINED."),
+        Road | Terrain | Rebar => (
+            "IFCBUILDINGELEMENTPROXY",
+            "IFCBUILDINGELEMENTPROXYTYPE",
+            ".NOTDEFINED.",
+        ),
+        Manhole => (
+            "IFCDISTRIBUTIONCHAMBERELEMENT",
+            "IFCDISTRIBUTIONCHAMBERELEMENTTYPE",
+            ".NOTDEFINED.",
+        ),
+        Foundation => ("IFCFOOTING", "IFCFOOTINGTYPE", ".PAD_FOOTING."),
+        Brace | TrussMember => ("IFCMEMBER", "IFCMEMBERTYPE", ".BRACE."),
+    }
 }
 
 struct Writer {
@@ -680,6 +732,10 @@ impl Writer {
                     "IFCBUILDINGELEMENTPROXYTYPE",
                     format!("{head},$,$,.NOTDEFINED."),
                 ),
+                TypeKind::Discipline { item, .. } => {
+                    let (_, type_name, predefined) = discipline_ifc(*item);
+                    self.add(type_name, format!("{head},$,$,{predefined}"))
+                }
             };
             type_entities.insert(element_type.id.value().to_string(), entity);
 
@@ -1504,6 +1560,100 @@ impl Writer {
                 }
                 let qto = self.quantities(id, "Qto_BuildingElementProxyBaseQuantities", &qto_lines);
                 self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                (entity, key)
+            }
+            ElementKind::Discipline {
+                type_id,
+                level,
+                shape,
+            } => {
+                let key = storey_key_for(Some(*level));
+                let storey = &storeys[&key];
+                let (item, w, d, h) = match project.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Discipline {
+                        item,
+                        width,
+                        depth,
+                        height,
+                        ..
+                    }) => (*item, width.value(), depth.value(), height.value()),
+                    _ => (DisciplineItem::Rebar, 0.0, 0.0, 0.0),
+                };
+                let computed = project
+                    .disciplines_computed()
+                    .into_iter()
+                    .find(|c| c.element_id == element.id());
+                let z = match shape {
+                    DisciplineShape::Segment { start_offset, .. } => start_offset.value(),
+                    DisciplineShape::Point {
+                        elevation_offset, ..
+                    } => elevation_offset.value(),
+                    DisciplineShape::Polygon {
+                        elevation_offset, ..
+                    } => elevation_offset.value(),
+                    DisciplineShape::Terrain { .. } => 0.0,
+                };
+                let placement = self.placement(Some(storey.placement), (0.0, 0.0, z), None);
+                // Footprint extrusion (core-computed footprint): exact
+                // for point/polygon, strip for segments, hull for terrain.
+                let mut points: Vec<(f64, f64)> = computed
+                    .as_ref()
+                    .map(|c| {
+                        c.footprint
+                            .iter()
+                            .map(|p| (p.x.value(), p.y.value()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if points.len() >= 3 {
+                    let signed: f64 = points
+                        .iter()
+                        .zip(points.iter().cycle().skip(1))
+                        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+                        .sum::<f64>()
+                        / 2.0;
+                    if signed < 0.0 {
+                        points.reverse();
+                    }
+                }
+                let extrude = match item {
+                    DisciplineItem::Road => d,
+                    DisciplineItem::Terrain => 0.05,
+                    DisciplineItem::Foundation => h,
+                    _ => h.max(d),
+                }
+                .max(0.01);
+                let shape_id = if points.len() >= 3 {
+                    let profile = self.poly_profile(&points);
+                    let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                    Some(self.body_shape(profile, pos, extrude))
+                } else {
+                    None
+                };
+                let (entity_name, _, predefined) = discipline_ifc(item);
+                let shape_ref = shape_id.map_or("$".to_string(), |id| format!("#{id}"));
+                let entity = self.add(
+                    entity_name,
+                    format!("{head},#{placement},{shape_ref},$,{predefined}"),
+                );
+                if let Some(c) = computed {
+                    let mut quantities: Vec<(&str, &str, f64)> = vec![
+                        ("Width", "length", w),
+                        ("Depth", "length", d),
+                        ("Height", "length", h),
+                    ];
+                    if let Some(v) = c.length_m {
+                        quantities.push(("Length", "length", v));
+                    }
+                    if let Some(v) = c.area_m2 {
+                        quantities.push(("GrossArea", "area", v));
+                    }
+                    if let Some(v) = c.volume_m3 {
+                        quantities.push(("GrossVolume", "volume", v));
+                    }
+                    let qto = self.quantities(id, "Qto_DisciplineBaseQuantities", &quantities);
+                    self.rel_defines_by_properties(id, "rel:qto", entity, qto);
+                }
                 (entity, key)
             }
             ElementKind::RoomSeparator { level, .. } => {
@@ -2373,6 +2523,106 @@ mod tests {
             "'Brep'",
             "Qto_BuildingElementProxyBaseQuantities",
             "IFCQUANTITYVOLUME('GrossVolume',$,$,24.,$)",
+        ] {
+            assert!(ifc.contains(needle), "missing {needle}");
+        }
+        assert_structurally_valid(&ifc);
+    }
+
+    #[test]
+    fn discipline_elements_export_mapped_entities() {
+        use sanad_core::bim::{Discipline, DisciplineItem, DisciplineShape};
+        use sanad_core::disciplines::discipline_catalog;
+        let mut project = Project::empty();
+        let mut apply = |command: Command| {
+            assert_eq!(
+                CommandBus::apply(&command, &mut project),
+                ValidationResult::Ok,
+                "{command:?}"
+            );
+        };
+        apply(Command::CreateProject {
+            id: uuid(1),
+            name: "P".into(),
+        });
+        apply(Command::CreateLevel {
+            id: LevelId::new(uuid(10)),
+            name: "L0".into(),
+            elevation: len(0.0),
+        });
+        for (i, e) in discipline_catalog().iter().enumerate() {
+            let type_id = TypeId::new(uuid(100 + i as u128));
+            apply(Command::CreateType {
+                id: type_id,
+                name: e.name.into(),
+                kind: TypeKind::Discipline {
+                    discipline: e.item.discipline(),
+                    item: e.item,
+                    width: len(e.width_m),
+                    depth: len(e.depth_m),
+                    height: len(e.height_m),
+                    diameter: e.diameter_m.map(len),
+                    material_id: None,
+                },
+                parameters: Parameters::new(),
+            });
+            let shape = match e.shape_kind {
+                "segment" => DisciplineShape::Segment {
+                    start: pt(0.0, i as f64 * 10.0),
+                    end: pt(10.0, i as f64 * 10.0),
+                    start_offset: len(e.elevation_offset_m),
+                    end_offset: len(e.elevation_offset_m),
+                },
+                "point" => DisciplineShape::Point {
+                    position: pt(5.0, i as f64 * 10.0),
+                    rotation: Quantity::<Angle>::try_new(0.0).unwrap(),
+                    elevation_offset: len(e.elevation_offset_m),
+                },
+                "polygon" => DisciplineShape::Polygon {
+                    boundary: vec![pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(0.0, 2.0)],
+                    elevation_offset: len(e.elevation_offset_m),
+                },
+                _ => DisciplineShape::Terrain {
+                    points: vec![
+                        sanad_core::bim::TerrainPoint {
+                            position: pt(0.0, 0.0),
+                            elevation_offset: len(0.0),
+                        },
+                        sanad_core::bim::TerrainPoint {
+                            position: pt(10.0, 0.0),
+                            elevation_offset: len(0.0),
+                        },
+                        sanad_core::bim::TerrainPoint {
+                            position: pt(10.0, 10.0),
+                            elevation_offset: len(0.0),
+                        },
+                    ],
+                },
+            };
+            let _ = Discipline::Electrical;
+            let _ = DisciplineItem::Pipe;
+            apply(Command::AddBimElement {
+                id: ElementId::new(uuid(1000 + i as u128)),
+                name: e.name.into(),
+                kind: ElementKind::Discipline {
+                    type_id,
+                    level: LevelId::new(uuid(10)),
+                    shape,
+                },
+                parameters: Parameters::new(),
+            });
+        }
+        let ifc = export_ifc(&project).unwrap();
+        for needle in [
+            "IFCCABLECARRIERSEGMENT(",
+            "IFCELECTRICDISTRIBUTIONBOARD(",
+            "IFCDUCTSEGMENT(",
+            "IFCPIPESEGMENT(",
+            "IFCVALVE(",
+            "IFCDISTRIBUTIONCHAMBERELEMENT(",
+            "IFCFOOTING(",
+            "IFCMEMBER(",
+            "Qto_DisciplineBaseQuantities",
         ] {
             assert!(ifc.contains(needle), "missing {needle}");
         }

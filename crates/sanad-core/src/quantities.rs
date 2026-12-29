@@ -295,6 +295,24 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             }
             lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
         }
+        ElementKind::Discipline { .. } => {
+            if let Some(c) = project
+                .disciplines_computed()
+                .into_iter()
+                .find(|c| c.element_id == id)
+            {
+                if let Some(v) = c.length_m {
+                    lines.push(line(id, type_id, material_id, Measure::Length, v));
+                }
+                if let Some(v) = c.area_m2 {
+                    lines.push(line(id, type_id, material_id, Measure::Area, v));
+                }
+                if let Some(v) = c.volume_m3 {
+                    lines.push(line(id, type_id, material_id, Measure::Volume, v));
+                }
+                lines.push(line(id, type_id, material_id, Measure::Count, c.count));
+            }
+        }
         ElementKind::Door { .. } | ElementKind::Window { .. } => {
             lines.push(line(
                 id,

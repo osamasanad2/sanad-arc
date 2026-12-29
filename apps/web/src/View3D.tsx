@@ -53,7 +53,12 @@ type ElementKind =
   | { kind: 'component'; type_id: string; level: string; position: Point;
       rotation: number; elevation_offset: number }
   | { kind: 'mesh'; type_id: string; level: string | null;
-      vertices: { x: number; y: number; z: number }[]; faces: number[][] };
+      vertices: { x: number; y: number; z: number }[]; faces: number[][] }
+  | { kind: 'discipline'; type_id: string; level: string;
+      shape: { shape: 'segment'; start: Point; end: Point; start_offset: number; end_offset: number }
+        | { shape: 'point'; position: Point; rotation: number; elevation_offset: number }
+        | { shape: 'polygon'; boundary: Point[]; elevation_offset: number }
+        | { shape: 'terrain'; points: { position: Point; elevation_offset: number }[] } };
 type ElementState = { id: string; name: string; kind: ElementKind;
   parameters?: Record<string, unknown> };
 type TypeKind =
@@ -66,7 +71,9 @@ type TypeKind =
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
   | { family: 'component'; component: string; width: number; depth: number;
       height: number; material_id: string | null }
-  | { family: 'mesh'; material_id: string | null };
+  | { family: 'mesh'; material_id: string | null }
+  | { family: 'discipline'; discipline: string; item: string; width: number;
+      depth: number; height: number; diameter: number | null; material_id: string | null };
 export type View3DState = {
   id: string | null;
   elements: ElementState[];
@@ -88,6 +95,8 @@ export type View3DState = {
     parts: { shape: string; center: [number, number, number];
       size: [number, number, number]; role: string }[] }[];
   meshes?: { element_id: string; edges: [number, number][] }[];
+  disciplines?: { element_id: string; discipline: string; item: string;
+    footprint: Point[]; terrain_triangles: [number, number, number][] }[];
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -171,6 +180,7 @@ export default function View3D({
   dark,
   sky,
   renderSettings,
+  env,
   renderRequest,
   projectName,
   projection = 'perspective',
@@ -195,6 +205,8 @@ export default function View3D({
   dark?: boolean;
   sky?: SkyPalette;
   renderSettings?: RenderSettings;
+  env?: { sunAzimuth?: number; sunAltitude?: number; northDeg: number;
+    weather: 'clear' | 'overcast' | 'sunset' | 'night' };
   renderRequest?: { nonce: number } | null;
   projectName?: string;
   /** SA-027 ViewCube ortho/perspective toggle. */
@@ -902,6 +914,23 @@ export default function View3D({
       sunRef.current.color.set(dark ? 0xdbeafe : 0xfff1da);
     }
   }, [dark, sky]);
+  // SA-036 environment: core-computed sun position drives light+shadows.
+  useEffect(() => {
+    const sun = sunRef.current;
+    if (!sun || !env || env.sunAzimuth === undefined) return;
+    const az = ((env.sunAzimuth - env.northDeg) * Math.PI) / 180;
+    const alt = Math.max(-0.1, ((env.sunAltitude ?? 45) * Math.PI) / 180);
+    const r = 40;
+    // Model: +y north, +x east; three.js z = -y.
+    sun.position.set(Math.sin(az) * Math.cos(alt) * r, Math.sin(alt) * r,
+      -Math.cos(az) * Math.cos(alt) * r);
+    const day = (env.sunAltitude ?? 0) > 0;
+    sun.intensity = env.weather === 'night' || !day ? 0.15
+      : env.weather === 'overcast' ? 0.7 : env.weather === 'sunset' ? 1.4 : 2.3;
+    sun.color.set(env.weather === 'sunset' ? 0xff9a3c : 0xfff1da);
+    if (hemiRef.current) hemiRef.current.intensity =
+      env.weather === 'night' ? 0.18 : env.weather === 'overcast' ? 1.0 : 0.85;
+  }, [env]);
   // SA-023 real-time render: apply settings + capture PNG download.
   const renderNonceRef = useRef(0);
   useEffect(() => {
@@ -1468,6 +1497,71 @@ function buildModel(
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;
         group.add(mesh);
+      }
+    } else if (k.kind === 'discipline') {
+      // SA-035: footprint prism from core computed footprint; terrain
+      // as triangulated surface; round segments as cylinders.
+      const computed = (state.disciplines ?? []).find((c) => c.element_id === el.id);
+      const type = state.types.find((ty) => ty.id === k.type_id);
+      const dims = type && type.kind.family === 'discipline' ? type.kind : null;
+      const colors: Record<string, number> = {
+        electrical: 0xd97706, mechanical: 0x0284c7, plumbing: 0x0891b2,
+        civil: 0x65a30d, infrastructure: 0x7c3aed, structure: 0x64748b,
+      };
+      const mat = new THREE.MeshStandardMaterial({
+        color: selected ? 0xdc2626 : (colors[computed?.discipline ?? ''] ?? 0x334155),
+        roughness: 0.55, metalness: 0.25,
+        transparent: computed?.item === 'terrain', opacity: computed?.item === 'terrain' ? 0.85 : 1,
+      });
+      const baseY = elevation(k.level);
+      if (k.shape.shape === 'terrain' && computed) {
+        const verts: number[] = [];
+        for (const tri of computed.terrain_triangles) {
+          for (const idx of tri) {
+            const tp = k.shape.points[idx];
+            if (tp) verts.push(tp.position.x, baseY + tp.elevation_offset, -tp.position.y);
+          }
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+        geometry.computeVertexNormals();
+        mat.side = THREE.DoubleSide;
+        const mesh = new THREE.Mesh(geometry, mat);
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
+      } else if (k.shape.shape === 'segment' && dims?.diameter) {
+        const a = new THREE.Vector3(k.shape.start.x, baseY + k.shape.start_offset, -k.shape.start.y);
+        const b = new THREE.Vector3(k.shape.end.x, baseY + k.shape.end_offset, -k.shape.end.y);
+        const len = a.distanceTo(b);
+        const mesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(dims.diameter / 2, dims.diameter / 2, len, 14), mat);
+        mesh.position.copy(a.clone().add(b).multiplyScalar(0.5));
+        mesh.quaternion.setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0), b.clone().sub(a).normalize());
+        mesh.castShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
+      } else if (computed && computed.footprint.length >= 3) {
+        const shape = new THREE.Shape();
+        computed.footprint.forEach((pt, i) =>
+          (i === 0 ? shape.moveTo(pt.x, pt.y) : shape.lineTo(pt.x, pt.y)));
+        shape.closePath();
+        const z = k.shape.shape === 'segment' ? k.shape.start_offset
+          : k.shape.shape === 'terrain' ? 0 : k.shape.elevation_offset;
+        const extrude = Math.max(0.02,
+          computed.item === 'road' ? (dims?.depth ?? 0.3)
+          : Math.max(dims?.height ?? 0.2, dims?.depth ?? 0.2));
+        const geometry = new THREE.ExtrudeGeometry(shape, {
+          depth: extrude, bevelEnabled: false,
+        });
+        const mesh = new THREE.Mesh(geometry, mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.position.y = baseY + z;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
       }
     }
     if (k.kind === 'mesh') {

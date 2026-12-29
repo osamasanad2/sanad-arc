@@ -84,6 +84,7 @@ export const STRINGS = {
       mirror: { label: 'Mirror', hint: 'Select element(s), then click two points for the mirror axis' },
       trim: { label: 'Trim/Extend', hint: 'Click a linear element, then click the boundary element/line' },
       component: { label: 'Sanad Component', hint: 'Click in the plan to place the chosen component; R rotates 15°' },
+      discipline: { label: 'Discipline element', hint: 'Segment: click start then end. Point: click to place. Foundation/terrain: click points, Enter closes' },
     },
     kinds: {
       generic: 'Generic element',
@@ -95,7 +96,7 @@ export const STRINGS = {
       window: 'Window',
       room: 'Room',
       room_separator: 'Room separator',
-      stair: 'Stair', roof: 'Roof', ramp: 'Ramp', ceiling: 'Ceiling', component: 'Sanad Component', mesh: 'Mesh',
+      stair: 'Stair', roof: 'Roof', ramp: 'Ramp', ceiling: 'Ceiling', component: 'Sanad Component', mesh: 'Mesh', discipline: 'Discipline',
     },
     measures: { length: 'length', area: 'net area', volume: 'volume', count: 'count' },
     props: {
@@ -197,6 +198,7 @@ export const STRINGS = {
       mirror: { label: 'انعكاس', hint: 'حدّد العناصر ثم انقر نقطتين لمحور الانعكاس' },
       trim: { label: 'قص/مد', hint: 'انقر عنصرًا خطيًا ثم انقر عنصر/خط الحد' },
       component: { label: 'مكون سند', hint: 'انقر في المسقط لوضع المكون المختار؛ R يدور 15°' },
+      discipline: { label: 'عنصر تخصص', hint: 'خطي: انقر البداية ثم النهاية. نقطي: انقر للوضع. أساس/تضاريس: انقر نقاطًا وEnter للإغلاق' },
     },
     kinds: {
       generic: 'عنصر عام',
@@ -208,7 +210,7 @@ export const STRINGS = {
       window: 'نافذة',
       room: 'غرفة',
       room_separator: 'فاصل غرف',
-      stair: 'سلم', roof: 'سقف', ramp: 'منحدر', ceiling: 'سقف مستعار', component: 'مكون سند', mesh: 'مش',
+      stair: 'سلم', roof: 'سقف', ramp: 'منحدر', ceiling: 'سقف مستعار', component: 'مكون سند', mesh: 'مش', discipline: 'تخصص',
     },
     measures: { length: 'طول', area: 'مساحة صافية', volume: 'حجم', count: 'عدد' },
     props: {

@@ -16,6 +16,7 @@ import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
+import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
@@ -25,7 +26,7 @@ import { LogoMark } from './shell/LogoMark';
 import {
   dist, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
-  type ComponentCatalogEntry, type MeshSelection, type MeshSubMode,
+  type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
   type ProjectState, type RefPointState, type Tool, type ViewDef,
 } from './model';
 
@@ -93,6 +94,15 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
       return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'column': return { ...kind, position: addPt(kind.position, offset) };
     case 'component': return { ...kind, position: addPt(kind.position, offset) };
+    case 'discipline': {
+      const sh = kind.shape;
+      const shape = sh.shape === 'segment'
+        ? { ...sh, start: addPt(sh.start, offset), end: addPt(sh.end, offset) }
+        : sh.shape === 'point' ? { ...sh, position: addPt(sh.position, offset) }
+        : sh.shape === 'polygon' ? { ...sh, boundary: sh.boundary.map((pt) => addPt(pt, offset)) }
+        : { ...sh, points: sh.points.map((pt) => ({ ...pt, position: addPt(pt.position, offset) })) };
+      return { ...kind, shape };
+    }
     case 'room': return { ...kind, location: addPt(kind.location, offset) };
     case 'room_separator':
       return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
@@ -121,6 +131,13 @@ function anchorPoints(kind: ElementKind): Point[] {
       || kind.kind === 'stair' || kind.kind === 'ramp')
     return [kind.start, kind.end];
   if (kind.kind === 'column' || kind.kind === 'component') return [kind.position];
+  if (kind.kind === 'discipline') {
+    const sh = kind.shape;
+    return sh.shape === 'segment' ? [sh.start, sh.end]
+      : sh.shape === 'point' ? [sh.position]
+      : sh.shape === 'polygon' ? sh.boundary
+      : sh.points.map((pt) => pt.position);
+  }
   if (kind.kind === 'room') return [kind.location];
   if (kind.kind === 'mesh') return kind.vertices.map((v) => ({ x: v.x, y: v.y }));
   if (kind.kind === 'floor' || kind.kind === 'roof' || kind.kind === 'ceiling') return kind.boundary;
@@ -249,11 +266,16 @@ export default function App(): JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
+  const [envOpen, setEnvOpen] = useState(false);
+  const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
   const [componentsPanel, setComponentsPanel] = useState<
     { mode: PanelMode; category?: string } | null>(null);
   const clipboardRef = useRef<string[]>([]);
   const [pendingComponent, setPendingComponent] = useState<
     { entry: ComponentCatalogEntry; rotationDeg: number } | null>(null);
+  const [pendingDiscipline, setPendingDiscipline] = useState<
+    { entry: DisciplineCatalogEntry; system?: string } | null>(null);
+  const [disciplinePoints, setDisciplinePoints] = useState<Point[]>([]);
   const [author, setAuthor] = useState(() => window.localStorage.getItem(AUTHOR_KEY) ?? '');
   const [openViews, setOpenViews] = useState<ViewDef[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
@@ -281,7 +303,8 @@ export default function App(): JSX.Element {
   }, [theme]);
   useEffect(() => {
     window.localStorage.setItem(RENDER_KEY, JSON.stringify(renderSettings));
-  }, [renderSettings]);
+    window.localStorage.setItem(ENV_KEY, JSON.stringify(env));
+  }, [renderSettings, env]);
 
   useEffect(() => {
     let cancelled = false;
@@ -622,6 +645,46 @@ export default function App(): JSX.Element {
     if (res?.status === 'ok') setFloorPoints([]);
   }, [floorPoints, chosenType, baseLevelId, topLevelId, defaults, execute, tool]);
 
+  // SA-035 discipline placement: catalog default type auto-created,
+  // shape built from clicks; core validates item/shape/dimensions.
+  const placeDiscipline = useCallback((points: Point[]) => {
+    if (!pendingDiscipline || !state?.initialized) return false;
+    const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+    if (!levelId) { setHint(t.hintDefaultsFirst); return false; }
+    const { entry, system } = pendingDiscipline;
+    let type = state.types.find((ty) => ty.kind.family === 'discipline'
+      && ty.kind.item === entry.item);
+    if (!type) {
+      const typeId = crypto.randomUUID();
+      const res = execute({ type: 'CreateType', id: typeId, name: entry.name,
+        kind: { family: 'discipline', discipline: entry.discipline, item: entry.item,
+          width: entry.width_m, depth: entry.depth_m, height: entry.height_m,
+          diameter: entry.diameter_m, material_id: null } });
+      if (res?.status !== 'ok') return false;
+      type = { id: typeId, name: entry.name,
+        kind: { family: 'discipline', discipline: entry.discipline, item: entry.item,
+          width: entry.width_m, depth: entry.depth_m, height: entry.height_m,
+          diameter: entry.diameter_m, material_id: null } };
+    }
+    const off = entry.elevation_offset_m;
+    const shape = entry.shape_kind === 'segment'
+      ? { shape: 'segment', start: points[0], end: points[1], start_offset: off, end_offset: off }
+      : entry.shape_kind === 'point'
+        ? { shape: 'point', position: points[0], rotation: 0, elevation_offset: off }
+        : entry.shape_kind === 'polygon'
+          ? { shape: 'polygon', boundary: points, elevation_offset: off }
+          : { shape: 'terrain',
+              points: points.map((position) => ({ position, elevation_offset: 0 })) };
+    const parameters: Record<string, unknown> = {};
+    for (const [key, value] of entry.default_parameters) {
+      parameters[key] = { value_type: 'text',
+        value: key === 'system' && system ? system : value };
+    }
+    const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(), name: entry.name,
+      kind: { kind: 'discipline', type_id: type.id, level: levelId, shape }, parameters });
+    return res?.status === 'ok';
+  }, [pendingDiscipline, state, activeLevelId, baseLevelId, defaults, execute, t]);
+
   const saveNow = useCallback(() => {
     if (!response?.project_json) return;
     try {
@@ -854,11 +917,21 @@ export default function App(): JSX.Element {
       } else setDialog(what as DialogKind);
       return;
     }
+    if (action.startsWith('discipline:')) {
+      const [key, system] = action.slice(11).split(':');
+      const entry = (state?.discipline_catalog ?? []).find((e) => e.key === key);
+      if (!entry) { setHint(s.needProject); return; }
+      setPendingDiscipline({ entry, system });
+      setDisciplinePoints([]);
+      activateTool('discipline');
+      return;
+    }
     if (action.startsWith('components:')) {
       const cat = action.slice(11);
       setComponentsPanel({ mode: 'library', category: cat === 'open' ? undefined : cat });
       return;
     }
+    if (action.startsWith('env:')) { setEnvOpen(true); return; }
     if (action.startsWith('interior:')) {
       setComponentsPanel({ mode: 'interior' });
       return;
@@ -959,8 +1032,12 @@ export default function App(): JSX.Element {
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
       case 'AI': setAiMode('ask'); break;
+      case 'CT': dispatchAction('discipline:cable_tray'); break;
+      case 'DU': dispatchAction('discipline:duct_rectangular'); break;
+      case 'PI': dispatchAction('discipline:pipe'); break;
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
       case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
+      case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
       case 'OFF': case 'OFFSET': dispatchAction('modify:offset'); break;
@@ -1015,8 +1092,11 @@ export default function App(): JSX.Element {
       }
       if (e.key === 'Escape') {
         setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null); setMirrorAxis(null); setTrimTarget(null); setSelectionBox(null);
-        setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null);
+        setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null); setDisciplinePoints([]);
         setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
+      } else if (e.key === 'Enter' && tool === 'discipline' && disciplinePoints.length >= 3) {
+        e.preventDefault();
+        if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
       } else if (e.key === 'Enter' && floorPoints.length >= 3) {
         e.preventDefault(); closeFloor();
       } else if (mod && e.key.toLowerCase() === 'z') {
@@ -1045,7 +1125,8 @@ export default function App(): JSX.Element {
       window.removeEventListener('keyup', onKey);
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
-    newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection]);
+    newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection,
+    tool, disciplinePoints, placeDiscipline]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     const cat = categoryOf(el);
@@ -1057,7 +1138,7 @@ export default function App(): JSX.Element {
       return k.base_level === activeLevelId;
     if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
         || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
-        || k.kind === 'component')
+        || k.kind === 'component' || k.kind === 'discipline')
       return k.level === activeLevelId;
     if (k.kind === 'door' || k.kind === 'window') {
       const host = state.elements.find((e) => e.id === k.host_wall);
@@ -1102,6 +1183,10 @@ export default function App(): JSX.Element {
     }
     if (k.kind === 'component') {
       const computed = (state?.components ?? []).find((c) => c.element_id === el.id);
+      return computed ? poly(computed.footprint) : [];
+    }
+    if (k.kind === 'discipline') {
+      const computed = (state?.disciplines ?? []).find((c) => c.element_id === el.id);
       return computed ? poly(computed.footprint) : [];
     }
     if (k.kind === 'room') {
@@ -1211,6 +1296,14 @@ export default function App(): JSX.Element {
         const inFace = mk.faces.some((f) => pointInPolygon(p,
           f.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }))));
         if (inFace || mk.vertices.some((v) => dist(p, { x: v.x, y: v.y }) <= tol)) return el;
+      }
+    }
+    for (const el of els) {
+      if (el.kind.kind === 'discipline') {
+        const computed = (state.disciplines ?? []).find((c) => c.element_id === el.id);
+        if (computed && pointInPolygon(p, computed.footprint)) return el;
+        if (el.kind.shape.shape === 'segment'
+            && segmentProjection(p, el.kind.shape.start, el.kind.shape.end).d <= tol) return el;
       }
     }
     for (const el of els) {
@@ -1491,6 +1584,24 @@ export default function App(): JSX.Element {
         kind: { kind: 'component', type_id: type.id, level: levelId, position: p,
           rotation: pendingComponent.rotationDeg * Math.PI / 180,
           elevation_offset: entry.elevation_offset_m } });
+      return;
+    }
+    if (tool === 'discipline') {
+      if (!pendingDiscipline) { setHint(t.toolsList.discipline.hint); return; }
+      const p = snap(raw, e.shiftKey);
+      const shapeKind = pendingDiscipline.entry.shape_kind;
+      if (shapeKind === 'point') { placeDiscipline([p]); return; }
+      if (shapeKind === 'segment') {
+        if (!disciplinePoints.length) { setDisciplinePoints([p]); return; }
+        if (placeDiscipline([disciplinePoints[0], p])) setDisciplinePoints([]);
+        return;
+      }
+      if (disciplinePoints.length >= 3
+          && dist(p, disciplinePoints[0]) <= Math.max(0.25, 12 / view.scale)) {
+        if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
+        return;
+      }
+      setDisciplinePoints((points) => [...points, p]);
       return;
     }
     if (tool === 'pan') return;
@@ -1941,6 +2052,18 @@ export default function App(): JSX.Element {
       }
       if (k.level) rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
     }
+    if (k.kind === 'discipline') {
+      const c = (state?.disciplines ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([s.discipline, `${c.discipline} · ${c.item}`]);
+        if (c.length_m !== null) rows.push([t.props.length, uLen(c.length_m)]);
+        if (c.area_m2 !== null) rows.push([t.props.area, uArea(c.area_m2)]);
+        if (c.volume_m3 !== null) rows.push([t.props.volume, uVol(c.volume_m3)]);
+      }
+      const circuit = (selected.parameters as Record<string, { value?: unknown }>)?.circuit;
+      if (circuit?.value) rows.push(['Circuit', String(circuit.value)]);
+      rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+    }
     if (k.kind === 'ceiling') {
       const c = (state?.ceilings ?? []).find((x) => x.element_id === selected.id);
       if (c) {
@@ -2378,7 +2501,7 @@ export default function App(): JSX.Element {
                   }}
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
-                  sky={themeById(theme).sky} renderSettings={renderSettings}
+                  sky={themeById(theme).sky} renderSettings={renderSettings} env={env}
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
                   meshMode={meshMode} meshSelection={meshSelection}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
@@ -2670,6 +2793,39 @@ export default function App(): JSX.Element {
                                 stroke={isSel ? '#dc2626' : '#92400e'} strokeWidth={isSel ? 2 : 1.2} />}
                           <text x={c.x} y={c.y + 4} textAnchor="middle" fontSize={10}
                             fill="#78350f">{el.name}</text>
+                        </g>
+                      );
+                    }
+                    if (k.kind === 'discipline') {
+                      const computed = (state!.disciplines ?? [])
+                        .find((c) => c.element_id === el.id);
+                      if (!computed) return null;
+                      const colors: Record<string, string> = {
+                        electrical: '#d97706', mechanical: '#0284c7', plumbing: '#0891b2',
+                        civil: '#65a30d', infrastructure: '#7c3aed', structure: '#475569',
+                      };
+                      const color = isSel ? '#dc2626' : (colors[computed.discipline] ?? '#334155');
+                      const pts = computed.footprint.map((pt) => toScreen(pt))
+                        .map((pt) => `${pt.x},${pt.y}`).join(' ');
+                      const labelPt = computed.footprint.length
+                        ? toScreen(computed.footprint[0]) : { x: 0, y: 0 };
+                      return (
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                          <polygon points={pts} fill={color} fillOpacity={0.28}
+                            stroke={color} strokeWidth={isSel ? 2.2 : 1.4}
+                            strokeLinejoin="round" />
+                          {k.shape.shape === 'segment' && (
+                            <line {...(() => { const a = toScreen(k.shape.start);
+                              const b = toScreen(k.shape.end);
+                              return { x1: a.x, y1: a.y, x2: b.x, y2: b.y }; })()}
+                              stroke={color} strokeWidth={1.6} strokeDasharray="6 3" />
+                          )}
+                          {k.shape.shape === 'terrain' && k.shape.points.map((tp, i) => {
+                            const c = toScreen(tp.position);
+                            return <circle key={i} cx={c.x} cy={c.y} r={3} fill={color} />;
+                          })}
+                          <text x={labelPt.x} y={labelPt.y - 4} fontSize={10}
+                            fill={color}>{el.name}</text>
                         </g>
                       );
                     }
@@ -3023,6 +3179,10 @@ export default function App(): JSX.Element {
             setHint(entry.name);
           }}
           onClose={() => setComponentsPanel(null)} />
+      )}
+      {envOpen && (
+        <EnvironmentPanel env={env} onEnv={setEnv} dispatch={dispatch} execute={execute}
+          response={response} lang={lang} onClose={() => setEnvOpen(false)} open3d={open3d} />
       )}
       {aiMode && response && (
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}

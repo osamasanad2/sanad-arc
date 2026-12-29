@@ -555,6 +555,15 @@ fn copied_element(
                 .collect::<Result<_, _>>()?,
             faces: faces.clone(),
         },
+        ElementKind::Discipline {
+            type_id,
+            level,
+            shape,
+        } => ElementKind::Discipline {
+            type_id: *type_id,
+            level: *level,
+            shape: crate::disciplines::map_shape(shape, &|p| shift(&p), &|r| r)?,
+        },
     };
     Ok(Element::with_kind(
         new_id,
@@ -579,7 +588,8 @@ fn primary_level(project: &Project, element: &Element) -> Option<LevelId> {
         | ElementKind::RoomSeparator { level, .. }
         | ElementKind::Roof { level, .. }
         | ElementKind::Ceiling { level, .. }
-        | ElementKind::Component { level, .. } => Some(*level),
+        | ElementKind::Component { level, .. }
+        | ElementKind::Discipline { level, .. } => Some(*level),
         ElementKind::Mesh { level, .. } => *level,
         ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => project
             .elements()
@@ -903,6 +913,11 @@ fn copied_to_level(
                     .map_err(|e| format!("copy_floor.mesh_invalid: {e}"))?,
                 faces: faces.clone(),
             },
+            ElementKind::Discipline { type_id, shape, .. } => ElementKind::Discipline {
+                type_id: *type_id,
+                level: target_level,
+                shape: shape.clone(),
+            },
         };
         let mut parameters = element.parameters().clone();
         if matches!(element.kind(), ElementKind::Room { .. }) {
@@ -1111,6 +1126,15 @@ fn transform_kind(
                 faces.clone()
             },
         },
+        ElementKind::Discipline {
+            type_id,
+            level,
+            shape,
+        } => ElementKind::Discipline {
+            type_id: *type_id,
+            level: *level,
+            shape: crate::disciplines::map_shape(shape, point, rotation)?,
+        },
     })
 }
 
@@ -1193,6 +1217,14 @@ fn anchor_of(kind: &ElementKind) -> Option<Point2> {
         ElementKind::Column { position, .. } | ElementKind::Component { position, .. } => {
             Some(*position)
         }
+        ElementKind::Discipline { shape, .. } => match shape {
+            crate::bim::DisciplineShape::Segment { start, .. } => Some(*start),
+            crate::bim::DisciplineShape::Point { position, .. } => Some(*position),
+            crate::bim::DisciplineShape::Polygon { boundary, .. } => centroid(boundary),
+            crate::bim::DisciplineShape::Terrain { points } => {
+                centroid(&points.iter().map(|p| p.position).collect::<Vec<_>>())
+            }
+        },
         ElementKind::Room { location, .. } => Some(*location),
         ElementKind::Floor { boundary, .. }
         | ElementKind::Roof { boundary, .. }
