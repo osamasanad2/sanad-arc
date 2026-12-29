@@ -283,3 +283,10 @@ button:disabled { cursor: not-allowed; }
 .theme-sand svg line[stroke="#eef2f7"] { stroke:#f0e4c8; }
 .theme-sand svg line[stroke="#cbd5e1"] { stroke:#ddc99e; }
 .theme-sand svg line[stroke="#ffffff"] { stroke:#fdf8ec; }
+
+/* SA-034 Ctrl+P: print/PDF the drawing area cleanly. */
+@media print {
+  body * { visibility: hidden; }
+  canvas, svg { visibility: visible; }
+  @page { size: landscape; margin: 10mm; }
+}

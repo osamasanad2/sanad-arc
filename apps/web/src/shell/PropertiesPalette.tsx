@@ -1,10 +1,15 @@
-// SA-019 Properties palette: type selector (SA-020: functional via core
-// ChangeType), dimensions from core state/takeoff, editable name
-// via RenameElement, view properties when nothing is selected, takeoff.
-import { type CoreResponse, type ElementState, type ProjectState } from '../model';
+// SA-019 Properties palette; SA-034 owner pass: big framed glass panel,
+// prominent type selector, grouped editable dimension fields for every
+// element kind (core UpdateElement / UpdateTypeKind, units-aware,
+// core validation errors shown verbatim), quantity cards.
+import { useState } from 'react';
+import {
+  type CoreResponse, type ElementKind, type ElementState, type ProjectState,
+  type TypeKind,
+} from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
-import { uQuantity } from '../units';
+import { displayUnitLabel, displayValue, parseDisplay, uQuantity } from '../units';
 
 interface Props {
   s: ShellStrings;
@@ -14,6 +19,8 @@ interface Props {
   response: CoreResponse | null;
   selected: ElementState | null;
   infoRows: [string, string][] | null;
+  error: string | null;
+  onExecute: (command: unknown) => void;
   onRenameElement: (id: string, name: string) => void;
   onChangeType: (id: string, typeId: string) => void;
   onRenameProject: (name: string) => void;
@@ -21,11 +28,25 @@ interface Props {
   scaleLabel: string;
 }
 
+const frame: React.CSSProperties = {
+  background: 'linear-gradient(160deg, var(--sa-surface) 0%, var(--sa-surface-2) 100%)',
+  borderInlineStart: '3px solid var(--sa-accent)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,.35), var(--sa-shadow-lg)',
+};
+const card: React.CSSProperties = {
+  background: 'var(--sa-surface)',
+  border: '1px solid var(--sa-border)',
+  borderRadius: 14,
+  boxShadow: 'var(--sa-shadow-md)',
+};
+const inputCls =
+  'w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[13px] font-medium shadow-inner focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200';
+
 function Group({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
   return (
-    <section className="border-b border-slate-200 px-3 py-2.5">
-      <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-        {title}
+    <section className="mx-3 mt-3 px-3.5 py-3" style={card}>
+      <h3 className="mb-2 flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-slate-400">
+        <span className="inline-block h-3.5 w-1 rounded bg-sky-500" />{title}
       </h3>
       {children}
     </section>
@@ -33,10 +54,39 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
 }
 function Row({ k, v }: { k: string; v: string }): JSX.Element {
   return (
-    <div className="flex justify-between gap-2 py-0.5 text-[13px]">
+    <div className="flex justify-between gap-2 border-b border-slate-100 py-1 text-[13px] last:border-0">
       <dt className="text-slate-500">{k}</dt>
-      <dd className="truncate font-medium text-slate-800" title={v}>{v}</dd>
+      <dd className="truncate font-semibold text-slate-800" title={v}>{v}</dd>
     </div>
+  );
+}
+
+/** Editable numeric field; value in metres (or raw when unitless). */
+function NumField({ label, metres, raw, step, onCommit }: {
+  label: string; metres?: number; raw?: number; step?: string;
+  onCommit: (metres: number) => void;
+}): JSX.Element {
+  const shown = raw !== undefined ? raw : displayValue(metres ?? 0);
+  const [text, setText] = useState<string | null>(null);
+  const commit = () => {
+    if (text === null) return;
+    const v = Number(text.replace(',', '.'));
+    setText(null);
+    if (!Number.isFinite(v)) return;
+    onCommit(raw !== undefined ? v : parseDisplay(v));
+  };
+  return (
+    <label className="block">
+      <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+        {label}{raw === undefined ? ` (${displayUnitLabel()})` : ''}
+      </span>
+      <input type="number" step={step ?? 'any'} dir="ltr" aria-label={label}
+        value={text ?? String(Math.round(shown * 10000) / 10000)}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
+        className={inputCls} />
+    </label>
   );
 }
 
@@ -44,26 +94,114 @@ export default function PropertiesPalette(p: Props): JSX.Element {
   const { s, t, state, selected } = p;
   const family = selected && 'type_id' in selected.kind ? selected.kind.kind : null;
   const familyTypes = family ? (state?.types ?? []).filter((ty) => ty.kind.family === family) : [];
-  const currentTypeId =
-    selected && 'type_id' in selected.kind ? selected.kind.type_id : '';
+  const currentTypeId = selected && 'type_id' in selected.kind ? selected.kind.type_id : '';
+  const type = (state?.types ?? []).find((ty) => ty.id === currentTypeId);
+  const levelElev = (id: string | null) =>
+    (state?.levels ?? []).find((l) => l.id === id)?.elevation ?? 0;
+
+  const updKind = (kind: ElementKind) => {
+    if (selected) p.onExecute({ type: 'UpdateElement', id: selected.id, kind });
+  };
+  const updType = (kind: TypeKind) => {
+    if (type) p.onExecute({ type: 'UpdateTypeKind', id: type.id, kind });
+  };
+
+  // Editable dimension fields per element kind (all elements).
+  const fields: JSX.Element[] = [];
+  if (selected && type) {
+    const k = selected.kind;
+    const tk = type.kind;
+    const F = (el: JSX.Element) => fields.push(el);
+    // Type dimensions (shared by all elements of the type).
+    if ('thickness' in tk) F(<NumField key="th" label={s.thickness ?? 'Thickness'}
+      metres={tk.thickness} onCommit={(v) => updType({ ...tk, thickness: v })} />);
+    if ('width' in tk) F(<NumField key="w" label={s.width ?? 'Width'}
+      metres={tk.width} onCommit={(v) => updType({ ...tk, width: v })} />);
+    if ('depth' in tk) F(<NumField key="d" label={s.depth ?? 'Depth'}
+      metres={tk.depth} onCommit={(v) => updType({ ...tk, depth: v })} />);
+    if ('height' in tk) F(<NumField key="h" label={t.props.height}
+      metres={tk.height} onCommit={(v) => updType({ ...tk, height: v })} />);
+    if (tk.family === 'window') F(<NumField key="sill" label={s.sillHeight ?? 'Sill height'}
+      metres={tk.sill_height} onCommit={(v) => updType({ ...tk, sill_height: v })} />);
+    // Instance dimensions.
+    const segLen = (a: { x: number; y: number }, b: { x: number; y: number }) =>
+      Math.hypot(b.x - a.x, b.y - a.y);
+    const rescale = (a: { x: number; y: number }, b: { x: number; y: number }, len: number) => {
+      const cur = segLen(a, b) || 1;
+      return { x: a.x + ((b.x - a.x) / cur) * len, y: a.y + ((b.y - a.y) / cur) * len };
+    };
+    if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'stair' || k.kind === 'ramp') {
+      F(<NumField key="len" label={t.props.length} metres={segLen(k.start, k.end)}
+        onCommit={(v) => updKind({ ...k, end: rescale(k.start, k.end, v) })} />);
+    }
+    if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp') {
+      const height = k.top_level
+        ? levelElev(k.top_level) - levelElev(k.base_level)
+        : (k.unconnected_height ?? 0);
+      F(<NumField key="eh" label={`${t.props.height} (${s.element ?? 'element'})`} metres={height}
+        onCommit={(v) => updKind({ ...k, top_level: null, unconnected_height: v })} />);
+    }
+    if (k.kind === 'door' || k.kind === 'window') {
+      F(<NumField key="off" label={t.props.offset} metres={k.offset_along_wall}
+        onCommit={(v) => updKind({ ...k, offset_along_wall: v })} />);
+    }
+    if (k.kind === 'column' || k.kind === 'component') {
+      F(<NumField key="rot" label={`${s.rotation ?? 'Rotation'} (°)`}
+        raw={Math.round(((k.rotation * 180) / Math.PI) * 100) / 100}
+        onCommit={(deg) => updKind({ ...k, rotation: (deg * Math.PI) / 180 })} />);
+    }
+    if (k.kind === 'beam' || k.kind === 'roof' || k.kind === 'ceiling' || k.kind === 'component') {
+      F(<NumField key="eoff" label={s.elevationOffset ?? 'Elevation offset'}
+        metres={k.elevation_offset}
+        onCommit={(v) => updKind({ ...k, elevation_offset: v })} />);
+    }
+    if (k.kind === 'roof') {
+      F(<NumField key="pitch" label={`${t.props.pitch} (°)`}
+        raw={Math.round(((k.pitch * 180) / Math.PI) * 100) / 100}
+        onCommit={(deg) => updKind({ ...k, pitch: (deg * Math.PI) / 180 })} />);
+    }
+    if (k.kind === 'room') {
+      F(<NumField key="loff" label={s.limitOffset ?? 'Limit offset'} metres={k.limit_offset}
+        onCommit={(v) => updKind({ ...k, limit_offset: v })} />);
+    }
+  }
+
   return (
-    <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-s border-slate-300 bg-white">
-      <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
-        {s.properties}
+    <aside className="flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
+      <div className="sticky top-0 z-10 px-4 pb-3 pt-3.5 text-white shadow-md"
+        style={{ background: 'linear-gradient(120deg,#0369a1,#0284c7 55%,#0ea5e9)' }}>
+        <div className="text-[11px] font-bold uppercase tracking-[0.2em] text-sky-200">
+          {s.properties}
+        </div>
+        <div className="mt-0.5 truncate text-[17px] font-bold leading-tight">
+          {selected ? selected.name : (state?.name ?? s.noProject)}
+        </div>
+        {selected && (
+          <span className="mt-1.5 inline-block rounded-full bg-white/20 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide">
+            {t.kinds?.[selected.kind.kind] ?? selected.kind.kind}
+            {type ? ` · ${type.name}` : ''}
+          </span>
+        )}
       </div>
+
+      {p.error && (
+        <div role="alert" className="mx-3 mt-3 rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-[12.5px] font-medium text-red-800 shadow-sm">
+          {p.error}
+        </div>
+      )}
+
       {!state?.initialized ? (
-        <p className="px-3 py-3 text-[13px] text-slate-500">{s.noProject}</p>
+        <p className="px-4 py-3 text-[13px] text-slate-500">{s.noProject}</p>
       ) : (
         <>
           <Group title={t.project}>
-            <form className="flex gap-1" onSubmit={(e) => {
+            <form className="flex gap-1.5" onSubmit={(e) => {
               e.preventDefault();
               p.onRenameProject(String(new FormData(e.currentTarget).get('project-rename') ?? ''));
             }}>
               <input key={`project-${p.response?.revision}`} name="project-rename"
-                aria-label={t.projectName} defaultValue={state.name}
-                className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-[13px] font-medium" />
-              <button type="submit" className="rounded border border-slate-300 px-2 py-1 text-[13px] hover:bg-slate-100">
+                aria-label={t.projectName} defaultValue={state.name} className={inputCls} />
+              <button type="submit" className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-[13px] font-semibold text-white shadow hover:bg-sky-700">
                 {t.rename}
               </button>
             </form>
@@ -81,23 +219,32 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                       p.onChangeType(selected.id, e.target.value);
                     }
                   }}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-60">
+                  className="w-full rounded-xl border-2 border-sky-300 bg-sky-50 px-3 py-2.5 text-[14px] font-bold text-slate-800 shadow-sm focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60">
                   {familyTypes.map((ty) => (
                     <option key={ty.id} value={ty.id}>{ty.name}</option>
                   ))}
                 </select>
-                <p className="mt-1 text-[11px] text-slate-400">{s.changeTypeHint}</p>
+                <p className="mt-1.5 text-[11px] text-slate-400">{s.changeTypeHint}</p>
               </Group>
+
+              {fields.length > 0 && (
+                <Group title={s.dimensions ?? 'Dimensions'}>
+                  <div className="grid grid-cols-2 gap-2.5">{fields}</div>
+                  <p className="mt-2 text-[11px] text-slate-400">
+                    {s.dimensionsHint ?? 'Type dimensions apply to every element of this type.'}
+                  </p>
+                </Group>
+              )}
+
               <Group title={s.identity}>
-                <form className="mb-1 flex gap-1" onSubmit={(e) => {
+                <form className="mb-1 flex gap-1.5" onSubmit={(e) => {
                   e.preventDefault();
                   p.onRenameElement(selected.id,
                     String(new FormData(e.currentTarget).get('element-rename') ?? ''));
                 }}>
                   <input key={`${selected.id}-${p.response?.revision}`} name="element-rename"
-                    aria-label={t.elementName} defaultValue={selected.name}
-                    className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-[13px]" />
-                  <button type="submit" className="rounded border border-slate-300 px-2 py-1 text-[13px] hover:bg-slate-100">
+                    aria-label={t.elementName} defaultValue={selected.name} className={inputCls} />
+                  <button type="submit" className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-[13px] font-semibold text-white shadow hover:bg-sky-700">
                     {t.rename}
                   </button>
                 </form>
@@ -122,27 +269,24 @@ export default function PropertiesPalette(p: Props): JSX.Element {
             {!p.response?.takeoff_totals || p.response.takeoff_totals.length === 0 ? (
               <p className="text-[13px] text-slate-500">{t.noQuantities}</p>
             ) : (
-              <table className="w-full text-[13px]">
-                <tbody>
-                  {p.response.takeoff_totals.map((tot, i) => (
-                    <tr key={i} className="border-b border-slate-100">
-                      <td className="py-1 text-slate-600">
-                        {tot.type_id
-                          ? (state.types.find((ty) => ty.id === tot.type_id)?.name ?? '')
-                          : ''}{' '}
-                        {t.measures[tot.measure]}
-                      </td>
-                      <td className={`py-1 font-mono ${p.rtl ? 'text-left' : 'text-right'}`} dir="ltr">
-                        {uQuantity(tot.value, tot.measure)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="grid grid-cols-2 gap-2">
+                {p.response.takeoff_totals.map((tot, i) => (
+                  <div key={i} className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 shadow-inner">
+                    <div className="truncate text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                      {tot.type_id
+                        ? (state.types.find((ty) => ty.id === tot.type_id)?.name ?? '')
+                        : ''} {t.measures[tot.measure]}
+                    </div>
+                    <div className="font-mono text-[15px] font-bold text-slate-800" dir="ltr">
+                      {uQuantity(tot.value, tot.measure)}
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
-            <p className="mt-1 text-[11px] text-slate-400">{t.grossNote}</p>
+            <p className="mt-2 text-[11px] text-slate-400">{t.grossNote}</p>
           </Group>
-          <p className="px-3 py-2 text-[11px] leading-relaxed text-slate-400">{t.footer}</p>
+          <p className="px-4 pt-3 text-[11px] leading-relaxed text-slate-400">{t.footer}</p>
         </>
       )}
     </aside>

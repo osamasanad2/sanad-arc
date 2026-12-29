@@ -57,3 +57,16 @@ export function uQuantity(value: number, measure: string): string {
   if (measure === 'volume') return uVol(value);
   return `${Math.round(value)}`;
 }
+/** Numeric value in the current display unit (for editable fields). */
+export function displayValue(metres: number): number {
+  if (current.unit === 'ftin') return metres * FACTOR.ft;
+  return metres * FACTOR[current.unit];
+}
+/** Convert an editable field value (current display unit) back to metres. */
+export function parseDisplay(value: number): number {
+  if (current.unit === 'ftin') return value / FACTOR.ft;
+  return value / FACTOR[current.unit];
+}
+export function displayUnitLabel(): string {
+  return current.unit === 'ftin' ? 'ft' : LABEL[current.unit];
+}

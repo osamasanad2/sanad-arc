@@ -68,7 +68,7 @@ export const RIBBON: RibbonTab[] = [
       live('window', 'window', 'tool:window', 'WN'), live('level', 'level', 'create:level', 'LV'),
       live('roof', 'roof', 'tool:roof', 'RF'),
       live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'stair', 'tool:ramp', 'RP'),
-      live('ceiling', 'floor', 'tool:ceiling', 'CE'),
+      live('ceiling', 'floor', 'tool:ceiling', 'CE'), live('componentsTool', 'room', 'components:open', 'CMP'),
     ] },
     { id: 'mesh', tools: [
       live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
@@ -78,6 +78,33 @@ export const RIBBON: RibbonTab[] = [
     datumPanel,
     { id: 'room', tools: [live('room', 'room', 'tool:room', 'RM'), live('roomSeparator', 'room', 'tool:roomSeparator', 'RS'),
       planned('area', 'room', 'M4')] },
+    modifyPanel,
+  ] },
+  { id: 'interior', panels: [
+    { id: 'components', tools: [
+      live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('furniture', 'room', 'components:Furniture'),
+      live('curtains', 'window', 'components:Interior'),
+      live('interiorLighting', 'light', 'components:Lighting'),
+    ] },
+    { id: 'finishes', tools: [
+      live('wallPaint', 'material', 'interior:finishes'),
+      live('floorFinish', 'floor', 'interior:finishes'),
+      live('ceilingDesign', 'floor', 'tool:ceiling', 'CE'),
+    ] },
+    { id: 'palette', tools: [
+      live('paletteTool', 'material', 'interior:palette'),
+      live('moodBoard', 'export', 'interior:mood'),
+    ] },
+    modifyPanel,
+  ] },
+  { id: 'componentsTab', panels: [
+    { id: 'components', tools: [
+      live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('furniture', 'room', 'components:Furniture'),
+      live('curtains', 'window', 'components:Interior'),
+      live('interiorLighting', 'light', 'components:Lighting'),
+    ] },
     modifyPanel,
   ] },
   { id: 'structure', panels: [

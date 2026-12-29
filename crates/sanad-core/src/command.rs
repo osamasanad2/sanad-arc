@@ -522,6 +522,19 @@ fn copied_element(
             boundary: boundary.iter().map(shift).collect::<Result<_, _>>()?,
             elevation_offset: *elevation_offset,
         },
+        ElementKind::Component {
+            type_id,
+            level,
+            position,
+            rotation,
+            elevation_offset,
+        } => ElementKind::Component {
+            type_id: *type_id,
+            level: *level,
+            position: shift(position)?,
+            rotation: *rotation,
+            elevation_offset: *elevation_offset,
+        },
         ElementKind::Mesh {
             type_id,
             level,
@@ -565,7 +578,8 @@ fn primary_level(project: &Project, element: &Element) -> Option<LevelId> {
         | ElementKind::Room { level, .. }
         | ElementKind::RoomSeparator { level, .. }
         | ElementKind::Roof { level, .. }
-        | ElementKind::Ceiling { level, .. } => Some(*level),
+        | ElementKind::Ceiling { level, .. }
+        | ElementKind::Component { level, .. } => Some(*level),
         ElementKind::Mesh { level, .. } => *level,
         ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => project
             .elements()
@@ -854,6 +868,19 @@ fn copied_to_level(
                 boundary: boundary.clone(),
                 elevation_offset: *elevation_offset,
             },
+            ElementKind::Component {
+                type_id,
+                position,
+                rotation,
+                elevation_offset,
+                ..
+            } => ElementKind::Component {
+                type_id: *type_id,
+                level: target_level,
+                position: *position,
+                rotation: *rotation,
+                elevation_offset: *elevation_offset,
+            },
             ElementKind::Mesh {
                 type_id,
                 vertices,
@@ -1042,6 +1069,20 @@ fn transform_kind(
             boundary: pts(boundary)?,
             elevation_offset: *elevation_offset,
         },
+        ElementKind::Component {
+            type_id,
+            level,
+            position,
+            rotation: rot,
+            elevation_offset,
+        } => ElementKind::Component {
+            type_id: *type_id,
+            level: *level,
+            position: point(*position)?,
+            rotation: Quantity::try_new(rotation(rot.value()))
+                .map_err(|e| format!("transform.rotation_invalid: {e}"))?,
+            elevation_offset: *elevation_offset,
+        },
         ElementKind::Mesh {
             type_id,
             level,
@@ -1149,7 +1190,9 @@ fn anchor_of(kind: &ElementKind) -> Option<Point2> {
         | ElementKind::RoomSeparator { start, .. }
         | ElementKind::Stair { start, .. }
         | ElementKind::Ramp { start, .. } => Some(*start),
-        ElementKind::Column { position, .. } => Some(*position),
+        ElementKind::Column { position, .. } | ElementKind::Component { position, .. } => {
+            Some(*position)
+        }
         ElementKind::Room { location, .. } => Some(*location),
         ElementKind::Floor { boundary, .. }
         | ElementKind::Roof { boundary, .. }

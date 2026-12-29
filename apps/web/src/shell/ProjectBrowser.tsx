@@ -88,7 +88,9 @@ export default function ProjectBrowser(p: Props): JSX.Element {
     [p.state, q],
   );
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-e border-slate-300 bg-white">
+    <aside className="flex w-64 shrink-0 flex-col"
+      style={{ background: 'linear-gradient(200deg, var(--sa-surface) 0%, var(--sa-surface-2) 100%)',
+        borderInlineEnd: '3px solid var(--sa-accent)', boxShadow: 'var(--sa-shadow-lg)' }}>
       <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
         {p.s.browser}
       </div>
