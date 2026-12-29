@@ -194,6 +194,7 @@ export default function App(): JSX.Element {
   const [orientRequest, setOrientRequest] = useState<
     { azimuth: number; polar: number; nonce: number } | null>(null);
   const [homeNonce, setHomeNonce] = useState(0);
+  const [projection, setProjection] = useState<'perspective' | 'orthographic'>('perspective');
   const [drag, setDrag] = useState<DragState | null>(null);
   // SA-020 responsive shell: below 1100px the side panels become overlay
   // drawers (closed by default) so the canvas always keeps the space.
@@ -1569,7 +1570,9 @@ export default function App(): JSX.Element {
                 onHome={() => {
                   if (viewMode === '2d') { open3d(); }
                   setHomeNonce((n) => n + 1);
-                }} />
+                }}
+                projection={projection}
+                onProjection={(p) => { setProjection(p); if (viewMode === '2d') open3d(); }} />
             )}
             {loadError && (
               <p className="m-6 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
@@ -1610,7 +1613,7 @@ export default function App(): JSX.Element {
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings}
-                  renderRequest={renderRequest} projectName={state?.name} />
+                  renderRequest={renderRequest} projectName={state?.name} projection={projection} />
               </Suspense>
             )}
 

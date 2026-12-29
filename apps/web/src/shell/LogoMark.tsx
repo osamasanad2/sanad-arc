@@ -1,35 +1,45 @@
 /**
- * Sanad Arc logo mark — "Arc Node" (SA-024, see docs/brand/LOGO.md).
- * A structural arch (the Arc) holding a continuous S spine (Sanad),
- * with an amber grid node on the arch: a BIM snap point where every
- * discipline meets on one model. Own geometric identity; no third-party assets.
+ * Sanad Arc logo mark — geometric isometric S (SA-027, docs/brand/LOGO.md).
+ * Owner-directed: clear, transparent, angular (not curved) faceted block S;
+ * blue/cyan outer faces, orange inner faces, flat polygon construction.
+ * Own geometry; no third-party assets. `dark` kept for API compatibility —
+ * the mark is identical on light and dark (transparent background).
  */
-export function LogoMark({ size = 22, dark = true }: { size?: number; dark?: boolean }) {
+export function LogoMark({ size = 22 }: { size?: number; dark?: boolean }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 64 64"
-      role="img"
-      aria-label="Sanad Arc"
-      className="shrink-0"
-    >
+    <svg width={size} height={size} viewBox="-19 -15 112 112" role="img"
+      aria-label="Sanad Arc" className="shrink-0">
       <defs>
-        <linearGradient id="sanad-arc-grad" x1="14" y1="54" x2="50" y2="14" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#0284C7" />
-          <stop offset="0.55" stopColor="#38BDF8" />
-          <stop offset="1" stopColor="#2DD4BF" />
+        <linearGradient id="sanad-s-front" x1="10" y1="0" x2="58" y2="90" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#38BDF8" />
+          <stop offset="0.55" stopColor="#0EA5E9" />
+          <stop offset="1" stopColor="#0369A1" />
         </linearGradient>
+        <clipPath id="sanad-s-clip">
+          <polygon points="14,0 58,0 58,16 30,16 30,30 58,44 58,90 10,90 10,74 38,74 38,60 10,46" />
+        </clipPath>
       </defs>
-      <path d="M16 54V32a16 16 0 0 1 32 0v22" fill="none" stroke="url(#sanad-arc-grad)" strokeWidth="7.5" strokeLinecap="round" />
-      <path
-        d="M39.5 27.2c-1.9-2.7-4.8-4.2-7.8-4.2-4.5 0-7.7 2.8-7.7 6.6 0 8.8 15.8 5 15.8 13 0 4-3.5 6.8-8.2 6.8-3.4 0-6.5-1.7-8.4-4.6"
-        fill="none"
-        stroke={dark ? '#FFFFFF' : '#0B1F3A'}
-        strokeWidth="5"
-        strokeLinecap="round"
-      />
-      <circle cx="45.3" cy="20.7" r="4.6" fill="#F59E0B" stroke={dark ? '#0F172A' : '#FFFFFF'} strokeWidth="2" />
+      <polygon points="14,0 58,0 71,-9 27,-9" fill="#22D3EE" />
+      <polygon points="58,0 58,16 71,7 71,-9" fill="#0284C7" />
+      <polygon points="58,16 30,16 43,7 71,7" fill="#F59E0B" />
+      <polygon points="30,16 30,30 43,21 43,7" fill="#FBBF24" />
+      <polygon points="30,30 58,44 71,35 43,21" fill="#F97316" />
+      <polygon points="58,44 58,90 71,81 71,35" fill="#0369A1" />
+      <polygon points="58,90 10,90 23,81 71,81" fill="#0C4A6E" />
+      <polygon points="10,90 10,74 23,65 23,81" fill="#EA580C" />
+      <polygon points="10,74 38,74 51,65 23,65" fill="#F59E0B" />
+      <polygon points="38,74 38,60 51,51 51,65" fill="#FBBF24" />
+      <polygon points="38,60 10,46 23,37 51,51" fill="#FB923C" />
+      <polygon points="10,46 14,0 27,-9 23,37" fill="#0EA5E9" />
+      <polygon points="14,0 58,0 58,16 30,16 30,30 58,44 58,90 10,90 10,74 38,74 38,60 10,46" fill="url(#sanad-s-front)" />
+      <g clipPath="url(#sanad-s-clip)">
+        <polygon points="14,0 58,0 30,16" fill="#38BDF8" opacity="0.55" />
+        <polygon points="14,0 30,16 12,30" fill="#0284C7" opacity="0.55" />
+        <polygon points="30,30 58,44 38,60" fill="#0EA5E9" opacity="0.55" />
+        <polygon points="10,46 38,60 10,74" fill="#0369A1" opacity="0.55" />
+        <polygon points="38,74 58,74 58,90" fill="#38BDF8" opacity="0.55" />
+        <polygon points="10,74 38,74 10,90" fill="#0284C7" opacity="0.55" />
+      </g>
     </svg>
   );
 }

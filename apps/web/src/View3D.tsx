@@ -113,6 +113,7 @@ export default function View3D({
   renderSettings,
   renderRequest,
   projectName,
+  projection = 'perspective',
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -127,11 +128,15 @@ export default function View3D({
   renderSettings?: RenderSettings;
   renderRequest?: { nonce: number } | null;
   projectName?: string;
+  /** SA-027 ViewCube ortho/perspective toggle. */
+  projection?: 'perspective' | 'orthographic';
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const modelRef = useRef<THREE.Group | null>(null);
-  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | THREE.OrthographicCamera | null>(null);
+  const perspRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const orthoRef = useRef<THREE.OrthographicCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const framedForRef = useRef<string | null>(null);
   const selectRef = useRef(onSelect);
@@ -214,6 +219,10 @@ export default function View3D({
 
     const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 1000);
     camera.position.set(10, 9, 12);
+    perspRef.current = camera;
+    const ortho = new THREE.OrthographicCamera(-10, 10, 10, -10, -100, 1000);
+    ortho.position.copy(camera.position);
+    orthoRef.current = ortho;
     cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -262,8 +271,15 @@ export default function View3D({
       const h = mount.clientHeight || 1;
       renderer.setSize(w, h);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
+      const active = cameraRef.current ?? camera;
+      if (active instanceof THREE.PerspectiveCamera) {
+        active.aspect = w / h;
+      } else {
+        const view = 12;
+        active.left = -view * (w / h); active.right = view * (w / h);
+        active.top = view; active.bottom = -view;
+      }
+      active.updateProjectionMatrix();
     };
     resize();
     const observer = new ResizeObserver(resize);
@@ -275,17 +291,18 @@ export default function View3D({
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3()).length();
         controls.target.copy(center);
-        camera.position.set(center.x + size * 0.9, center.y + size * 0.75, center.z + size * 0.9);
+        (cameraRef.current ?? camera).position.set(center.x + size * 0.9, center.y + size * 0.75, center.z + size * 0.9);
       } else {
         controls.target.set(2.5, 1, -2);
-        camera.position.set(10, 9, 12);
+        (cameraRef.current ?? camera).position.set(10, 9, 12);
       }
     };
     let frame = 0;
     const animate = () => {
       frame = requestAnimationFrame(animate);
       controls.update();
-      const offset = camera.position.clone().sub(controls.target);
+      const activeCam = cameraRef.current ?? camera;
+      const offset = activeCam.position.clone().sub(controls.target);
       const spherical = new THREE.Spherical().setFromVector3(offset);
       const last = lastAnglesRef.current;
       if (!last || Math.abs(last.azimuth - spherical.theta) > 0.002
@@ -293,7 +310,7 @@ export default function View3D({
         lastAnglesRef.current = { azimuth: spherical.theta, polar: spherical.phi };
         orientationRef.current?.(spherical.theta, spherical.phi);
       }
-      renderer.render(scene, camera);
+      renderer.render(scene, activeCam);
     };
     animate();
 
@@ -310,7 +327,7 @@ export default function View3D({
         -((e.clientY - rect.top) / rect.height) * 2 + 1,
       );
       const ray = new THREE.Raycaster();
-      ray.setFromCamera(ndc, camera);
+      ray.setFromCamera(ndc, cameraRef.current ?? camera);
       const hit = ray.intersectObjects(model.children, true)[0];
       let node: THREE.Object3D | null = hit?.object ?? null;
       while (node && !node.userData.elementId) node = node.parent;
@@ -388,7 +405,7 @@ export default function View3D({
         const center = box.getCenter(new THREE.Vector3());
         const size = box.getSize(new THREE.Vector3()).length();
         controls.target.copy(center);
-        camera.position.set(
+        (cameraRef.current ?? camera).position.set(
           center.x + size * 0.9,
           center.y + size * 0.75,
           center.z + size * 0.9,
@@ -397,6 +414,20 @@ export default function View3D({
     }
     if (state.elements.length === 0) framedForRef.current = null;
   }, [state, selectedId]);
+
+  // SA-027: swap perspective/orthographic preserving position+target.
+  useEffect(() => {
+    const controls = controlsRef.current;
+    const next = projection === 'orthographic' ? orthoRef.current : perspRef.current;
+    const prev = cameraRef.current;
+    if (!controls || !next || !prev || next === prev) return;
+    next.position.copy(prev.position);
+    next.quaternion.copy(prev.quaternion);
+    cameraRef.current = next;
+    controls.object = next;
+    controls.update();
+    window.dispatchEvent(new Event('resize'));
+  }, [projection]);
 
   // SA-021 ViewCube: orient camera (face/edge click or cube drag),
   // preserving distance and target.

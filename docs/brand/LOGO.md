@@ -1,72 +1,36 @@
-# Sanad Arc — Logo & Brand Mark (SA-024)
+# Sanad Arc — Logo & Brand Mark (SA-027)
 
-![Logo concepts and lockups](preview.png)
+![Logo preview](preview.png)
 
-## Recommended mark: "Arc Node" (Concept 1)
+## Mark: geometric isometric S
 
-Three concepts were designed (`concepts/`); **Concept 1 — Arc Node** is the
-production mark. It is the only one that reads at favicon size (16 px), works
-in one colour, and carries all three ideas without decoration:
+Owner-directed (2026-12-29): a clear, transparent icon; geometric and
+angular, not curved; like a faceted 3D block letter **S**.
 
-- **The arch** — a structural span / doorway, drawn as one continuous stroke.
-  It is the *Arc*: the element that connects two sides, as Sanad Arc connects
-  every discipline on one project model.
-- **The S spine** — *Sanad*, one continuous curve inside the arch: a single
-  model spine that all disciplines share.
-- **The amber node** — a BIM grid/snap node sitting on the arch: the point
-  where engineers, disciplines, and (later) AI proposals meet and snap
-  together. It is the only warm accent, so the eye lands on the connection.
-- **The baseline** (full variant only) — the ground/grid line the arch stands
-  on. Dropped in the favicon and title-bar mark for small-size clarity.
+- **Construction:** one orthogonal/diagonal S outline (12 polygon points)
+  extruded along an isometric depth vector (+13, −9). Every visible face is
+  a flat polygon — no strokes, no curves, no background tile.
+- **Outer faces** blue/cyan (`#22D3EE` top, `#0EA5E9`/`#0284C7` front,
+  `#0369A1` right, `#0C4A6E` underside); **inner faces** orange
+  (`#F59E0B`/`#FBBF24`/`#F97316`/`#FB923C`) — the counters of the S glow
+  warm against the cool structure, like light inside the model.
+- **Front facets:** clipped diagonal triangles in lighter/darker blues give
+  the cut-gem, engineered feel without gradients doing the work (one subtle
+  front gradient only).
+- Transparent background: identical mark on light, dark, and any theme.
+  Legible from 16 px favicon to large print (see preview size row).
+- Original geometry constructed for Sanad Arc; no third-party assets.
 
-Concepts 2 (BIM Cube — isometric model with arch opening) and 3 (Grid S —
-orthogonal S on a drafting grid) are kept in `concepts/` as alternates; the
-cube reads as a house at small sizes and the grid S loses the arch idea.
-
-The mark is an original geometric construction. It uses no Autodesk or other
-third-party assets, shapes, or trade dress.
+Supersedes the SA-024 "Arc Node" mark (kept in `concepts/` history).
 
 ## Assets
 
 | Asset | Use |
 | --- | --- |
-| `apps/web/public/favicon.svg` | Browser favicon: mark on rounded deep-navy tile |
-| `apps/web/src/shell/LogoMark.tsx` | In-app mark (title bar), `dark` prop for background |
-| `docs/brand/logo-light.svg` | Mark for light backgrounds (navy S) |
-| `docs/brand/logo-dark.svg` | Mark for dark backgrounds (white S) |
-| `docs/brand/concepts/*.svg` | The three design concepts |
-| `docs/brand/preview.png` | Rendered preview sheet (concepts + light/dark lockups) |
+| `apps/web/public/favicon.svg` | Browser favicon, transparent, square viewBox |
+| `apps/web/src/shell/LogoMark.tsx` | In-app title-bar mark |
+| `docs/brand/logo-transparent.svg` | Master transparent mark |
+| `docs/brand/logo-light.svg` / `logo-dark.svg` | Same mark, labelled per background |
+| `docs/brand/preview.png` | Preview sheet: light/dark/transparent + sizes |
 
-## Colours
-
-| Role | Colour | Hex |
-| --- | --- | --- |
-| Arch gradient start | Deep sky | `#0284C7` |
-| Arch gradient mid | Sky | `#0EA5E9` / `#38BDF8` (dark bg) |
-| Arch gradient end | Teal | `#2DD4BF` |
-| S spine / wordmark (light) | Sanad navy | `#0B1F3A` |
-| S spine / wordmark (dark) | White | `#FFFFFF` |
-| Node accent | Amber | `#F59E0B` |
-| Baseline | Slate | `#94A3B8` (light) / `#64748B` (dark) |
-| Favicon tile | Navy gradient | `#10294D` → `#0B1F3A` |
-
-## Construction & clearspace
-
-- Canvas 64 × 64. Arch: legs at x = 16 and x = 48, crown radius 16, stroke
-  7.5, round caps. S stroke 5, round caps. Node radius 4.6 centred on the
-  arch at 45° with a 2-unit ring in the background colour.
-- **Clearspace:** keep at least the node diameter (≈ 15% of mark width) free
-  on all sides. **Minimum size:** 16 px (favicon); below 24 px use the
-  no-baseline variant.
-- **Wordmark lockup:** mark left, "Sanad Arc" in a geometric/humanist bold
-  sans (app UI font), baseline-aligned to the arch feet; optional tagline
-  "ONE MODEL · EVERY DISCIPLINE" in letter-spaced slate caps. In Arabic
-  lockups the mark stays unmirrored (it is not directional) and the wordmark
-  reads "سند آرك" to its right in RTL layout.
-
-## Don'ts
-
-- Don't recolour the node, stretch the arch, add shadows/outlines, rotate,
-  or place the light variant on dark backgrounds (use `logo-dark.svg`).
-- Don't redraw the S as a text glyph; use the supplied paths so the mark
-  stays identical across web, desktop (Tauri), and print.
+Clearspace: 15% of mark width. Minimum size 16 px.

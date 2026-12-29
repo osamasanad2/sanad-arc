@@ -89,13 +89,17 @@ const CENTER = SIZE / 2;
 const CUBE_SCALE = 31;
 const RING_R = 57;
 
-export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d, onHome }: {
+export type CubeProjection = 'perspective' | 'orthographic';
+export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d, onHome,
+  projection = 'perspective', onProjection }: {
   s: ShellStrings;
   mode: '2d' | '3d';
   orientation: CubeOrientation;
   onOrient: (o: CubeOrientation) => void;
   onActivate3d: () => void;
   onHome: () => void;
+  projection?: CubeProjection;
+  onProjection?: (p: CubeProjection) => void;
 }): JSX.Element {
   const dragRef = useRef<{ x: number; y: number; moved: boolean; o: CubeOrientation } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -178,7 +182,7 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
   });
 
   return (
-    <div className="absolute right-2 top-2 z-20 flex flex-col items-center" dir="ltr">
+    <div className="group absolute right-2 top-2 z-20 flex origin-top-right scale-[0.74] flex-col items-center transition-transform duration-200 hover:scale-100 focus-within:scale-100" dir="ltr">
       <svg width={SIZE} height={SIZE} role="button" tabIndex={0} aria-label={s.viewCube}
         className={`touch-none select-none outline-none ${dragging ? 'cursor-grabbing' : 'cursor-grab'}`}
         onKeyDown={(e) => {
@@ -214,9 +218,9 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
       >
         <defs>
           <radialGradient id={`disc-${uid}`} cx="38%" cy="32%" r="80%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.82" />
-            <stop offset="70%" stopColor="#e8eef5" stopOpacity="0.62" />
-            <stop offset="100%" stopColor="#cbd8e6" stopOpacity="0.55" />
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.34" />
+            <stop offset="70%" stopColor="#e8eef5" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#cbd8e6" stopOpacity="0.16" />
           </radialGradient>
           <radialGradient id={`shadow-${uid}`} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor="#0f2438" stopOpacity="0.34" />
@@ -234,9 +238,9 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
                 gradientUnits="userSpaceOnUse"
                 x1={cx - lightX * 30} y1={cy - lightY * 30}
                 x2={cx + lightX * 30} y2={cy + lightY * 30}>
-                <stop offset="0%" stopColor={shade(f.base, lit * 0.82 + boost)} />
-                <stop offset="55%" stopColor={shade(f.base, lit + boost)} />
-                <stop offset="100%" stopColor={shade(f.base, lit * 1.14 + boost)} />
+                <stop offset="0%" stopColor={shade(f.base, lit * 0.82 + boost)} stopOpacity="0.42" />
+                <stop offset="55%" stopColor={shade(f.base, lit + boost)} stopOpacity="0.55" />
+                <stop offset="100%" stopColor={shade(f.base, lit * 1.14 + boost)} stopOpacity="0.38" />
               </linearGradient>
             );
           })}
@@ -267,6 +271,15 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
           );
         })}
 
+        {[0, 90, 180, 270].map((deg) => {
+          const a = (deg * Math.PI) / 180;
+          const pt = ringPoint([Math.sin(a), 0, -Math.cos(a)], RING_R + 0.5);
+          return (
+            <text key={deg} x={pt.x} y={pt.y + 2.5} textAnchor="middle" fontSize={6.5}
+              fill="rgba(103,232,249,0.85)" pointerEvents="none">{deg}°</text>
+          );
+        })}
+        <g style={{ filter: 'drop-shadow(0 0 3px rgba(34,211,238,0.9))' }}>
         {faces.map((f) => {
           const cx = f.pts.reduce((sum, p) => sum + p.x, 0) / 4;
           const cy = f.pts.reduce((sum, p) => sum + p.y, 0) / 4;
@@ -280,7 +293,7 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
               <polygon
                 points={f.pts.map((p) => `${p.x},${p.y}`).join(' ')}
                 fill={`url(#face-${uid}-${f.key})`}
-                stroke={hovered ? '#0284c7' : '#40576e'}
+                stroke={hovered ? '#67e8f9' : '#22d3ee'}
                 strokeWidth={hovered ? 2 : 1.3} strokeLinejoin="round"
                 onPointerEnter={() => setHoverFace(f.key)}
                 onPointerLeave={() => setHoverFace(null)}
@@ -295,7 +308,7 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
               {/* Beveled inner panel: catches a highlight along its rim. */}
               <polygon
                 points={bevel.map((p) => `${p.x},${p.y}`).join(' ')}
-                fill={hovered ? 'rgba(186,230,253,0.5)' : 'rgba(255,255,255,0.28)'}
+                fill={hovered ? 'rgba(103,232,249,0.35)' : 'rgba(255,255,255,0.14)'}
                 stroke="rgba(255,255,255,0.65)" strokeWidth={0.9}
                 strokeLinejoin="round" pointerEvents="none"
               />
@@ -308,6 +321,16 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
                   {s[f.key]}
                 </text>
               )}
+            </g>
+          );
+        })}
+        </g>
+        {([['X', [1, 0, 0], '#f87171'], ['Y', [0, 1, 0], '#4ade80'], ['Z', [0, 0, 1], '#60a5fa']] as [string, Vec, string][]).map(([label, dir, color]) => {
+          const end = project([dir[0] * 1.45, dir[1] * 1.45, dir[2] * 1.45]);
+          return (
+            <g key={label} pointerEvents="none" opacity={0.9}>
+              <line x1={CENTER} y1={CENTER} x2={end.x} y2={end.y} stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+              <text x={end.x} y={end.y + 3} textAnchor="middle" fontSize={8.5} fontWeight={700} fill={color}>{label}</text>
             </g>
           );
         })}
@@ -347,6 +370,22 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
         </svg>
         {s.homeView}
       </button>
+      <div className="sa-viewcube-pill mt-1 font-mono text-[10px]" aria-label="Azimuth elevation">
+        AZ {(((shown.azimuth * 180) / Math.PI) % 360 + 360) % 360 < 10 ? '00' : (((shown.azimuth * 180) / Math.PI) % 360 + 360) % 360 < 100 ? '0' : ''}
+        {Math.round((((shown.azimuth * 180) / Math.PI) % 360 + 360) % 360)}° · EL {Math.round(90 - (shown.polar * 180) / Math.PI)}°
+      </div>
+      <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100">
+        {([['Iso', [1, 1, 1]], ['Top', [0, 1, 0.001]], ['Front', [0, 0.001, 1]], ['Right', [1, 0.001, 0]]] as [string, Vec][]).map(([label, dir]) => (
+          <button key={label} type="button" className="sa-viewcube-pill text-[10px]"
+            onClick={() => orientTo(dir)}>{label}</button>
+        ))}
+        <button type="button" className="sa-viewcube-pill text-[10px]"
+          aria-pressed={projection === 'orthographic'}
+          title="Orthographic / Perspective"
+          onClick={() => onProjection?.(projection === 'orthographic' ? 'perspective' : 'orthographic')}>
+          {projection === 'orthographic' ? 'Ortho' : 'Persp'}
+        </button>
+      </div>
     </div>
   );
 }
