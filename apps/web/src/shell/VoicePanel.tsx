@@ -7,10 +7,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { LOCALES, type Lang } from '../locales';
 import {
-  SPEECH_LOCALE, parseVoiceCommand, speakConfirmation,
+  SPEECH_LOCALE, parseVoiceCommand,
   speechRecognitionCtor, voiceExamples, type SpeechRecognitionLike,
 } from './voice';
 import { Icon } from './icons';
+import {
+  answerQuestion, loadTalk, phrases, saveTalk, speak, stopSpeaking,
+  stripWakeWord, type Personality, type TalkContext, type TalkSettings,
+} from './talking';
 
 const STR = {
   en: {
@@ -63,6 +67,7 @@ export default function VoicePanel(props: {
   lang: Lang;
   onAction: (action: string) => void;
   onClose: () => void;
+  talkContext?: TalkContext;
 }): JSX.Element {
   const t = props.lang === 'ar' ? STR.ar : STR.en;
   const supported = speechRecognitionCtor() !== null;
@@ -71,7 +76,8 @@ export default function VoicePanel(props: {
   const [status, setStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [typed, setTyped] = useState('');
-  const [speakBack, setSpeakBack] = useState(false);
+  const [talk, setTalk] = useState<TalkSettings>(() => loadTalk());
+  const speakBack = !talk.muted;
   const [continuous, setContinuous] = useState(false);
   const [history, setHistory] = useState<string[]>([]);
   const recRef = useRef<SpeechRecognitionLike | null>(null);
@@ -81,14 +87,45 @@ export default function VoicePanel(props: {
   actionRef.current = props.onAction;
   const langRef = useRef(props.lang);
   langRef.current = props.lang;
-  const speakRef = useRef(speakBack);
-  speakRef.current = speakBack;
+  const talkRef = useRef(talk);
+  talkRef.current = talk;
+  const ctxRef = useRef(props.talkContext);
+  ctxRef.current = props.talkContext;
+  const updateTalk = (next: TalkSettings) => {
+    setTalk(next); saveTalk(next);
+    if (next.muted) stopSpeaking();
+  };
 
   const execute = (phrase: string) => {
-    const match = parseVoiceCommand(phrase, langRef.current);
+    const lang = langRef.current;
+    const p = phrases(lang);
+    const wake = stripWakeWord(phrase);
+    if (talkRef.current.wakeWord && !wake.heard) {
+      setStatus(null);
+      setError(lang === 'ar' ? 'قل «سند» أولًا لتنشيطي.' : 'Say "Sanad" first to wake me.');
+      return;
+    }
+    const command = wake.heard ? wake.rest : phrase;
+    if (wake.heard && !command.trim()) {
+      setError(null); setStatus(p.ready);
+      speak(p.ready, lang, talkRef.current);
+      return;
+    }
+    // Deterministic questions about core state first.
+    if (ctxRef.current) {
+      const answer = answerQuestion(command, lang, ctxRef.current);
+      if (answer) {
+        setError(null); setStatus(answer);
+        setHistory((h) => [answer, ...h].slice(0, 8));
+        speak(answer, lang, talkRef.current);
+        return;
+      }
+    }
+    const match = parseVoiceCommand(command, lang);
     if (!match) {
       setStatus(null);
       setError(t.notUnderstood);
+      speak(p.notUnderstood, lang, talkRef.current);
       return;
     }
     setError(null);
@@ -96,7 +133,8 @@ export default function VoicePanel(props: {
     const label = `${match.id} · “${match.keyword}”`;
     setStatus(`${t.executed}: ${label}`);
     setHistory((h) => [label, ...h].slice(0, 8));
-    if (speakRef.current) speakConfirmation(match.keyword, langRef.current);
+    speak(talkRef.current.personality === 'concise' ? p.done
+      : `${p.done} ${match.keyword}.`, lang, talkRef.current);
   };
   const executeRef = useRef(execute);
   executeRef.current = execute;
@@ -202,9 +240,31 @@ export default function VoicePanel(props: {
           </label>
           <label className="flex items-center gap-1.5">
             <input type="checkbox" checked={speakBack}
-              onChange={(e) => setSpeakBack(e.target.checked)} />
+              onChange={(e) => updateTalk({ ...talk, muted: !e.target.checked })} />
             {t.speakBack}
           </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={talk.wakeWord}
+              onChange={(e) => updateTalk({ ...talk, wakeWord: e.target.checked })} />
+            {props.lang === 'ar' ? 'كلمة التنبيه «سند»' : 'Wake word "Sanad"'}
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={talk.speakWarnings}
+              onChange={(e) => updateTalk({ ...talk, speakWarnings: e.target.checked })} />
+            {props.lang === 'ar' ? 'نطق التحذيرات' : 'Speak warnings'}
+          </label>
+          <select value={talk.personality} aria-label="Personality"
+            onChange={(e) => updateTalk({ ...talk, personality: e.target.value as Personality })}
+            className="rounded border border-slate-300 px-1 py-0.5 dark:border-slate-600 dark:bg-slate-800">
+            <option value="friendly">{props.lang === 'ar' ? 'ودود' : 'Friendly'}</option>
+            <option value="professional">{props.lang === 'ar' ? 'مهني' : 'Professional'}</option>
+            <option value="concise">{props.lang === 'ar' ? 'مختصر' : 'Concise'}</option>
+          </select>
+          <button type="button"
+            onClick={() => speak(phrases(props.lang).greeting, props.lang, { ...talk, muted: false })}
+            className="rounded-full bg-slate-100 px-2.5 py-1 hover:bg-slate-200 dark:bg-slate-800">
+            {props.lang === 'ar' ? 'قل مرحبًا' : 'Say hello'}
+          </button>
         </div>
 
         {transcript && (

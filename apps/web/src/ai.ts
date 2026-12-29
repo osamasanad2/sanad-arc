@@ -6,7 +6,7 @@
 // calculations come from the core (NotImplemented where unbuilt).
 import type { CoreResponse, ProjectState } from './model';
 
-export type AiMode = 'ask' | 'propose' | 'check';
+export type AiMode = 'ask' | 'propose' | 'check' | 'agent';
 export type AiProviderId = 'none' | 'mock' | 'gemini' | 'ollama';
 
 export interface AiConfig {
@@ -121,6 +121,15 @@ const PROPOSAL_SCHEMA = [
   'it is never engineering approval.',
 ].join('\n');
 
+const AGENT_SCHEMA = [
+  'You are planning a multi-step task. Reply with ONLY a JSON object, no markdown:',
+  '{"summary":"<one sentence>","steps":[{"title":"<short step>","summary":"<one sentence>",',
+  '"commands":[<command>, ...]}, ...]} with 1..8 steps, each 1..20 commands.',
+  'Order steps so each builds on the previous. Every step is previewed by the core',
+  'dry_run and needs explicit human approval (step by step or all) before execution.',
+  PROPOSAL_SCHEMA,
+].join('\n');
+
 const IMAGE_SCHEMA = [
   'The user attached an image (floor plan, sketch, or building photo).',
   'Trace only what is clearly visible: walls, doors, windows, columns, rooms.',
@@ -143,6 +152,12 @@ export function buildPrompt(request: AiRequest): { system: string; user: string 
     return {
       system: `${SYSTEM}\n${PROPOSAL_SCHEMA}`,
       user: `Model context:\n${ctx}\n\nRequested change: ${request.prompt}`,
+    };
+  }
+  if (request.mode === 'agent') {
+    return {
+      system: `${SYSTEM}\n${AGENT_SCHEMA}`,
+      user: `Model context:\n${ctx}\n\nGoal: ${request.prompt}`,
     };
   }
   if (request.mode === 'check') {
@@ -173,6 +188,31 @@ const mockProvider: AiProvider = {
         'model (e.g. qwen2.5vl / llava). Nothing was traced or invented.');
     }
     const s = request.context.state;
+    if (request.mode === 'agent') {
+      const wallType = s.types.find((t) => t.kind.family === 'wall');
+      const [l0, l1] = s.levels;
+      if (!wallType || !l0 || !l1) {
+        return JSON.stringify({ summary: 'Mock needs defaults first.', steps: [{
+          title: 'No-op', summary: 'Create default levels and types first.',
+          commands: [{ type: 'RenameProject', name: s.name }] }] });
+      }
+      const n = s.elements.filter((e) => e.kind.kind === 'wall').length;
+      const wall = (i: number) => ({
+        type: 'AddBimElement', id: crypto.randomUUID(),
+        name: `Mock agent wall ${n + i + 1}`,
+        kind: { kind: 'wall', type_id: wallType.id,
+          start: { x: 0, y: (n + i) * 1.0 }, end: { x: 5, y: (n + i) * 1.0 },
+          base_level: l0.id, top_level: l1.id, unconnected_height: null },
+        parameters: {},
+      });
+      return JSON.stringify({
+        summary: 'Mock agent plan (demo only, not AI): two walls in two steps.',
+        steps: [
+          { title: 'First wall', summary: 'Add the first 5 m wall.', commands: [wall(0)] },
+          { title: 'Second wall', summary: 'Add the second 5 m wall.', commands: [wall(1)] },
+        ],
+      });
+    }
     if (request.mode === 'propose') {
       const wallType = s.types.find((t) => t.kind.family === 'wall');
       const [l0, l1] = s.levels;
@@ -230,7 +270,7 @@ const geminiProvider: AiProvider = {
             } }] : []),
             { text: user },
           ] }],
-          generationConfig: request.mode === 'propose'
+          generationConfig: request.mode === 'propose' || request.mode === 'agent'
             ? { responseMimeType: 'application/json', temperature: 0.2 }
             : { temperature: 0.2 },
         }),
@@ -261,7 +301,7 @@ const ollamaProvider: AiProvider = {
         body: JSON.stringify({
           model: config.ollamaModel.trim() || DEFAULT_AI_CONFIG.ollamaModel,
           stream: false,
-          ...(request.mode === 'propose' ? { format: 'json' } : {}),
+          ...(request.mode === 'propose' || request.mode === 'agent' ? { format: 'json' } : {}),
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: user,
@@ -287,6 +327,12 @@ export const AI_PROVIDERS: Record<Exclude<AiProviderId, 'none'>, AiProvider> = {
   gemini: geminiProvider,
   ollama: ollamaProvider,
 };
+
+/** Owner-facing provider recommendation (SA-053). */
+export const AI_RECOMMENDATION =
+  'Recommended default: Qwen via local Ollama — free, private, data stays on your machine. ' +
+  'Gemini free tier is stronger for complex plans, but submitted data may be used by Google; ' +
+  'use it with your own key and not for confidential client projects.';
 
 export async function runAi(request: AiRequest, config: AiConfig): Promise<string> {
   if (config.provider === 'none') {
@@ -371,6 +417,52 @@ export function parseProposal(text: string): AiProposal {
     return cmd;
   });
   return { summary: obj.summary, commands };
+}
+
+/** SA-053 agent plan: ordered steps, each a strict proposal batch.
+ * Guardrails unchanged: every step is core dry_run previewed and
+ * human-approved before execution; nothing auto-runs. */
+export interface AiAgentStep { title: string; summary: string;
+  commands: Record<string, unknown>[] }
+export interface AiAgentPlan { summary: string; steps: AiAgentStep[] }
+export function parseAgentPlan(text: string): AiAgentPlan {
+  const stripped = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let parsed: unknown;
+  try { parsed = JSON.parse(stripped); }
+  catch { throw new Error('Agent plan schema: model did not return valid JSON.'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Agent plan schema: top level must be an object.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (Object.keys(obj).sort().join(',') !== 'steps,summary') {
+    throw new Error('Agent plan schema: exactly {summary, steps} required.');
+  }
+  if (typeof obj.summary !== 'string' || !obj.summary.trim() || obj.summary.length > 500) {
+    throw new Error('Agent plan schema: summary must be a short string.');
+  }
+  if (!Array.isArray(obj.steps) || obj.steps.length < 1 || obj.steps.length > 8) {
+    throw new Error('Agent plan schema: steps must be an array of 1..8.');
+  }
+  const steps = obj.steps.map((raw, i) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`Agent plan schema: step ${i} must be an object.`);
+    }
+    const step = raw as Record<string, unknown>;
+    if (Object.keys(step).sort().join(',') !== 'commands,summary,title') {
+      throw new Error(`Agent plan schema: step ${i} exactly {title, summary, commands}.`);
+    }
+    if (typeof step.title !== 'string' || !step.title.trim() || step.title.length > 120) {
+      throw new Error(`Agent plan schema: step ${i} title must be short.`);
+    }
+    // Reuse the strict proposal validation for the step batch.
+    const proposal = parseProposal(JSON.stringify(
+      { summary: step.summary, commands: step.commands }));
+    if (proposal.commands.length > 20) {
+      throw new Error(`Agent plan schema: step ${i} has more than 20 commands.`);
+    }
+    return { title: step.title, summary: proposal.summary, commands: proposal.commands };
+  });
+  return { summary: obj.summary, steps };
 }
 
 /** Deterministic local audit for Check mode — core state only, runs

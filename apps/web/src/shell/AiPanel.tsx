@@ -5,14 +5,16 @@
 // provider configured this is an honest setup state — no fake answers.
 import { useState } from 'react';
 import {
-  AI_PROVIDERS, loadAiConfig, localCheck, parseProposal, runAi, saveAiConfig,
-  type AiConfig, type AiImage, type AiMode, type AiProposal, type AiProviderId,
+  AI_PROVIDERS, AI_RECOMMENDATION, loadAiConfig, localCheck, parseAgentPlan,
+  parseProposal, runAi, saveAiConfig,
+  type AiAgentPlan, type AiConfig, type AiImage, type AiMode, type AiProposal,
+  type AiProviderId,
 } from '../ai';
 import type { CoreResponse } from '../model';
 
 const STR = {
   en: {
-    title: 'AI Assistant', ask: 'Ask', propose: 'Propose', check: 'Check', image: 'Image → BIM',
+    title: 'AI Assistant', ask: 'Ask', propose: 'Propose', check: 'Check', image: 'Image → BIM', agent: 'Agent',
     imagePh: 'What to trace, e.g. outer walls and doors of this plan…',
     imagePick: 'Upload plan / photo', imageScale: 'Reference dimension (e.g. front wall = 12 m)',
     imageLimits: 'Honest limits: the AI estimates coordinates from pixels — a starting trace for your review, ' +
@@ -40,7 +42,7 @@ const STR = {
     close: 'Close', working: 'Working…', added: 'added', removed: 'removed', modified: 'modified',
   },
   ar: {
-    title: 'مساعد AI', ask: 'اسأل', propose: 'اقترح', check: 'افحص', image: 'صورة ← BIM',
+    title: 'مساعد AI', ask: 'اسأل', propose: 'اقترح', check: 'افحص', image: 'صورة ← BIM', agent: 'وكيل',
     imagePh: 'ما الذي يُتتبع، مثال: الجدران الخارجية والأبواب في هذا المخطط…',
     imagePick: 'ارفع مخططًا / صورة', imageScale: 'بعد مرجعي (مثال: الجدار الأمامي = 12م)',
     imageLimits: 'حدود صريحة: الذكاء الاصطناعي يقدّر الإحداثيات من البكسلات — تتبع أولي لمراجعتك، ' +
@@ -92,6 +94,10 @@ export default function AiPanel(props: {
   const [providerLabel, setProviderLabel] = useState('');
   const [image, setImage] = useState<(AiImage & { previewUrl: string }) | null>(null);
   const [imageScale, setImageScale] = useState('');
+  const [plan, setPlan] = useState<AiAgentPlan | null>(null);
+  const [stepState, setStepState] = useState<Record<number,
+    { preview?: CoreResponse['ai_preview']; done?: boolean; report?: string }>>({});
+  const [agentReport, setAgentReport] = useState<string[]>([]);
 
   const state = props.response.state;
   const context = {
@@ -122,7 +128,7 @@ export default function AiPanel(props: {
   };
 
   const send = async () => {
-    setBusy(true); setError(null); setAnswer(null); setProposal(null); setPreview(undefined);
+    setBusy(true); setError(null); setAnswer(null); setProposal(null); setPreview(undefined); setPlan(null);
     try {
       const effectivePrompt = mode === 'image'
         ? `${prompt}${imageScale.trim() ? ` Reference dimension: ${imageScale.trim()}.` : ' No reference dimension given.'}`
@@ -132,7 +138,20 @@ export default function AiPanel(props: {
         prompt: effectivePrompt, context,
         ...(mode === 'image' && image ? { image } : {}),
       }, config);
-      if (mode === 'propose' || mode === 'image') {
+      if (mode === 'agent') {
+        const parsed = parseAgentPlan(text);
+        setPlan(parsed); setStepState({}); setAgentReport([]);
+        setProviderLabel(config.provider === 'none' ? '' : AI_PROVIDERS[config.provider].label);
+        // Preview every step in core dry_run before any approval.
+        const previews: typeof stepState = {};
+        parsed.steps.forEach((step, i) => {
+          const res = props.dispatch({
+            contract_version: 1, op: 'dry_run', commands: step.commands,
+          });
+          previews[i] = { preview: res?.ai_preview };
+        });
+        setStepState(previews);
+      } else if (mode === 'propose' || mode === 'image') {
         const parsed = parseProposal(text);
         const res = props.dispatch({
           contract_version: 1, op: 'dry_run', commands: parsed.commands,
@@ -171,6 +190,45 @@ export default function AiPanel(props: {
     setAnswer(t.applied);
   };
 
+  const approveStep = (i: number): boolean => {
+    if (!plan) return false;
+    const step = plan.steps[i];
+    // Re-preview against current state: earlier steps may have landed.
+    const res = props.dispatch({
+      contract_version: 1, op: 'dry_run', commands: step.commands,
+    });
+    if (!res?.ai_preview?.valid) {
+      setStepState((st) => ({ ...st, [i]: { preview: res?.ai_preview,
+        report: res?.message ?? t.invalid } }));
+      setAgentReport((r) => [...r, `✗ ${i + 1}. ${step.title}: ${t.invalid}`]);
+      return false;
+    }
+    for (const command of step.commands) {
+      const out = props.execute(command);
+      if (out?.status !== 'ok') {
+        setAgentReport((r) => [...r,
+          `✗ ${i + 1}. ${step.title}: ${out?.message ?? 'command failed'}`]);
+        return false;
+      }
+    }
+    props.dispatch({
+      contract_version: 1, op: 'sevc_commit',
+      author: `AI agent (${providerLabel || config.provider}) proposed · approved by ${props.author || 'engineer'}`,
+      message: `AI agent step ${i + 1}/${plan.steps.length}: ${step.title} — ${step.summary}`,
+      timestamp_ms: Date.now(),
+    });
+    setStepState((st) => ({ ...st, [i]: { ...st[i], done: true, report: t.applied } }));
+    setAgentReport((r) => [...r, `✓ ${i + 1}. ${step.title}: ${t.applied}`]);
+    return true;
+  };
+  const approveAll = () => {
+    if (!plan) return;
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (stepState[i]?.done) continue;
+      if (!approveStep(i)) break; // stop at first failure, report it
+    }
+  };
+
   const inputCls = 'w-full rounded border border-slate-300 px-2 py-1 text-sm dark:border-slate-600 dark:bg-slate-800';
 
   return (
@@ -179,7 +237,7 @@ export default function AiPanel(props: {
       <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
         <strong className="text-sm">{t.title}</strong>
         <div className="ms-2 flex rounded bg-slate-100 p-0.5 dark:bg-slate-800">
-          {(['ask', 'propose', 'check', 'image'] as const).map((m) => (
+          {(['ask', 'propose', 'check', 'image', 'agent'] as const).map((m) => (
             <button key={m} type="button" onClick={() => setMode(m)}
               className={`rounded px-2 py-0.5 text-xs ${mode === m
                 ? 'bg-sky-600 font-medium text-white' : 'text-slate-600 dark:text-slate-300'}`}>
@@ -214,6 +272,9 @@ export default function AiPanel(props: {
                 </p>
               </>
             )}
+            <p className="rounded bg-sky-50 p-2 text-xs text-sky-800 dark:bg-sky-950 dark:text-sky-200">
+              {AI_RECOMMENDATION}
+            </p>
             {config.provider === 'ollama' && (
               <>
                 <input value={config.ollamaUrl} dir="ltr" className={inputCls}
@@ -261,7 +322,7 @@ export default function AiPanel(props: {
         )}
 
         <textarea value={prompt} rows={3}
-          placeholder={mode === 'ask' ? t.askPh : mode === 'propose' ? t.proposePh
+          placeholder={mode === 'agent' ? (props.lang === 'ar' ? 'هدف متعدد الخطوات، مثال: ابنِ غرفة بجدران وباب…' : 'Multi-step goal, e.g. build a room with walls and a door…') : mode === 'ask' ? t.askPh : mode === 'propose' ? t.proposePh
             : mode === 'image' ? t.imagePh : t.checkPh}
           className={inputCls} onChange={(e) => setPrompt(e.target.value)} />
         <button type="button" disabled={busy || (mode === 'image' ? !image : mode !== 'check' && !prompt.trim())}
@@ -336,6 +397,62 @@ export default function AiPanel(props: {
                 {t.reject}
               </button>
             </div>
+          </div>
+        )}
+        {plan && (
+          <div className="space-y-2 rounded border border-violet-300 p-2 dark:border-violet-700">
+            <div className="text-xs font-medium text-violet-700 dark:text-violet-300">
+              {props.lang === 'ar' ? 'خطة الوكيل — معاينة النواة لكل خطوة، لا شيء يُنفّذ دون موافقتك'
+                : 'Agent plan — core preview per step, nothing runs without your approval'}
+            </div>
+            <p className="text-sm">{plan.summary}</p>
+            {plan.steps.map((step, i) => (
+              <div key={i} className="rounded bg-slate-50 p-2 dark:bg-slate-800">
+                <div className="flex items-center gap-2">
+                  <strong className="text-sm">{i + 1}. {step.title}</strong>
+                  <span className={`text-xs ${stepState[i]?.done ? 'text-emerald-600'
+                    : stepState[i]?.preview?.valid ? 'text-emerald-600' : 'text-red-600'}`}>
+                    {stepState[i]?.done ? '✓' : stepState[i]?.preview?.valid ? t.valid : t.invalid}
+                  </span>
+                  <button type="button"
+                    disabled={stepState[i]?.done || !stepState[i]?.preview?.valid}
+                    onClick={() => approveStep(i)}
+                    className="ms-auto rounded bg-emerald-600 px-2 py-0.5 text-xs font-medium text-white disabled:opacity-40">
+                    {props.lang === 'ar' ? 'وافق على الخطوة' : 'Approve step'}
+                  </button>
+                </div>
+                <p className="text-xs text-slate-500">{step.summary}</p>
+                <ul className="font-mono text-xs" dir="ltr">
+                  {step.commands.map((c, j) => (
+                    <li key={j}>{String(c.type)}</li>
+                  ))}
+                </ul>
+                {stepState[i]?.report && (
+                  <p className="text-xs">{stepState[i].report}</p>
+                )}
+              </div>
+            ))}
+            <div className="flex gap-2">
+              <button type="button" onClick={approveAll}
+                disabled={plan.steps.every((_, i) => stepState[i]?.done)}
+                className="rounded bg-violet-600 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
+                {props.lang === 'ar' ? 'وافق على الكل ونفّذ' : 'Approve all & execute'}
+              </button>
+              <button type="button" onClick={() => { setPlan(null); setStepState({}); }}
+                className="rounded bg-slate-200 px-3 py-1 text-sm dark:bg-slate-700">
+                {t.reject}
+              </button>
+            </div>
+            {agentReport.length > 0 && (
+              <div>
+                <div className="text-xs font-medium text-slate-500">
+                  {props.lang === 'ar' ? 'تقرير التنفيذ' : 'Execution report'}
+                </div>
+                <ul className="space-y-0.5 text-xs">
+                  {agentReport.map((r, i) => <li key={i}>{r}</li>)}
+                </ul>
+              </div>
+            )}
           </div>
         )}
         <p className="text-xs text-slate-400">{t.disclaimer}</p>
