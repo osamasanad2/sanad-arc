@@ -42,17 +42,17 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 - Invalid commands produce explicit validation failures without mutating the project.
 - Tests demonstrate deterministic command application and undo/redo for the implemented command set.
 
-### M3 — First engineering calculation vertical slice
+### M3 — Multi-jurisdiction engineering calculations
 
-**Status:** Planned
+**Status:** In Progress (framework documented in SA-011; no calculation implemented)
 
-**Scope:** Implement one selected calculation only after its authoritative source, applicability, and verification approach are established.
+**Scope:** Egyptian, American, Saudi, British, and international/global codes across all disciplines (structural/civil, electrical, mechanical/MEP, architecture), in parallel. Each jurisdiction/discipline slice is implemented only after its authoritative source, applicability, and verification approach are established through the source dossier gate in `docs/engineering/README.md`. Results are stamped with jurisdiction and edition; no silent cross-code equivalence; the international layer is reference, national codes are authority.
 
-**Acceptance criteria:**
+**Acceptance criteria (per slice):**
 
-- The selected clause/source and applicability limits are documented and reviewed.
-- The implementation has reference cases and automated tests.
-- Results include inputs, units, provenance, engine/version, and validation status, plus formula/code reference where applicable.
+- The selected clause/source and applicability limits are documented and reviewed, with a lawfully held source and named reviewing engineer.
+- The implementation has independent reference cases and automated tests.
+- Results include jurisdiction, edition, inputs, units, provenance, engine/version, and validation status, plus formula/code reference where applicable.
 - Unsupported cases return `NotImplemented`; no AI-generated equation substitutes for missing implementation.
 
 ### M4 — Manual 2D editor
