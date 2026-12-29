@@ -3,7 +3,7 @@
 //! Request:  `{ "contract_version": 1,
 //!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc"|
 //!              "sevc_commit"|"sevc_branch"|"sevc_checkout"|"sevc_tag"|"sevc_rollback"|
-//!              "sevc_merge"|"sevc_diff"|"sevc_import",
+//!              "sevc_merge"|"sevc_diff"|"sevc_import"|"dry_run",
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
@@ -40,6 +40,9 @@ struct Request {
     contract_version: u32,
     op: String,
     command: Option<CommandDto>,
+    /// SA-028: AI proposal batch for `dry_run` (preview only).
+    #[serde(default)]
+    commands: Option<Vec<CommandDto>>,
     /// SA-018: serialized `Project` for `load_state` (local save / import).
     project: Option<serde_json::Value>,
     /// SA-026 SEVC fields (additive): author/message/timestamp are
@@ -422,8 +425,30 @@ struct Response {
     sevc_diff: Option<SemanticDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sevc_conflicts: Option<Vec<MergeConflict>>,
+    /// Additive within contract v1 (SA-028): AI proposal preview,
+    /// present only on `dry_run` responses. Nothing was applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ai_preview: Option<AiPreviewDto>,
     can_undo: bool,
     can_redo: bool,
+}
+
+/// SA-028 proposal preview: per-command core verdicts, semantic diff
+/// and core-computed quantity totals before/after. The LLM proposes;
+/// every number here comes from the deterministic core.
+#[derive(Serialize, Clone)]
+struct AiPreviewDto {
+    valid: bool,
+    results: Vec<AiCommandResultDto>,
+    diff: SemanticDiff,
+    takeoff_totals_before: Vec<QuantityTotal>,
+    takeoff_totals_after: Vec<QuantityTotal>,
+}
+
+#[derive(Serialize, Clone)]
+struct AiCommandResultDto {
+    ok: bool,
+    message: Option<String>,
 }
 
 /// Transport-independent session logic; natively testable.
@@ -438,6 +463,8 @@ pub struct SessionCore {
     /// One-shot diff/conflict payloads for the next response.
     last_diff: Option<SemanticDiff>,
     last_conflicts: Option<Vec<MergeConflict>>,
+    /// One-shot SA-028 proposal preview for the next response.
+    last_preview: Option<AiPreviewDto>,
 }
 
 impl Default for SessionCore {
@@ -455,6 +482,7 @@ impl SessionCore {
             pending: Vec::new(),
             last_diff: None,
             last_conflicts: None,
+            last_preview: None,
         }
     }
 
@@ -538,6 +566,49 @@ impl SessionCore {
             "export_ifc" => match sanad_ifc::export_ifc(self.history.project()) {
                 Ok(ifc) => self.respond_ifc("ok", None, Some(ifc)),
                 Err(e) => self.respond("invalid", Some(e.to_string())),
+            },
+            // SA-028: preview an AI-proposed command batch on a clone.
+            // Mutates nothing: project, history, revision and SEVC are
+            // untouched; approval executes the batch for real.
+            "dry_run" => match request.commands {
+                Some(dtos) => {
+                    if dtos.is_empty() || dtos.len() > 50 {
+                        return self
+                            .respond("invalid", Some("dry_run requires 1..=50 commands".into()));
+                    }
+                    let commands: Vec<Command> = dtos.into_iter().map(Command::from).collect();
+                    let mut candidate = self.history.clone();
+                    let mut results = Vec::new();
+                    for command in &commands {
+                        match candidate.execute(command) {
+                            ValidationResult::Ok => results.push(AiCommandResultDto {
+                                ok: true,
+                                message: None,
+                            }),
+                            ValidationResult::Invalid(message) => {
+                                results.push(AiCommandResultDto {
+                                    ok: false,
+                                    message: Some(message),
+                                })
+                            }
+                        }
+                    }
+                    let valid = results.iter().all(|r| r.ok);
+                    self.last_preview = Some(AiPreviewDto {
+                        valid,
+                        results,
+                        diff: Repository::diff_projects(
+                            self.history.project(),
+                            candidate.project(),
+                        ),
+                        takeoff_totals_before: takeoff_totals(self.history.project()),
+                        takeoff_totals_after: takeoff_totals(candidate.project()),
+                    });
+                    let response = self.respond("ok", None);
+                    self.last_preview = None;
+                    response
+                }
+                None => self.respond("malformed", Some("dry_run requires commands".into())),
             },
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
@@ -727,6 +798,7 @@ impl SessionCore {
             sevc_json: serde_json::to_string(&self.repo).unwrap_or_default(),
             sevc_diff: self.last_diff.clone(),
             sevc_conflicts: self.last_conflicts.clone(),
+            ai_preview: self.last_preview.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1321,5 +1393,60 @@ mod tests {
             r["sevc"]["commits"].as_array().unwrap().len(),
             commits_before + 1
         );
+    }
+    #[test]
+    fn dry_run_preview_mutates_nothing_and_reports_diff_and_quantities() {
+        let mut s = SessionCore::new();
+        let exec = |s: &mut SessionCore, command: &str| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        exec(
+            &mut s,
+            r#"{"type":"CreateProject","id":"11111111-1111-4111-8111-111111111111","name":"AI"}"#,
+        );
+        exec(
+            &mut s,
+            r#"{"type":"CreateLevel","id":"22222222-2222-4222-8222-222222222222","name":"L0","elevation":0}"#,
+        );
+        exec(
+            &mut s,
+            r#"{"type":"CreateLevel","id":"33333333-3333-4333-8333-333333333333","name":"L1","elevation":3}"#,
+        );
+        exec(
+            &mut s,
+            r#"{"type":"CreateType","id":"44444444-4444-4444-8444-444444444444","name":"Wall 200mm","kind":{"family":"wall","thickness":0.2,"material_id":null}}"#,
+        );
+        let before = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"dry_run","commands":[
+            {"type":"AddBimElement","id":"55555555-5555-4555-8555-555555555555","name":"AI wall",
+             "kind":{"kind":"wall","type_id":"44444444-4444-4444-8444-444444444444",
+                     "start":{"x":0,"y":0},"end":{"x":5,"y":0},
+                     "base_level":"22222222-2222-4222-8222-222222222222",
+                     "top_level":"33333333-3333-4333-8333-333333333333",
+                     "unconnected_height":null}},
+            {"type":"RenameElement","id":"99999999-9999-4999-8999-999999999999","name":"ghost"}
+        ]}"#,
+        ));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["revision"], before["revision"]);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 0);
+        assert_eq!(r["ai_preview"]["valid"], false);
+        assert_eq!(r["ai_preview"]["results"][0]["ok"], true);
+        assert_eq!(r["ai_preview"]["results"][1]["ok"], false);
+        assert_eq!(r["ai_preview"]["diff"]["entries"][0]["change"], "added");
+        assert_eq!(r["ai_preview"]["diff"]["entries"][0]["name"], "AI wall");
+        let after = r["ai_preview"]["takeoff_totals_after"].as_array().unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|t| t["measure"] == "area" && t["value"] == 15.0),
+            "{after:?}"
+        );
+        // Preview is one-shot.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        assert!(r.get("ai_preview").is_none());
     }
 }

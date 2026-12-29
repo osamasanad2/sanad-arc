@@ -161,8 +161,10 @@ export const RIBBON: RibbonTab[] = [
       planned('importIfc', 'import', 'M10')] },
   ] },
   { id: 'ai', panels: [
-    { id: 'assistant', tools: [planned('aiAssistant', 'ai', 'M6')] },
-    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'), planned('modelAudit', 'check', 'M6')] },
+    { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
+      live('aiPropose', 'ai', 'ai:propose')] },
+    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
+      live('modelAudit', 'check', 'ai:check')] },
   ] },
   { id: 'help', panels: [{ id: 'help', tools: [
     live('about', 'about', 'help:about'), live('shortcuts', 'keyboard', 'help:shortcuts'),

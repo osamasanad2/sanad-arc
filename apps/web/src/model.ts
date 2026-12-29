@@ -134,6 +134,14 @@ export type CoreResponse = {
   sevc_json?: string; // SA-026 serialized repository (local persistence)
   sevc_diff?: { entries: SevcDiffEntry[] };
   sevc_conflicts?: SevcConflict[];
+  /** SA-028 AI proposal preview (dry_run only; nothing applied). */
+  ai_preview?: {
+    valid: boolean;
+    results: { ok: boolean; message: string | null }[];
+    diff: { entries: SevcDiffEntry[] };
+    takeoff_totals_before: QuantityTotal[];
+    takeoff_totals_after: QuantityTotal[];
+  };
   can_undo: boolean;
   can_redo: boolean;
 };
