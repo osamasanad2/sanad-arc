@@ -272,11 +272,12 @@ export const RIBBON: RibbonTab[] = [
     live('closeOthers', 'close', 'window:closeOthers'),
   ] }] },
   { id: 'help', panels: [{ id: 'help', tools: [
+    live('visitWebsite', 'globe', 'help:website'), live('documentation', 'book', 'help:docs'),
     live('about', 'about', 'help:about'), live('shortcuts', 'keyboard', 'help:shortcuts'),
   ] }] },
 ];
 
 /** Live tools that work without an open project. */
 export const NO_PROJECT_ACTIONS = new Set([
-  'new', 'open', 'language', 'help:about', 'help:shortcuts',
+  'new', 'open', 'language', 'help:about', 'help:shortcuts', 'help:website', 'help:docs',
 ]);

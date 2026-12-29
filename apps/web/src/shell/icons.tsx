@@ -3,6 +3,8 @@
 import type { ReactNode } from 'react';
 
 const P: Record<string, ReactNode> = {
+  globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18 M12 3a15 15 0 0 1 0 18 M12 3a15 15 0 0 0 0 18" /></>,
+  book: <path d="M5 3h13a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5z M5 17a2 2 0 0 1 2-2h12 M9 7h6" />,
   logo: <path d="M4 20 L12 4 L20 20 M7.5 13 H16.5" />,
   file: <path d="M6 3h8l4 4v14H6z M14 3v4h4" />,
   new: <path d="M6 3h8l4 4v14H6z M12 10v6 M9 13h6" />,

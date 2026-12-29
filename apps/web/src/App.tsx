@@ -1599,6 +1599,8 @@ export default function App(): JSX.Element {
         setOpenViews((prev) => prev.filter((v) => v.id === activeViewId));
         break;
       case 'language': setLang(lang === 'ar' ? 'en' : 'ar'); break;
+      case 'help:website': window.open('https://osamasanad2.github.io/sanad-arc-site/', '_blank', 'noopener,noreferrer'); break;
+      case 'help:docs': window.open('https://osamasanad2.github.io/sanad-arc-site/#documentation', '_blank', 'noopener,noreferrer'); break;
       case 'help:about': setDialog('about'); break;
       case 'help:shortcuts': setDialog('shortcuts'); break;
       default: break;
