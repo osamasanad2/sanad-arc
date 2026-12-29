@@ -302,6 +302,16 @@ impl Project {
         }
     }
 
+    pub(crate) fn remove_level(&mut self, id: crate::bim::LevelId) -> bool {
+        match self.levels.iter().position(|l| l.id == id) {
+            Some(index) => {
+                self.levels.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn replace_grid(&mut self, grid: Grid) -> bool {
         match self.grids.iter_mut().find(|g| g.id == grid.id) {
             Some(existing) => {

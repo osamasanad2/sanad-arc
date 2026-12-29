@@ -27,11 +27,12 @@ const CITIES: [string, number, number, number][] = [
 ];
 const WIND = [9, 7, 6, 5, 4, 4, 5, 6, 7, 6, 5, 5, 6, 8, 9, 8]; // sample %
 
-export default function EnvironmentPanel({ env, onEnv, dispatch, execute, response, lang, onClose, open3d }: {
+export default function EnvironmentPanel({ env, onEnv, dispatch, execute, response, lang, onClose, open3d, siteLevelId }: {
   env: EnvSettings; onEnv: (e: EnvSettings) => void;
   dispatch: (req: unknown) => CoreResponse | null;
   execute: (cmd: Record<string, unknown>) => CoreResponse | null;
   response: CoreResponse | null; lang: string; onClose: () => void; open3d: () => void;
+  siteLevelId?: string | null;
 }): JSX.Element {
   const ar = lang === 'ar';
   const [sun, setSun] = useState<CoreResponse['sun']>(null);
@@ -52,7 +53,7 @@ export default function EnvironmentPanel({ env, onEnv, dispatch, execute, respon
     const meshType = response?.state.types.find((t) => t.kind.family === 'mesh');
     if (!meshType) return;
     execute({ type: 'CreateMeshPrimitive', id: crypto.randomUUID(), name: 'Terrain',
-      type_id: meshType.id, level: null,
+      type_id: meshType.id, level: siteLevelId ?? null,
       primitive: { primitive: 'terrain', origin: { x: -terrainSize / 2, y: -terrainSize / 2, z: -0.05 },
         width: terrainSize, depth: terrainSize, segments: 24, amplitude, seed: 7 },
       parameters: {} });
