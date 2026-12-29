@@ -180,6 +180,50 @@ export default function PropertiesPalette(p: Props): JSX.Element {
         raw={Math.round(((k.pitch * 180) / Math.PI) * 100) / 100}
         onCommit={(deg) => updKind({ ...k, pitch: (deg * Math.PI) / 180 })} />);
     }
+    if (tk.family === 'stair') {
+      F(<NumField key="riser" label="Desired riser" metres={tk.desired_riser_height ?? 0.175}
+        onCommit={(v) => updType({ ...tk, desired_riser_height: v })} />);
+      F(<NumField key="tread" label="Tread depth" metres={tk.tread_depth ?? 0.3}
+        onCommit={(v) => updType({ ...tk, tread_depth: v })} />);
+      F(<NumField key="railh" label="Railing height" metres={tk.railing_height ?? 0.9}
+        onCommit={(v) => updType({ ...tk, railing_height: v })} />);
+      F(<NumField key="nosing" label="Nosing" metres={tk.nosing ?? 0.025}
+        onCommit={(v) => updType({ ...tk, nosing: v })} />);
+      F(<label key="railstyle" className="block"><span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">Railing (open)</span>
+        <select value={tk.railing_style ?? 'balusters'} className={inputCls}
+          onChange={(e) => updType({ ...tk, railing_style: e.target.value as typeof tk.railing_style })}>
+          <option value="balusters">Open balusters</option><option value="posts">Posts</option>
+          <option value="glass">Glass</option><option value="cable">Cable</option>
+        </select></label>);
+      for (const key of ['railing_left', 'railing_right', 'stringer'] as const)
+        F(<label key={key} className="flex items-center gap-2 text-[13px]">
+          <input type="checkbox" checked={tk[key] ?? true}
+            onChange={(e) => updType({ ...tk, [key]: e.target.checked })} />
+          {key.replace('_', ' ')}</label>);
+    }
+    if (k.kind === 'stair') {
+      const lvl = (label: string, value: string | null, key: 'base_level' | 'top_level') => (
+        <label key={key} className="block"><span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">{label}</span>
+          <select value={value ?? ''} className={inputCls}
+            onChange={(e) => updKind({ ...k, [key]: e.target.value || null })}>
+            {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select></label>);
+      F(lvl(s.baseLevel, k.base_level, 'base_level'));
+      F(lvl(s.topLevel, k.top_level, 'top_level'));
+    }
+    if (tk.family === 'wall' && /curtain/i.test(type.name)) {
+      const param = (key: string, dflt: number) => {
+        const v = (type.parameters as Record<string, { value?: unknown }> | undefined)?.[key]?.value;
+        return typeof v === 'number' ? v : dflt;
+      };
+      const setParam = (key: string, v: number) => p.onExecute({
+        type: 'SetTypeParameter', type_id: type.id, key,
+        value: { value_type: 'length', value: v } });
+      F(<NumField key="mullion" label="Mullion spacing" metres={param('mullion_spacing', 1.5)}
+        onCommit={(v) => setParam('mullion_spacing', v)} />);
+      F(<NumField key="transom" label="Transom spacing" metres={param('transom_spacing', 1.2)}
+        onCommit={(v) => setParam('transom_spacing', v)} />);
+    }
     if (k.kind === 'room') {
       F(<NumField key="loff" label={s.limitOffset ?? 'Limit offset'} metres={k.limit_offset}
         onCommit={(v) => updKind({ ...k, limit_offset: v })} />);

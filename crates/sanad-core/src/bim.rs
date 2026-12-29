@@ -174,6 +174,43 @@ pub enum ParameterValue {
 pub type Parameters = BTreeMap<String, ParameterValue>;
 
 /// The family-type payload: dimensions shared by every instance.
+fn default_true() -> bool {
+    true
+}
+fn default_desired_riser() -> Quantity<Length> {
+    Quantity::try_new(0.175).unwrap()
+}
+fn default_tread_depth() -> Quantity<Length> {
+    Quantity::try_new(0.30).unwrap()
+}
+fn default_railing_height() -> Quantity<Length> {
+    Quantity::try_new(0.90).unwrap()
+}
+fn default_nosing() -> Quantity<Length> {
+    Quantity::try_new(0.025).unwrap()
+}
+
+/// SA-055 open railing infill — never a solid wall under the rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RailingStyle {
+    #[default]
+    Balusters,
+    Posts,
+    Glass,
+    Cable,
+}
+impl RailingStyle {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Balusters => "balusters",
+            Self::Posts => "posts",
+            Self::Glass => "glass",
+            Self::Cable => "cable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum TypeKind {
@@ -209,10 +246,30 @@ pub enum TypeKind {
         #[serde(default)]
         material_id: Option<MaterialId>,
     },
-    /// SA-030 straight-run stair type; riser/tread are derived in core.
+    /// SA-030/SA-055 professional stair type. Riser count is derived
+    /// in core from base/top level difference and desired riser;
+    /// tread depth is the design target checked against the run.
     Stair {
         width: Quantity<Length>,
         material_id: Option<MaterialId>,
+        #[serde(default = "default_desired_riser")]
+        desired_riser_height: Quantity<Length>,
+        #[serde(default = "default_tread_depth")]
+        tread_depth: Quantity<Length>,
+        #[serde(default = "default_true")]
+        railing_left: bool,
+        #[serde(default = "default_true")]
+        railing_right: bool,
+        #[serde(default)]
+        railing_style: RailingStyle,
+        #[serde(default = "default_railing_height")]
+        railing_height: Quantity<Length>,
+        #[serde(default = "default_true")]
+        stringer: bool,
+        #[serde(default = "default_nosing")]
+        nosing: Quantity<Length>,
+        #[serde(default)]
+        tread_material_id: Option<MaterialId>,
     },
     Roof {
         thickness: Quantity<Length>,
@@ -1067,8 +1124,25 @@ impl Project {
                     check_positive("type.thickness_invalid", "thickness", *thickness)?;
                 }
                 TypeKind::Mesh { .. } => {}
-                TypeKind::Stair { width, .. } => {
+                TypeKind::Stair {
+                    width,
+                    desired_riser_height,
+                    tread_depth,
+                    railing_height,
+                    nosing,
+                    ..
+                } => {
                     check_positive("type.width_invalid", "width", *width)?;
+                    check_positive(
+                        "type.riser_invalid",
+                        "desired_riser_height",
+                        *desired_riser_height,
+                    )?;
+                    check_positive("type.tread_invalid", "tread_depth", *tread_depth)?;
+                    check_positive("type.railing_invalid", "railing_height", *railing_height)?;
+                    if nosing.value() < 0.0 || nosing.value() > 0.1 {
+                        return Err(err("type.nosing_invalid", "nosing must be 0..0.1 m"));
+                    }
                 }
                 TypeKind::Ramp {
                     width, thickness, ..

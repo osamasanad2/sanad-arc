@@ -2356,6 +2356,15 @@ mod tests {
                 TypeKind::Stair {
                     width: len(1.0),
                     material_id: None,
+                    desired_riser_height: len(0.175),
+                    tread_depth: len(0.30),
+                    railing_left: true,
+                    railing_right: true,
+                    railing_style: Default::default(),
+                    railing_height: len(0.9),
+                    stringer: true,
+                    nosing: len(0.025),
+                    tread_material_id: None,
                 },
             ),
             (

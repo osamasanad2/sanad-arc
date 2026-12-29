@@ -13,6 +13,7 @@ import { uLen } from './units';
 // world (x, elevation, -y).
 
 type Point = { x: number; y: number };
+type Point3 = { x: number; y: number; z: number };
 type ElementKind =
   | { kind: 'generic' }
   | {
@@ -81,7 +82,7 @@ export type View3DState = {
   id: string | null;
   elements: ElementState[];
   levels: { id: string; name: string; elevation: number }[];
-  types: { id: string; name: string; kind: TypeKind }[];
+  types: { id: string; name: string; kind: TypeKind; parameters?: Record<string, unknown> }[];
   materials?: { id: string; name: string; category: string;
     appearance?: { color: string | null; roughness: number | null; metalness: number | null;
       opacity: number | null; texture_key: string | null; texture_repeat_m: number | null } }[];
@@ -95,8 +96,10 @@ export type View3DState = {
     shape?: string;
     treads?: { x: number; y: number; angle_rad: number; width_m: number;
       depth_m: number; z_top_m: number }[];
-    railing_segments: [{ x: number; y: number; z: number },
-                        { x: number; y: number; z: number }][];
+    railing_segments: [Point3, Point3][];
+    nosing_m?: number; stringer_segments?: [Point3, Point3][];
+    baluster_segments?: [Point3, Point3][];
+    railing_panels?: [Point3, Point3, Point3, Point3][];
   }[];
   roofs?: { element_id: string; ridge_height_m: number }[];
   components?: { element_id: string; key: string;
@@ -2045,11 +2048,22 @@ function buildModel(
       box(group, el.id, wallKind, selected, tail, height, thickness,
         cursor + tail / 2, height / 2, 0);
       if (wallKind === 'curtain') {
-        // Mullion grid: verticals every 1.5 m, transoms every 1.2 m.
-        for (let x = 0; x <= length + 0.01; x += 1.5)
+        // SA-055 editable mullion/transom grid (type parameters,
+        // defaults 1.5 / 1.2 m); mullions skip door openings so a
+        // door can sit in the curtain wall.
+        const param = (key: string, dflt: number) => {
+          const v = (type?.parameters as Record<string, { value?: unknown }> | undefined)?.[key]?.value;
+          return typeof v === 'number' && v > 0.1 ? v : dflt;
+        };
+        const mullion = param('mullion_spacing', 1.5);
+        const transom = param('transom_spacing', 1.2);
+        for (let x = 0; x <= length + 0.01; x += mullion) {
+          const mx = Math.min(x, length);
+          if (openings.some((o) => o.kind === 'door' && mx > o.offset + 0.03 && mx < o.offset + o.width - 0.03)) continue;
           box(group, el.id, 'frame', selected, 0.06, height, thickness + 0.03,
-            Math.min(x, length), height / 2, 0);
-        for (let y = 0; y <= height + 0.01; y += 1.2)
+            mx, height / 2, 0);
+        }
+        for (let y = 0; y <= height + 0.01; y += transom)
           box(group, el.id, 'frame', selected, length, 0.06, thickness + 0.03,
             length / 2, Math.min(y, height), 0);
       }
@@ -2100,15 +2114,45 @@ function buildModel(
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
       model.add(group);
       if (computed?.treads?.length) {
-        // SA-048: core-derived treads for every shape (world coords).
+        // SA-055: open professional stair — tread slab + nosing +
+        // riser plate per tread (NOT solid to the floor), stringer,
+        // and open railing infill from core segments/panels.
+        const nosing = computed.nosing_m ?? 0.025;
         for (const tread of computed.treads) {
-          const h = Math.max(tread.z_top_m - baseY, 0.01);
           const treadGroup = new THREE.Group();
-          treadGroup.position.set(tread.x, baseY, -tread.y);
+          treadGroup.position.set(tread.x, tread.z_top_m, -tread.y);
           treadGroup.rotation.y = tread.angle_rad;
           model.add(treadGroup);
-          box(treadGroup, el.id, 'stair', selected, tread.depth_m, h, tread.width_m,
-            0, h / 2, 0);
+          box(treadGroup, el.id, 'stair', selected,
+            tread.depth_m + nosing, 0.05, tread.width_m, -nosing / 2, -0.025, 0);
+          box(treadGroup, el.id, 'stair', selected,
+            0.03, computed.riser_height_m, tread.width_m,
+            -tread.depth_m / 2 + 0.015, -computed.riser_height_m / 2, 0);
+        }
+        const seg = (list: [Point3, Point3][] | undefined, r: number, kind: string) => {
+          for (const [a, b] of list ?? []) {
+            const from = new THREE.Vector3(a.x, a.z, -a.y);
+            const to = new THREE.Vector3(b.x, b.z, -b.y);
+            const len = from.distanceTo(to);
+            if (len < 0.001) continue;
+            const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 8),
+              material(kind, selected));
+            mesh.position.copy(from).add(to).multiplyScalar(0.5);
+            mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+              to.clone().sub(from).normalize());
+            mesh.castShadow = true; mesh.userData.elementId = el.id; model.add(mesh);
+          }
+        };
+        seg(computed.railing_segments, 0.028, 'railing');
+        seg(computed.baluster_segments, 0.012, 'railing');
+        seg(computed.stringer_segments, 0.05, 'frame');
+        for (const quad of computed.railing_panels ?? []) {
+          const geo = new THREE.BufferGeometry();
+          const v = quad.flatMap((pt) => [pt.x, pt.z, -pt.y]);
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+          geo.setIndex([0, 1, 2, 0, 2, 3]); geo.computeVertexNormals();
+          const panel = new THREE.Mesh(geo, material('curtain', selected));
+          panel.userData.elementId = el.id; model.add(panel);
         }
       } else if (computed) {
         for (let i = 0; i < computed.tread_count; i++) {
