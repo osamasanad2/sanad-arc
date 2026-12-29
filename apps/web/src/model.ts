@@ -77,8 +77,8 @@ export type MaterialState = {
 export type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
-  | { family: 'door'; width: number; height: number }
-  | { family: 'window'; width: number; height: number; sill_height: number }
+  | { family: 'door'; width: number; height: number; material_id: string | null }
+  | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
@@ -87,7 +87,8 @@ export type TypeKind =
   | { family: 'mesh'; material_id: string | null }
   | { family: 'discipline'; discipline: string; item: string; width: number;
       depth: number; height: number; diameter: number | null; material_id: string | null };
-export type TypeState = { id: string; name: string; kind: TypeKind };
+export type TypeState = { id: string; name: string; kind: TypeKind;
+  parameters?: Record<string, unknown> };
 export type Family = TypeKind['family'];
 export type RefPointState =
   | { ref: 'free'; point: Point }

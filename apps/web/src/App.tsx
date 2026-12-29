@@ -126,6 +126,61 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
     default: return kind;
   }
 }
+/** SA-042: plan translation plus vertical (z) where the kind owns an
+ * elevation offset / vertex z. Level-bound kinds return null for z so
+ * the caller can refuse instead of silently dropping the component. */
+function translateKind3D(
+  kind: ElementKind, d: { x: number; y: number; z: number }, elements: ElementState[],
+): ElementKind | null {
+  const plan = translateKind(kind, { x: d.x, y: d.y }, elements);
+  if (Math.abs(d.z) < 1e-9) return plan;
+  switch (plan.kind) {
+    case 'mesh':
+      return { ...plan, vertices: plan.vertices.map((v) => ({ ...v, z: round2(v.z + d.z) })) };
+    case 'component': case 'beam': case 'roof': case 'ceiling':
+      return { ...plan, elevation_offset: round2(plan.elevation_offset + d.z) };
+    case 'discipline': {
+      const sh = plan.shape;
+      const shape = sh.shape === 'segment'
+        ? { ...sh, start_offset: round2(sh.start_offset + d.z),
+            end_offset: round2(sh.end_offset + d.z) }
+        : sh.shape === 'terrain'
+          ? { ...sh, points: sh.points.map((pt) =>
+              ({ ...pt, elevation_offset: round2(pt.elevation_offset + d.z) })) }
+          : { ...sh, elevation_offset: round2(sh.elevation_offset + d.z) };
+      return { ...plan, shape };
+    }
+    default: return null;
+  }
+}
+const scalePt = (p: Point, pivot: Point, f: number): Point => ({
+  x: round2(pivot.x + (p.x - pivot.x) * f),
+  y: round2(pivot.y + (p.y - pivot.y) * f),
+});
+/** SA-042 scale-grip geometry: boundary/segment kinds scale in plan
+ * about the pivot; sized kinds (column/component/door/window/
+ * discipline) scale their type dimensions in the callback instead. */
+function scaleKindPlan(kind: ElementKind, pivot: Point, f: number): ElementKind | null {
+  switch (kind.kind) {
+    case 'wall': case 'beam': case 'stair': case 'ramp': case 'room_separator':
+      return { ...kind, start: scalePt(kind.start, pivot, f), end: scalePt(kind.end, pivot, f) };
+    case 'floor': case 'roof': case 'ceiling':
+      return { ...kind, boundary: kind.boundary.map((pt) => scalePt(pt, pivot, f)) };
+    case 'discipline': {
+      const sh = kind.shape;
+      const shape = sh.shape === 'segment'
+        ? { ...sh, start: scalePt(sh.start, pivot, f), end: scalePt(sh.end, pivot, f) }
+        : sh.shape === 'polygon'
+          ? { ...sh, boundary: sh.boundary.map((pt) => scalePt(pt, pivot, f)) }
+          : sh.shape === 'terrain'
+            ? { ...sh, points: sh.points.map((pt) =>
+                ({ ...pt, position: scalePt(pt.position, pivot, f) })) }
+            : sh;
+      return { ...kind, shape };
+    }
+    default: return null;
+  }
+}
 function endpointKind(kind: ElementKind, which: 'start' | 'end', p: Point): ElementKind {
   if (kind.kind === 'wall' || kind.kind === 'beam' || kind.kind === 'room_separator'
       || kind.kind === 'stair' || kind.kind === 'ramp')
@@ -229,6 +284,21 @@ export default function App(): JSX.Element {
     startPx: number; startPy: number; px: number; py: number; additive: boolean;
   } | null>(null);
   const [mirrorAxis, setMirrorAxis] = useState<Point | null>(null);
+  // SA-042 Modify options bar (AutoCAD/Revit-style floating panel).
+  type ModifyPanel = 'mirror' | 'array' | 'rotate' | 'copy' | 'offset' | 'move';
+  const [modifyPanel, setModifyPanel] = useState<ModifyPanel | null>(null);
+  const activateToolRef = useRef<(tool: Tool) => void>(() => undefined);
+  const [modifyOpts, setModifyOpts] = useState({
+    mirrorAxisMode: 'vertical' as 'left' | 'right' | 'vertical' | 'horizontal' | 'twoPoints',
+    mirrorKeep: false,
+    arrayRows: 2, arrayCols: 3, arrayRowSpacing: 3, arrayColSpacing: 3,
+    arrayMode: 'spacing' as 'spacing' | 'total', arrayRowTotal: 6, arrayColTotal: 6,
+    rotateAngle: 45, rotatePivot: 'centroid' as 'centroid' | 'origin' | 'custom',
+    rotatePivotX: 0, rotatePivotY: 0, rotateCopy: false,
+    copyCount: 1, copyStepX: 2, copyStepY: 0, copyStepZ: 0,
+    offsetDistance: 0.5, offsetSide: 'left' as 'left' | 'right',
+    moveDistance: 1, moveDirection: 0, moveZ: 0,
+  });
   // SA-032 wall thickness edge-grip drag (preview; core on release).
   const [gripDrag, setGripDrag] = useState<{
     wallId: string; typeId: string; thickness: number;
@@ -435,10 +505,10 @@ export default function App(): JSX.Element {
           kind: { family: 'wall', thickness: 0.2, material_id: null } });
       if (!hasType('door'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Door 0.9x2.1',
-          kind: { family: 'door', width: 0.9, height: 2.1 } });
+          kind: { family: 'door', width: 0.9, height: 2.1, material_id: null } });
       if (!hasType('window'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Window 1.2x1.2',
-          kind: { family: 'window', width: 1.2, height: 1.2, sill_height: 0.9 } });
+          kind: { family: 'window', width: 1.2, height: 1.2, sill_height: 0.9, material_id: null } });
       if (!hasType('column'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Column 0.3x0.3',
           kind: { family: 'column', width: 0.3, depth: 0.3, material_id: null } });
@@ -482,12 +552,12 @@ export default function App(): JSX.Element {
       for (const preset of DOOR_PRESETS)
         if (!types.some((ty) => ty.name === preset.name))
           execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
-            kind: { family: 'door', width: preset.width, height: preset.height } });
+            kind: { family: 'door', width: preset.width, height: preset.height, material_id: null } });
       for (const preset of WINDOW_PRESETS)
         if (!types.some((ty) => ty.name === preset.name))
           execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
             kind: { family: 'window', width: preset.width, height: preset.height,
-              sill_height: preset.sill ?? 0.9 } });
+              sill_height: preset.sill ?? 0.9, material_id: null } });
     },
     [execute, state],
   );
@@ -890,6 +960,231 @@ export default function App(): JSX.Element {
     });
   }, [execute, selectedIds, selectedId, state, s]);
 
+  // ---- SA-042 3D editing parity callbacks (Command Bus only) ----
+  const duplicateElements = useCallback((ids: string[]): string[] | null => {
+    if (!state) return null;
+    const els = state.elements.filter((el) => ids.includes(el.id));
+    const idMap = new Map<string, string>();
+    const ordered = [...els].sort((a, b) =>
+      ((a.kind.kind === 'door' || a.kind.kind === 'window') ? 1 : 0)
+      - ((b.kind.kind === 'door' || b.kind.kind === 'window') ? 1 : 0));
+    for (const el of ordered) {
+      const newId = crypto.randomUUID();
+      const res = execute({ type: 'CopyElement', source_id: el.id, new_id: newId,
+        offset: { x: 0, y: 0 } });
+      if (res?.status !== 'ok') return null;
+      idMap.set(el.id, newId);
+      if ((el.kind.kind === 'door' || el.kind.kind === 'window')
+          && idMap.has(el.kind.host_wall)) {
+        execute({ type: 'UpdateElement', id: newId,
+          kind: { ...el.kind, host_wall: idMap.get(el.kind.host_wall) } });
+      }
+    }
+    return [...idMap.values()];
+  }, [state, execute]);
+
+  const edit3dMove = useCallback((ids: string[], d: { x: number; y: number; z: number }) => {
+    if (!state) return;
+    const els = state.elements.filter((el) => ids.includes(el.id));
+    // Hosted openings ride their wall when both are selected.
+    const targets = els.filter((el) => !((el.kind.kind === 'door' || el.kind.kind === 'window')
+      && ids.includes(el.kind.host_wall)));
+    const kinds = targets.map((el) => translateKind3D(el.kind, d, state.elements));
+    if (kinds.some((k) => k === null)) { setHint(s.verticalUnsupported); return; }
+    targets.forEach((el, i) => execute({ type: 'UpdateElement', id: el.id, kind: kinds[i] }));
+  }, [state, execute, s]);
+
+  const edit3dCopy = useCallback((ids: string[], d: { x: number; y: number; z: number }) => {
+    if (!state) return;
+    const els = state.elements.filter((el) => ids.includes(el.id));
+    if (Math.abs(d.z) > 1e-9
+        && els.some((el) => translateKind3D(el.kind, d, state.elements) === null)) {
+      setHint(s.verticalUnsupported); return;
+    }
+    const idMap = new Map<string, string>();
+    const ordered = [...els].sort((a, b) =>
+      ((a.kind.kind === 'door' || a.kind.kind === 'window') ? 1 : 0)
+      - ((b.kind.kind === 'door' || b.kind.kind === 'window') ? 1 : 0));
+    for (const el of ordered) {
+      const newId = crypto.randomUUID();
+      const hostedCopy = (el.kind.kind === 'door' || el.kind.kind === 'window')
+        && idMap.has(el.kind.host_wall);
+      const res = execute({ type: 'CopyElement', source_id: el.id, new_id: newId,
+        offset: hostedCopy ? { x: 0, y: 0 } : { x: d.x, y: d.y } });
+      if (res?.status !== 'ok') return;
+      idMap.set(el.id, newId);
+      if (hostedCopy && (el.kind.kind === 'door' || el.kind.kind === 'window')) {
+        execute({ type: 'UpdateElement', id: newId,
+          kind: { ...el.kind, host_wall: idMap.get(el.kind.host_wall) } });
+      } else if (Math.abs(d.z) > 1e-9) {
+        const moved = translateKind3D(el.kind, d, state.elements);
+        if (moved) execute({ type: 'UpdateElement', id: newId, kind: moved });
+      }
+    }
+    if (idMap.size) setSelection([...idMap.values()]);
+  }, [state, execute, s, setSelection]);
+
+  const edit3dRotate = useCallback((ids: string[], pivot: Point, angle: number) => {
+    if (ids.length) execute({ type: 'RotateElements', ids, pivot, angle });
+  }, [execute]);
+
+  const edit3dMirror = useCallback((ids: string[], axisPoint: Point, axisAngle: number) => {
+    if (!ids.length) { setHint(s.needSelection); return; }
+    // Keep-original (Modify options) also applies to two-point mirror.
+    const targets = modifyOpts.mirrorKeep ? duplicateElements(ids) : ids;
+    if (targets?.length) {
+      execute({ type: 'MirrorElements', ids: targets,
+        axis_point: axisPoint, axis_angle: axisAngle });
+      if (modifyOpts.mirrorKeep) setSelection(targets);
+    }
+  }, [execute, s, modifyOpts.mirrorKeep, duplicateElements, setSelection]);
+
+  const edit3dScale = useCallback((id: string, pivot: Point, factor: number) => {
+    const el = state?.elements.find((e) => e.id === id);
+    if (!el || !state || factor <= 0) return;
+    const f = Math.max(0.1, Math.min(10, factor));
+    if (el.kind.kind === 'mesh') {
+      const vs = el.kind.vertices;
+      const c = vs.reduce((a, v) => ({ x: a.x + v.x / vs.length, y: a.y + v.y / vs.length,
+        z: a.z + v.z / vs.length }), { x: 0, y: 0, z: 0 });
+      execute({ type: 'EditMesh', id, operation: { operation: 'transform_sub_object',
+        selection: { mode: 'vertex', indices: vs.map((_, i) => i) },
+        transform: { transform: 'scale', factors: [f, f, f], pivot: c } } });
+      return;
+    }
+    const scaled = scaleKindPlan(el.kind, pivot, f);
+    if (scaled) { execute({ type: 'UpdateElement', id, kind: scaled }); return; }
+    // Sized kinds scale type dimensions (all instances of the type).
+    if (!('type_id' in el.kind)) return;
+    const type = typeById(el.kind.type_id);
+    if (!type) return;
+    const tk = type.kind;
+    const kind = tk.family === 'column' || tk.family === 'beam'
+      ? { ...tk, width: round2(tk.width * f), depth: round2(tk.depth * f) }
+      : tk.family === 'component'
+        ? { ...tk, width: round2(tk.width * f), depth: round2(tk.depth * f),
+            height: round2(tk.height * f) }
+        : tk.family === 'door'
+          ? { ...tk, width: round2(tk.width * f), height: round2(tk.height * f) }
+          : tk.family === 'window'
+            ? { ...tk, width: round2(tk.width * f), height: round2(tk.height * f),
+                sill_height: round2(tk.sill_height * f) }
+            : tk.family === 'discipline'
+              ? { ...tk, width: round2(tk.width * f), depth: round2(tk.depth * f),
+                  height: round2(tk.height * f),
+                  diameter: tk.diameter === null ? null : round2(tk.diameter * f) }
+              : null;
+    if (kind) execute({ type: 'UpdateTypeKind', id: type.id, kind });
+  }, [state, execute, typeById]);
+
+  const edit3dWallGrip = useCallback((
+    id: string, grip: 'start' | 'end' | 'top', point: Point, height: number | null,
+  ) => {
+    const el = state?.elements.find((e) => e.id === id);
+    if (!el || el.kind.kind !== 'wall') return;
+    if (grip === 'top') {
+      if (height === null) return;
+      execute({ type: 'UpdateElement', id, kind: { ...el.kind, top_level: null,
+        unconnected_height: Math.max(0.1, round2(height)) } });
+    } else {
+      execute({ type: 'UpdateElement', id, kind: { ...el.kind, [grip]: point } });
+    }
+  }, [state, execute]);
+
+  const edit3dTrim = useCallback((hitId: string | null, point: Point) => {
+    if (!state) return;
+    if (!trimTarget) { if (hitId) setTrimTarget(hitId); return; }
+    const hit = state.elements.find((el) => el.id === hitId);
+    if (hit && hit.id !== trimTarget) {
+      const segs = elementSegments(hit);
+      if (segs.length) {
+        execute({ type: 'TrimExtendElement', id: trimTarget,
+          boundary_start: segs[0][0], boundary_end: segs[0][1] });
+      }
+    } else {
+      execute({ type: 'TrimExtendElement', id: trimTarget,
+        boundary_start: { x: point.x, y: point.y - 1 },
+        boundary_end: { x: point.x, y: point.y + 1 } });
+    }
+    setTrimTarget(null);
+  }, [state, trimTarget, execute]);
+
+  const selectionIdsNow = useCallback(() =>
+    selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []),
+  [selectedIds, selectedId]);
+
+  const applyMirrorOptions = useCallback(() => {
+    const ids = selectionIdsNow();
+    if (!ids.length || !state) { setHint(s.needSelection); return; }
+    if (modifyOpts.mirrorAxisMode === 'twoPoints') {
+      activateToolRef.current('mirror');
+      return;
+    }
+    const pts = state.elements.filter((el) => ids.includes(el.id))
+      .flatMap((el) => anchorPoints(el.kind));
+    if (!pts.length) { setHint(s.needSelection); return; }
+    const minX = Math.min(...pts.map((pt) => pt.x));
+    const maxX = Math.max(...pts.map((pt) => pt.x));
+    const centroid = selectionCentroid();
+    const axisPoint = modifyOpts.mirrorAxisMode === 'left' ? { x: minX, y: centroid.y }
+      : modifyOpts.mirrorAxisMode === 'right' ? { x: maxX, y: centroid.y }
+      : centroid;
+    const axisAngle = modifyOpts.mirrorAxisMode === 'horizontal' ? 0 : Math.PI / 2;
+    const targets = modifyOpts.mirrorKeep ? duplicateElements(ids) : ids;
+    if (targets?.length) {
+      execute({ type: 'MirrorElements', ids: targets,
+        axis_point: axisPoint, axis_angle: axisAngle });
+      if (modifyOpts.mirrorKeep) setSelection(targets);
+    }
+  }, [selectionIdsNow, state, modifyOpts, duplicateElements, execute,
+      selectionCentroid, s, setSelection]);
+
+  const applyRotateOptions = useCallback(() => {
+    const ids = selectionIdsNow();
+    if (!ids.length) { setHint(s.needSelection); return; }
+    const pivot = modifyOpts.rotatePivot === 'origin' ? { x: 0, y: 0 }
+      : modifyOpts.rotatePivot === 'custom'
+        ? { x: modifyOpts.rotatePivotX, y: modifyOpts.rotatePivotY }
+        : selectionCentroid();
+    const targets = modifyOpts.rotateCopy ? duplicateElements(ids) : ids;
+    if (targets?.length) {
+      execute({ type: 'RotateElements', ids: targets, pivot,
+        angle: modifyOpts.rotateAngle * Math.PI / 180 });
+      if (modifyOpts.rotateCopy) setSelection(targets);
+    }
+  }, [selectionIdsNow, modifyOpts, duplicateElements, execute,
+      selectionCentroid, s, setSelection]);
+
+  const applyArrayOptions = useCallback(() => {
+    const rows = Math.max(1, Math.floor(modifyOpts.arrayRows));
+    const cols = Math.max(1, Math.floor(modifyOpts.arrayCols));
+    const rowSpacing = modifyOpts.arrayMode === 'total'
+      ? (rows > 1 ? modifyOpts.arrayRowTotal / (rows - 1) : 0)
+      : modifyOpts.arrayRowSpacing;
+    const colSpacing = modifyOpts.arrayMode === 'total'
+      ? (cols > 1 ? modifyOpts.arrayColTotal / (cols - 1) : 0)
+      : modifyOpts.arrayColSpacing;
+    arraySelected(rows, cols, rowSpacing, colSpacing);
+  }, [modifyOpts, arraySelected]);
+
+  const applyCopyOptions = useCallback(() => {
+    const ids = selectionIdsNow();
+    if (!ids.length) { setHint(s.needSelection); return; }
+    const count = Math.max(1, Math.floor(modifyOpts.copyCount));
+    for (let i = 1; i <= count; i++) {
+      edit3dCopy(ids, { x: modifyOpts.copyStepX * i,
+        y: modifyOpts.copyStepY * i, z: modifyOpts.copyStepZ * i });
+    }
+  }, [selectionIdsNow, modifyOpts, edit3dCopy, s]);
+
+  const applyMoveOptions = useCallback(() => {
+    const ids = selectionIdsNow();
+    if (!ids.length) { setHint(s.needSelection); return; }
+    const a = modifyOpts.moveDirection * Math.PI / 180;
+    edit3dMove(ids, { x: modifyOpts.moveDistance * Math.cos(a),
+      y: modifyOpts.moveDistance * Math.sin(a), z: modifyOpts.moveZ });
+  }, [selectionIdsNow, modifyOpts, edit3dMove, s]);
+
   const activateTool = useCallback((next: Tool) => {
     setTool(next);
     setWallStart(null);
@@ -900,13 +1195,16 @@ export default function App(): JSX.Element {
     setMirrorAxis(null);
     setTrimTarget(null);
     setDrag(null);
-    // SA-032: door/window tools work in 3D (click a wall face).
-    if (viewMode === '3d' && next !== 'door' && next !== 'window') {
+    // SA-032 door/window + SA-042 Modify parity: select/move/copy/
+    // mirror/trim edit directly in 3D; creation tools return to plan.
+    const edit3dTools: Tool[] = ['door', 'window', 'select', 'move', 'copy', 'mirror', 'trim', 'pan'];
+    if (viewMode === '3d' && !edit3dTools.includes(next)) {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
       else if (defaults?.l0) openPlan(defaults.l0.id);
     }
   }, [viewMode, openViews, defaults, openPlan]);
+  activateToolRef.current = activateTool;
 
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
@@ -928,6 +1226,8 @@ export default function App(): JSX.Element {
       if (what === 'align') {
         // Default vertical; horizontal via ModifyBar buttons.
         alignSelected(true);
+      } else if (what === 'rotate' || what === 'array' || what === 'offset') {
+        setModifyPanel(what);
       } else setDialog(what as DialogKind);
       return;
     }
@@ -1470,10 +1770,14 @@ export default function App(): JSX.Element {
       if (!mirrorAxis) { setMirrorAxis(p); return; }
       const ids = selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []);
       if (!ids.length) { setHint(s.needSelection); setMirrorAxis(null); return; }
-      execute({
-        type: 'MirrorElements', ids, axis_point: mirrorAxis,
-        axis_angle: Math.atan2(p.y - mirrorAxis.y, p.x - mirrorAxis.x),
-      });
+      const targets = modifyOpts.mirrorKeep ? duplicateElements(ids) : ids;
+      if (targets?.length) {
+        execute({
+          type: 'MirrorElements', ids: targets, axis_point: mirrorAxis,
+          axis_angle: Math.atan2(p.y - mirrorAxis.y, p.x - mirrorAxis.x),
+        });
+        if (modifyOpts.mirrorKeep) setSelection(targets);
+      }
       setMirrorAxis(null);
       return;
     }
@@ -2275,16 +2579,16 @@ export default function App(): JSX.Element {
         {([
           ['add', s.tools.add, () => activateTool('wall'), tool === 'wall'],
           ['select', s.tools.select, () => activateTool('select'), tool === 'select'],
-          ['move', s.tools.move, () => activateTool('move'), tool === 'move'],
-          ['copy', s.tools.copy, () => activateTool('copy'), tool === 'copy'],
+          ['move', s.tools.move, () => { activateTool('move'); setModifyPanel('move'); }, tool === 'move'],
+          ['copy', s.tools.copy, () => { activateTool('copy'); setModifyPanel('copy'); }, tool === 'copy'],
           ['copyFloor', s.tools.copyFloor, () => dispatchAction('create:copyFloor'), dialog === 'copyFloor'],
-          ['rotate', s.tools.rotate, () => dispatchAction('modify:rotate'), dialog === 'rotate'],
-          ['mirror', s.tools.mirror, () => activateTool('mirror'), tool === 'mirror'],
-          ['array', s.tools.array, () => dispatchAction('modify:array'), dialog === 'array'],
+          ['rotate', s.tools.rotate, () => setModifyPanel('rotate'), modifyPanel === 'rotate'],
+          ['mirror', s.tools.mirror, () => { activateTool('mirror'); setModifyPanel('mirror'); }, tool === 'mirror'],
+          ['array', s.tools.array, () => setModifyPanel('array'), modifyPanel === 'array'],
           ['trim', s.tools.trim, () => activateTool('trim'), tool === 'trim'],
           ['align', s.alignVertical, () => alignSelected(true), false],
           ['align', s.alignHorizontal, () => alignSelected(false), false],
-          ['offset', s.tools.offset, () => dispatchAction('modify:offset'), dialog === 'offset'],
+          ['offset', s.tools.offset, () => setModifyPanel('offset'), modifyPanel === 'offset'],
           ['delete', s.tools.delete, () => deleteSelected(), false],
         ] as [string, string, () => void, boolean][]).map(([icon, label, onClick, active], i) => (
           <button key={`${icon}-${i}`} type="button" disabled={!hasProject}
@@ -2301,6 +2605,150 @@ export default function App(): JSX.Element {
           {s.selectedCount.replace('{n}', String(selectedIds.length))}
         </span>
       </div>
+
+      {/* SA-042 Modify options: floating panel under the Modify strip
+          (AutoCAD/Revit style), EN/AR, works in 2D and 3D. */}
+      {modifyPanel && hasProject && (
+        <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
+          role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
+          <span className="font-semibold text-sky-800">{s.tools[modifyPanel]}</span>
+          {modifyPanel === 'mirror' && (<>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.mirrorAxis}
+              <select value={modifyOpts.mirrorAxisMode}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  mirrorAxisMode: e.target.value as typeof o.mirrorAxisMode }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="left">{s.modifyOptions.axisLeft}</option>
+                <option value="right">{s.modifyOptions.axisRight}</option>
+                <option value="vertical">{s.modifyOptions.axisVertical}</option>
+                <option value="horizontal">{s.modifyOptions.axisHorizontal}</option>
+                <option value="twoPoints">{s.modifyOptions.axisTwoPoints}</option>
+              </select></label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={modifyOpts.mirrorKeep}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, mirrorKeep: e.target.checked }))} />
+              {s.modifyOptions.keepOriginal}</label>
+            <button type="button" onClick={applyMirrorOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'array' && (<>
+            {([['rows', 'arrayRows'], ['columns', 'arrayCols']] as const).map(([label, key]) => (
+              <label key={key} className="flex items-center gap-1.5">{s[label]}
+                <input type="number" min={1} max={50} value={modifyOpts[key]}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                  className="w-16 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            ))}
+            <label className="flex items-center gap-1.5">
+              <select value={modifyOpts.arrayMode}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  arrayMode: e.target.value as typeof o.arrayMode }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="spacing">{s.modifyOptions.spacingMode}</option>
+                <option value="total">{s.modifyOptions.totalMode}</option>
+              </select></label>
+            {(modifyOpts.arrayMode === 'spacing'
+              ? ([[s.rowSpacing, 'arrayRowSpacing'], [s.columnSpacing, 'arrayColSpacing']] as const)
+              : ([[s.modifyOptions.rowTotal, 'arrayRowTotal'],
+                  [s.modifyOptions.columnTotal, 'arrayColTotal']] as const)
+            ).map(([label, key]) => (
+              <label key={key} className="flex items-center gap-1.5">{label}
+                <input type="number" step={0.1} value={modifyOpts[key]}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                  className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            ))}
+            <button type="button" onClick={applyArrayOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'rotate' && (<>
+            <label className="flex items-center gap-1.5">{s.angleDeg}
+              <input type="number" step={5} value={modifyOpts.rotateAngle}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, rotateAngle: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.pivot}
+              <select value={modifyOpts.rotatePivot}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  rotatePivot: e.target.value as typeof o.rotatePivot }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="centroid">{s.modifyOptions.pivotCentroid}</option>
+                <option value="origin">{s.modifyOptions.pivotOrigin}</option>
+                <option value="custom">{s.modifyOptions.pivotCustom}</option>
+              </select></label>
+            {modifyOpts.rotatePivot === 'custom' && (<>
+              {(['rotatePivotX', 'rotatePivotY'] as const).map((key, i) => (
+                <label key={key} className="flex items-center gap-1.5">{i === 0 ? 'X' : 'Y'}
+                  <input type="number" step={0.1} value={modifyOpts[key]}
+                    onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                    className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+              ))}
+            </>)}
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={modifyOpts.rotateCopy}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, rotateCopy: e.target.checked }))} />
+              {s.modifyOptions.copyFirst}</label>
+            <button type="button" onClick={applyRotateOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'copy' && (<>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.count}
+              <input type="number" min={1} max={100} value={modifyOpts.copyCount}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, copyCount: Number(e.target.value) }))}
+                className="w-16 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            {([[s.modifyOptions.stepX, 'copyStepX'], [s.modifyOptions.stepY, 'copyStepY'],
+               [s.modifyOptions.stepZ, 'copyStepZ']] as const).map(([label, key]) => (
+              <label key={key} className="flex items-center gap-1.5">{label}
+                <input type="number" step={0.1} value={modifyOpts[key]}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                  className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            ))}
+            <span className="text-slate-500">{s.modifyOptions.multiple}</span>
+            <button type="button" onClick={applyCopyOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'offset' && (<>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.distance}
+              <input type="number" step={0.05} min={0} value={modifyOpts.offsetDistance}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, offsetDistance: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.side}
+              <select value={modifyOpts.offsetSide}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  offsetSide: e.target.value as typeof o.offsetSide }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="left">{s.modifyOptions.sideLeft}</option>
+                <option value="right">{s.modifyOptions.sideRight}</option>
+              </select></label>
+            <button type="button"
+              onClick={() => offsetSelected(
+                modifyOpts.offsetDistance * (modifyOpts.offsetSide === 'left' ? 1 : -1))}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'move' && (<>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.distance}
+              <input type="number" step={0.1} value={modifyOpts.moveDistance}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, moveDistance: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.direction}
+              <input type="number" step={15} value={modifyOpts.moveDirection}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, moveDirection: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <label className="flex items-center gap-1.5">{s.modifyOptions.stepZ}
+              <input type="number" step={0.1} value={modifyOpts.moveZ}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, moveZ: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <button type="button" onClick={applyMoveOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          <button type="button" aria-label={s.modifyOptions.close}
+            onClick={() => setModifyPanel(null)}
+            className="ms-auto rounded-full px-2 py-1 text-slate-500 hover:bg-slate-100">✕</button>
+        </div>
+      )}
 
       {/* Options bar (contextual) */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px] max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
@@ -2340,12 +2788,12 @@ export default function App(): JSX.Element {
                 } else if (toolFamily === 'door') {
                   const preset = DOOR_PRESETS.find((x) => x.key === key)!;
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
-                    kind: { family: 'door', width: preset.width, height: preset.height } });
+                    kind: { family: 'door', width: preset.width, height: preset.height, material_id: null } });
                 } else if (toolFamily === 'window') {
                   const preset = WINDOW_PRESETS.find((x) => x.key === key)!;
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
                     kind: { family: 'window', width: preset.width, height: preset.height,
-                      sill_height: preset.sill ?? 0.9 } });
+                      sill_height: preset.sill ?? 0.9, material_id: null } });
                 }
                 setTypeChoice((c) => ({ ...c, [toolFamily]: newTypeId }));
               }}
@@ -2516,9 +2964,24 @@ export default function App(): JSX.Element {
 
             {hasProject && activeView && viewMode === '3d' && (
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
-                <View3D state={state!} selectedId={selectedId}
-                  onSelect={(id) => setSelection(id ? [id] : [])}
-                  hint={tool === 'door' || tool === 'window' ? t.toolsList[tool].hint : t.view3dHint}
+                <View3D state={state!} selectedId={selectedId} selectedIds={selectedIds}
+                  editTool={tool} snapEnabled={snapGrid} snapEndpoint={snapEndpoint}
+                  onSelect={(id, additive) => {
+                    if (additive && id) {
+                      setSelection(selectedIds.includes(id)
+                        ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
+                    } else setSelection(id ? [id] : []);
+                  }}
+                  onEditMove={edit3dMove}
+                  onEditCopy={(ids, d) => {
+                    const count = Math.max(1, Math.floor(modifyOpts.copyCount));
+                    for (let i = 1; i <= count; i++)
+                      edit3dCopy(ids, { x: d.x * i, y: d.y * i, z: d.z * i });
+                  }}
+                  onEditRotate={edit3dRotate} onEditMirror={edit3dMirror}
+                  onEditScale={edit3dScale} onWallGrip={edit3dWallGrip}
+                  onTrimPick={edit3dTrim}
+                  hint={tool === 'door' || tool === 'window' ? t.toolsList[tool].hint : s.edit3dHint}
                   placementTool={tool === 'door' || tool === 'window' ? tool : null}
                   openingSize={(() => {
                     const type = (tool === 'door' || tool === 'window') ? chosenType(tool) : undefined;
@@ -2556,11 +3019,12 @@ export default function App(): JSX.Element {
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
                   meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay} animFrame={animFrame}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
-                  onMeshDrag={(id, delta) => {
+                  onMeshDrag={(id, delta, indices) => {
                     if (meshSelection && meshSelection.elementId === id) {
                       execute({ type: 'EditMesh', id, operation: {
                         operation: 'transform_sub_object',
-                        selection: { mode: meshSelection.mode, indices: meshSelection.indices },
+                        selection: { mode: meshSelection.mode,
+                          indices: indices ?? meshSelection.indices },
                         transform: { transform: 'translate', delta } } });
                     }
                   }} />

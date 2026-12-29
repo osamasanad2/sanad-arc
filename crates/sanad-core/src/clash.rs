@@ -245,11 +245,12 @@ pub fn element_solid(project: &Project, element: &Element) -> Option<Solid> {
                 _ => return None,
             };
             let (width, height, sill) = match type_kind {
-                Some(TypeKind::Door { width, height }) => (width.value(), height.value(), 0.0),
+                Some(TypeKind::Door { width, height, .. }) => (width.value(), height.value(), 0.0),
                 Some(TypeKind::Window {
                     width,
                     height,
                     sill_height,
+                    ..
                 }) => (width.value(), height.value(), sill_height.value()),
                 _ => return None,
             };

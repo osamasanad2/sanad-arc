@@ -126,6 +126,7 @@ fn setup() -> CommandHistory {
             TypeKind::Door {
                 width: q(1.0),
                 height: q(2.1),
+                material_id: None,
             },
         ),
         (
@@ -135,6 +136,7 @@ fn setup() -> CommandHistory {
                 width: q(1.2),
                 height: q(1.2),
                 sill_height: q(0.9),
+                material_id: None,
             },
         ),
     ];

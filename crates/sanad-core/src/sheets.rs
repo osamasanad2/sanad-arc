@@ -360,11 +360,14 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                     .and_then(|id| project.type_by_id(id))
                     .map(|t| &t.kind)
                 {
-                    Some(TypeKind::Door { width, height }) => (width.value(), height.value(), 0.0),
+                    Some(TypeKind::Door { width, height, .. }) => {
+                        (width.value(), height.value(), 0.0)
+                    }
                     Some(TypeKind::Window {
                         width,
                         height,
                         sill_height,
+                        ..
                     }) => (width.value(), height.value(), sill_height.value()),
                     _ => (0.0, 0.0, 0.0),
                 };

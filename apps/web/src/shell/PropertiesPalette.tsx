@@ -28,12 +28,12 @@ interface Props {
   scaleLabel: string;
 }
 
+// Owner: no gray frame — theme-matched subtle border only.
 const frame: React.CSSProperties = {
-  background: 'linear-gradient(160deg, var(--sa-surface) 0%, var(--sa-surface-2) 100%)',
+  background: 'var(--sa-surface)',
   border: '1px solid var(--sa-border)',
-  borderInlineStart: '3px solid var(--sa-accent)',
-  borderRadius: 20,
-  boxShadow: 'inset 0 1px 0 rgba(255,255,255,.35), var(--sa-shadow-lg)',
+  borderRadius: 16,
+  boxShadow: 'var(--sa-shadow-md)',
 };
 const card: React.CSSProperties = {
   background: 'var(--sa-surface)',
@@ -171,7 +171,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
   return (
     <aside className="m-2 flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
       <div className="sa-accent-gradient sticky top-0 z-10 px-4 pb-3 pt-3.5 shadow-md"
-        style={{ borderStartStartRadius: 17, borderStartEndRadius: 17 }}>
+        style={{ borderStartStartRadius: 15, borderStartEndRadius: 15 }}>
         <div className="text-[11px] font-bold uppercase tracking-[0.2em] opacity-80">
           {s.properties}
         </div>
@@ -227,6 +227,47 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                   ))}
                 </select>
                 <p className="mt-1.5 text-[11px] text-slate-400">{s.changeTypeHint}</p>
+                {type && (
+                  <>
+                    <button type="button" title={s.duplicateTypeHint}
+                      onClick={() => {
+                        const names = new Set((state?.types ?? []).map((ty) => ty.name));
+                        let name = `${type.name} copy`;
+                        for (let i = 2; names.has(name); i++) name = `${type.name} copy ${i}`;
+                        const newId = crypto.randomUUID();
+                        p.onExecute({ type: 'CreateType', id: newId, name,
+                          kind: type.kind, parameters: type.parameters ?? {} });
+                        p.onChangeType(selected.id, newId);
+                      }}
+                      className="sa-accent-bg mt-2 w-full rounded-lg px-3 py-2 text-[13px] font-semibold shadow">
+                      {s.duplicateType}
+                    </button>
+                    <p className="mt-1.5 text-[11px] text-slate-400">{s.duplicateTypeHint}</p>
+                    {'material_id' in type.kind && (
+                      <>
+                        <label className="mt-3 block">
+                          <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                            {s.materialPicker}
+                          </span>
+                          <select value={type.kind.material_id ?? ''}
+                            aria-label={s.materialPicker}
+                            onChange={(e) => p.onExecute({ type: 'SetTypeMaterial',
+                              type_id: type.id,
+                              material_id: e.target.value === '' ? null : e.target.value })}
+                            className="w-full rounded-xl border px-3 py-2 text-[13px] font-semibold shadow-sm focus:outline-none"
+                            style={{ borderColor: 'var(--sa-border)',
+                              background: 'var(--sa-surface)', color: 'var(--sa-text)' }}>
+                            <option value="">{s.noMaterial}</option>
+                            {(state?.materials ?? []).map((m) => (
+                              <option key={m.id} value={m.id}>{m.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <p className="mt-1.5 text-[11px] text-slate-400">{s.materialHint}</p>
+                      </>
+                    )}
+                  </>
+                )}
               </Group>
 
               {fields.length > 0 && (
@@ -273,7 +314,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
             ) : (
               <div className="grid grid-cols-2 gap-2">
                 {p.response.takeoff_totals.map((tot, i) => (
-                  <div key={i} className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 shadow-inner">
+                  <div key={i} className="rounded-xl px-2.5 py-2" style={{ border: '1px solid var(--sa-border)', background: 'var(--sa-surface-2)' }}>
                     <div className="truncate text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
                       {tot.type_id
                         ? (state.types.find((ty) => ty.id === tot.type_id)?.name ?? '')
