@@ -8,6 +8,7 @@
 // custom component type (studio_definition parameter); the Rust core
 // derives instance parts, so placement/quantities/IFC stay core-owned.
 import { useMemo, useRef, useState } from 'react';
+import { decodeSanad, downloadSanad, encodeSanad } from './sanadFormat';
 
 export type StudioShape = 'box' | 'cylinder' | 'sphere' | 'cone' | 'torus'
   | 'wedge' | 'wheel' | 'prism' | 'lathe';
@@ -313,6 +314,26 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
     };
     onSave(def, place);
   };
+  // SA-057: .sanadcomp component file export/import.
+  const compFileRef = useRef<HTMLInputElement>(null);
+  const exportComp = async () => {
+    if (!parts.length) { setMsg(L('Add at least one part.', 'أضف جزءًا واحدًا على الأقل.')); return; }
+    const bb = boundsOf(parts);
+    const def: CustomComponentDef = {
+      key: initial?.key ?? `custom:${slugify(name)}`, name: name.trim() || 'Component',
+      category, width: bb.width, depth: bb.depth, height: bb.height, parts,
+    };
+    downloadSanad('component', def.name, await encodeSanad('component', def));
+  };
+  const importComp = async (file: File) => {
+    const decoded = await decodeSanad<CustomComponentDef>(await file.text());
+    if (!decoded.ok || decoded.kind !== 'component' || !decoded.payload.parts?.length) {
+      setMsg(L('Invalid .sanadcomp file.', 'ملف .sanadcomp غير صالح.'));
+      return;
+    }
+    loadExample(decoded.payload);
+    setMsg(L('Component imported.', 'تم استيراد المكون.'));
+  };
   const loadExample = (def: CustomComponentDef) => {
     setName(def.name); setCategory(def.category); setParts(def.parts);
     setSelectedId(null); setSketch([]);
@@ -367,6 +388,12 @@ export default function ComponentStudio({ lang, initial, onSave, onClose }: {
         <button type="button" className={btn}
           onClick={() => { setParts([]); setSelectedId(null); setSketch([]); }}>
           {L('New blank', 'جديد فارغ')}</button>
+        <button type="button" className={btn} onClick={exportComp}>
+          {L('Export .sanadcomp', 'تصدير .sanadcomp')}</button>
+        <button type="button" className={btn} onClick={() => compFileRef.current?.click()}>
+          {L('Import .sanadcomp', 'استيراد .sanadcomp')}</button>
+        <input ref={compFileRef} type="file" accept=".sanadcomp,application/json" className="hidden"
+          onChange={(e) => { const f = e.target.files?.[0]; if (f) void importComp(f); e.target.value = ''; }} />
         <button type="button" className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white"
           onClick={() => save(false)}>{L('Save to library', 'حفظ في المكتبة')}</button>
         <button type="button" className="rounded-lg bg-cyan-600 px-3 py-1.5 font-semibold text-white"

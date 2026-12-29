@@ -17,6 +17,7 @@ import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
 import { loadTalk, phrases, speak } from './shell/talking';
+import { decodeSanad, downloadSanad, encodeSanad } from './shell/sanadFormat';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
   studioDefinitionJson, defFromStudioJson,
@@ -994,15 +995,11 @@ export default function App(): JSX.Element {
     }
   }, [response, s, t]);
 
-  const exportFile = useCallback(() => {
+  // SA-057: native .sanad project file (header/version/checksum).
+  const exportFile = useCallback(async () => {
     if (!response?.project_json || !state) return;
-    const pretty = JSON.stringify(JSON.parse(response.project_json), null, 2);
-    const url = URL.createObjectURL(new Blob([pretty], { type: 'application/json' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${state.name || 'sanad-project'}.sanad.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const text = await encodeSanad('project', JSON.parse(response.project_json));
+    downloadSanad('project', state.name || 'sanad-project', text);
   }, [response, state]);
 
   // SA-022: IFC4 Reference View export via the core contract op.
@@ -1020,11 +1017,13 @@ export default function App(): JSX.Element {
   const importFile = useCallback(
     async (file: File) => {
       try {
-        const parsed: unknown = JSON.parse(await file.text());
-        const project =
-          parsed && typeof parsed === 'object' && 'project' in parsed
-            ? (parsed as { project: unknown }).project
-            : parsed;
+        // SA-057: .sanad envelope (checksum verified) or legacy .sanad.json.
+        const decoded = await decodeSanad(await file.text());
+        if (!decoded.ok || (decoded.kind !== 'project' && decoded.kind !== 'legacy')) {
+          setHint(t.hintInvalidFile);
+          return;
+        }
+        const project = decoded.payload;
         const res = dispatch({ contract_version: 1, op: 'load_state', project });
         if (res?.status === 'ok') {
           setSelectedId(null);
@@ -2807,7 +2806,7 @@ export default function App(): JSX.Element {
   return (
     <div className={`${dark ? 'dark ' : ''}theme-${theme} flex h-[100dvh] flex-col overflow-hidden text-slate-900`}
       style={{ background: 'var(--sa-bg)' }} dir={rtl ? 'rtl' : 'ltr'}>
-      <input ref={fileInputRef} type="file" accept=".json,.sanad.json,application/json"
+      <input ref={fileInputRef} type="file" accept=".sanad,.sanad.json,.json,application/json"
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
