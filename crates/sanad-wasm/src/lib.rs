@@ -264,6 +264,13 @@ enum CommandDto {
         target_level: Uuid,
         copies: Vec<CopyToLevelDto>,
     },
+    // Additive within contract v1 (SA-056 smart Properties).
+    MoveElementToLevel {
+        id: Uuid,
+        target_level: Uuid,
+        #[serde(default)]
+        elevation_offset: Option<Quantity<Length>>,
+    },
     RotateElements {
         ids: Vec<Uuid>,
         pivot: Point2,
@@ -525,6 +532,15 @@ impl From<CommandDto> for Command {
                         new_id: ElementId::new(c.new_id),
                     })
                     .collect(),
+            },
+            CommandDto::MoveElementToLevel {
+                id,
+                target_level,
+                elevation_offset,
+            } => Command::MoveElementToLevel {
+                id: ElementId::new(id),
+                target_level: LevelId::new(target_level),
+                elevation_offset,
             },
             CommandDto::RotateElements { ids, pivot, angle } => Command::RotateElements {
                 ids: ids.into_iter().map(ElementId::new).collect(),

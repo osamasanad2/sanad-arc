@@ -109,7 +109,7 @@ const PROPOSAL_SCHEMA = [
   'CreateMaterial{id,name,category,density_kg_m3}, CreateType{id,name,kind,parameters},',
   'AddBimElement{id,name,kind,parameters}, SetParameter{element_id,key,value},',
   'DeleteElement{id}, UpdateElement{id,kind}, ChangeType{id,type_id},',
-  'CopyElement{source_id,new_id,offset:{x,y}},',
+  'CopyElement{source_id,new_id,offset:{x,y}}, MoveElementToLevel{id,target_level,elevation_offset?},',
   'AddDimension{id,a,b,offset,level}, DeleteDimension{id},',
   'UpdateLevel{id,name,elevation}, DeleteLevel{id}, UpdateGrid{id,name,axis}, DeleteGrid{id},',
   'AddRoomTag{id,room_id,position,level}, DeleteRoomTag{id}, UpdateRoomTag{id,position}.',
@@ -352,7 +352,7 @@ export interface AiProposal {
 const ALLOWED_COMMANDS = new Set([
   'RenameProject', 'RenameElement', 'RemoveElement', 'CreateLevel', 'CreateGrid',
   'CreateMaterial', 'UpdateMaterialAppearance', 'SetTypeMaterial', 'CreateType', 'AddBimElement', 'SetParameter', 'DeleteElement',
-  'UpdateElement', 'ChangeType', 'CopyElement', 'AddDimension', 'DeleteDimension',
+  'UpdateElement', 'ChangeType', 'CopyElement', 'MoveElementToLevel', 'AddDimension', 'DeleteDimension',
   'CreateMeshPrimitive', 'EditMesh', 'BakeFlow',
   'UpdateLevel', 'DeleteLevel', 'UpdateGrid', 'DeleteGrid', 'AddRoomTag', 'DeleteRoomTag', 'UpdateRoomTag',
 ]);
