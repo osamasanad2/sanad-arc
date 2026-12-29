@@ -16,6 +16,7 @@ import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
+import { loadTalk, phrases, speak } from './shell/talking';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
   studioDefinitionJson, defFromStudioJson,
@@ -494,6 +495,19 @@ export default function App(): JSX.Element {
   }, [response]);
 
   const state = response?.state;
+  // SA-053: speak new engineering warnings (Talking Sanad settings).
+  const spokenWarningsRef = useRef(0);
+  useEffect(() => {
+    const warnings = state?.warnings ?? [];
+    if (warnings.length > spokenWarningsRef.current && warnings.length > 0) {
+      const talk = loadTalk();
+      if (talk.speakWarnings && !talk.muted) {
+        speak(phrases(lang).warning(warnings.length, warnings[0].message), lang, talk);
+      }
+    }
+    spokenWarningsRef.current = warnings.length;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state?.warnings?.length]);
   const error =
     response && response.status !== 'ok' ? (response.message ?? response.status) : null;
 
@@ -4230,6 +4244,22 @@ export default function App(): JSX.Element {
       )}
       {voiceOpen && (
         <VoicePanel lang={lang} onAction={dispatchAction}
+          talkContext={{
+            projectName: state?.name ?? '',
+            elementCount: state?.elements.length ?? 0,
+            wallCount: state?.elements.filter((e) => e.kind.kind === 'wall').length ?? 0,
+            levelCount: state?.levels.length ?? 0,
+            warningCount: state?.warnings?.length ?? 0,
+            selectedName: selected?.name ?? null,
+            selectedKind: selected?.kind.kind ?? null,
+            quantities: Object.values((response?.takeoff_totals ?? []).reduce(
+              (acc, q) => {
+                const key = `${q.measure}|${q.unit}`;
+                acc[key] = acc[key] ?? { measure: q.measure, value: 0, unit: q.unit };
+                acc[key].value += q.value;
+                return acc;
+              }, {} as Record<string, { measure: string; value: number; unit: string }>)),
+          }}
           onClose={() => setVoiceOpen(false)} />
       )}
       {historyOpen && response && (
