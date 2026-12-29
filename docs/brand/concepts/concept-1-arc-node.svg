@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sanad Arc logo concept 1: Arc Node">
+  <title>Sanad Arc — Concept 1: Arc Node (recommended)</title>
+  <defs>
+    <linearGradient id="arc" x1="14" y1="54" x2="50" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0284C7"/>
+      <stop offset="0.55" stop-color="#0EA5E9"/>
+      <stop offset="1" stop-color="#2DD4BF"/>
+    </linearGradient>
+  </defs>
+  <!-- ground / grid baseline -->
+  <path d="M9 55.5h46" stroke="#94A3B8" stroke-width="3" stroke-linecap="round"/>
+  <!-- arch: the Arc, a structural span -->
+  <path d="M16 54V32a16 16 0 0 1 32 0v22" fill="none" stroke="url(#arc)" stroke-width="7.5" stroke-linecap="round"/>
+  <!-- S: Sanad, drawn as a continuous spine inside the arch -->
+  <path d="M39.5 27.2c-1.9-2.7-4.8-4.2-7.8-4.2-4.5 0-7.7 2.8-7.7 6.6 0 8.8 15.8 5 15.8 13 0 4-3.5 6.8-8.2 6.8-3.4 0-6.5-1.7-8.4-4.6" fill="none" stroke="#0B1F3A" stroke-width="5" stroke-linecap="round"/>
+  <!-- grid node on the arch: a BIM snap point / collaboration node -->
+  <circle cx="45.3" cy="20.7" r="4.6" fill="#F59E0B" stroke="#FFFFFF" stroke-width="2"/>
+</svg>

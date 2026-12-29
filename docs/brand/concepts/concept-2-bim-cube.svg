@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sanad Arc logo concept 2: BIM Cube">
+  <title>Sanad Arc — Concept 2: BIM Cube</title>
+  <!-- isometric cube: the 3D model -->
+  <polygon points="32,7 53,18.5 32,30 11,18.5" fill="#7DD3FC"/>
+  <polygon points="11,18.5 32,30 32,55 11,43.5" fill="#0284C7"/>
+  <polygon points="53,18.5 32,30 32,55 53,43.5" fill="#0B1F3A"/>
+  <!-- arch opening cut through the front vertex -->
+  <path d="M24.5 51V39a7.5 7.5 0 0 1 15 0v12" fill="none" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+  <!-- S node at the apex -->
+  <circle cx="32" cy="7" r="4" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.8"/>
+</svg>

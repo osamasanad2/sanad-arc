@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sanad Arc logo concept 3: Grid S">
+  <title>Sanad Arc — Concept 3: Grid S</title>
+  <!-- drafting grid -->
+  <g fill="#CBD5E1">
+    <circle cx="12" cy="12" r="1.6"/><circle cx="24" cy="12" r="1.6"/><circle cx="36" cy="12" r="1.6"/><circle cx="48" cy="12" r="1.6"/>
+    <circle cx="12" cy="24" r="1.6"/><circle cx="48" cy="24" r="1.6"/>
+    <circle cx="12" cy="36" r="1.6"/><circle cx="48" cy="36" r="1.6"/>
+    <circle cx="12" cy="48" r="1.6"/><circle cx="24" cy="48" r="1.6"/><circle cx="36" cy="48" r="1.6"/><circle cx="48" cy="48" r="1.6"/>
+  </g>
+  <!-- S built from orthogonal grid lines -->
+  <path d="M45 17H23v11h18v11H19" fill="none" stroke="#0B1F3A" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- arc sweeping under the S -->
+  <path d="M13 44a21 13 0 0 0 38 0" fill="none" stroke="#0EA5E9" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- nodes at the S joints -->
+  <circle cx="45" cy="17" r="4.2" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.8"/>
+  <circle cx="19" cy="39" r="4.2" fill="#2DD4BF" stroke="#FFFFFF" stroke-width="1.8"/>
+</svg>
