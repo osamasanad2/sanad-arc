@@ -1,10 +1,10 @@
 # Sanad Arc (سند آرك)
 
-Sanad Arc is a planned unified, AI-native engineering platform for the built environment. Its long-term goal is to connect design, engineering, coordination, collaboration, construction documentation, and asset lifecycle work through one project model.
+Sanad Arc is a **global, AI-supported BIM program of Revit class** — the owner's stated target is a product that competes with Revit, differentiated by being AI-native and manual-first. One parametric project model (levels, grids, walls, floors, columns, beams, hosted openings, types, parameters) serves architecture, structural/civil, electrical, mechanical/MEP, and infrastructure, connecting design, engineering calculation, coordination, collaboration, construction documentation, and asset lifecycle work. AI assists by proposing validated commands; it never replaces deterministic engineering or human approval.
 
-> **Development status:** M0 (foundation) and M1 (Rust core prototype) are complete; a static web shell preview is published via GitHub Pages. No production engineering functionality has been implemented.
+> **Development status:** M0, M1, and M2 (Command Bus + Undo/Redo) are complete. M3 (multi-jurisdiction calculations) and M4 (manual web editor) are in progress: the live Arabic RTL web UI runs the Rust core via WebAssembly (SA-013), and the calculation provenance registry returns `NotImplemented` for every unimplemented calculation. The current live page is a foundation proof, not the BIM product. No engineering calculation, BIM editor, persistence, or AI workflow is implemented yet.
 >
-> Preview (static shell only, not connected to the Rust core): https://osamasanad2.github.io/sanad-arc/
+> Live manual slice (in-memory only, not saved): https://osamasanad2.github.io/sanad-arc/
 
 ## Disciplines
 
@@ -33,14 +33,14 @@ These are project principles and goals, not claims that corresponding product ca
 
 | Area | Direction | Status |
 | --- | --- | --- |
-| Engineering core | Rust, unified project model, typed Command Bus, deterministic calculations | Prototype implemented (project model + command bus); deterministic calculations not yet implemented |
+| Engineering core | Rust, BIM project model, typed Command Bus, deterministic calculations | Project model, command bus, undo/redo, and calculation registry implemented; BIM model v1 (SA-015) and deterministic calculations not yet implemented |
 | Backend | Rust services where appropriate | Planned; not implemented |
-| Web application | React, TypeScript, Vite, Tailwind CSS | Static shell preview implemented and published (SA-003); engineering editor not implemented; not connected to the Rust core |
+| Web application | React, TypeScript, Vite, Tailwind CSS | Live manual slice implemented and published (SA-013): Arabic RTL UI on the Rust WASM core; 2D/3D BIM editor not yet implemented |
 | Desktop application | Tauri 2 wrapping the web application | Planned; not implemented |
 | AI service | Python and FastAPI behind a provider-independent adapter | Planned; not implemented; model integration requires verification |
 | Persistence | PostgreSQL; PostGIS is a candidate for spatial data | Planned; not implemented |
 | 3D visualization | Three.js | Planned; not implemented |
-| WebAssembly | Future Rust core deployment target | Future direction; not implemented |
+| WebAssembly | Rust core in the browser via `crates/sanad-wasm`, versioned JSON contract v1 (ADR-0006) | Implemented (SA-010 spike, SA-013 live slice); interim base64 packaging until CI builds the package |
 
 External CAD, geometry, and simulation engines remain subject to technical evaluation and must be integrated through explicit adapters. The marketing website is separate and deferred. Next.js is not part of the main engineering application direction.
 
@@ -56,9 +56,10 @@ SEVC is for engineering projects inside Sanad Arc. Git and GitHub manage Sanad A
 apps/
   ai-service/   Planned Python/FastAPI orchestration service
   desktop/      Planned Tauri 2 desktop application
-  web/          Static React/TypeScript/Vite/Tailwind shell preview (no engineering functionality)
+  web/          Live Arabic RTL manual UI (React/TypeScript/Vite/Tailwind) on the Rust WASM core
 crates/
-  sanad-core/   Rust project model and command bus prototype (calculation core not yet implemented)
+  sanad-core/   Rust project model, Command Bus, undo/redo, calculation registry (no calculation implemented)
+  sanad-wasm/   WASM wrapper exposing contract v1 to the web UI
   sanad-server/ Planned Rust backend services
 docs/
   adr/          Architecture Decision Records
@@ -67,7 +68,7 @@ docs/
   engineering/  Engineering reference guidance
 ```
 
-`apps/ai-service/` and `apps/desktop/` currently contain scaffold placeholders only; `apps/web/` contains the static shell preview described above.
+`apps/ai-service/` and `apps/desktop/` currently contain scaffold placeholders only; `apps/web/` contains the live manual slice described above.
 
 ## Documentation
 
@@ -84,4 +85,4 @@ docs/
 
 ## Current implementation status
 
-M0 and M1 are complete. The Rust engineering core prototype (`crates/sanad-core`) is implemented: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus (`CreateProject` and `AddElement` only) with validation-before-mutation and 39 unit tests. A static web shell preview (`apps/web`) is published via GitHub Pages; it does not connect to the core. No production engineering calculations, engineering editor, APIs, AI workflows, desktop features, or database integrations have been implemented.
+M0, M1, and M2 are complete; M3 and M4 are in progress. The Rust core (`crates/sanad-core`) implements the project model with stable UUIDs, SI units, a typed Command Bus with validation-before-mutation, undo/redo history, and the calculation provenance registry (jurisdiction/edition stamps, `NotImplemented` gate). The web UI (`apps/web`) is live on GitHub Pages, running the core via WebAssembly (`crates/sanad-wasm`, contract v1): create project, add elements, undo/redo, core validation errors, honestly labeled not-saved. 67 Rust tests pass. Not yet implemented: the BIM model and 2D/3D editor, any engineering calculation, persistence/backend, AI workflows, desktop packaging, and IFC exchange. The BIM product track is in [ROADMAP.md](ROADMAP.md); geometry/IFC strategy is proposed in [ADR-0007](docs/adr/0007-geometry-and-ifc-strategy.md).

@@ -1,6 +1,6 @@
 # Sanad Arc Architecture
 
-This document separates approved direction from proposed design and implementation. The Rust engineering core prototype (`crates/sanad-core`) exists: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation. A static web shell preview (`apps/web`) is implemented and published via GitHub Pages but is not connected to the core. Production engineering calculations, the engineering editor, and the remaining application components remain unimplemented.
+This document separates approved direction from proposed design and implementation. The Rust engineering core prototype (`crates/sanad-core`) exists: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation. The live manual web slice (`apps/web`, SA-013) runs the Rust core in the browser via WebAssembly (`crates/sanad-wasm`, contract v1, ADR-0006) and is published via GitHub Pages, in-memory only. The target product is a Revit-class, AI-supported BIM program; the BIM model/editor, production engineering calculations, and the remaining application components remain unimplemented.
 
 ## System boundaries
 
@@ -16,9 +16,10 @@ The diagram is a conceptual target, not an existing runtime topology.
 
 ## Monorepo responsibilities
 
-- `crates/sanad-core/` — prototype: unified project model, command validation/application, deterministic SI units; history, undo/redo, and deterministic calculations planned, not implemented.
+- `crates/sanad-core/` — project model, command validation/application, undo/redo history, deterministic SI units, calculation provenance registry with `NotImplemented` gate; BIM model v1 (SA-015) and deterministic calculations not yet implemented.
+- `crates/sanad-wasm/` — WASM wrapper exposing the versioned JSON command contract v1 to the web UI (ADR-0006).
 - `crates/sanad-server/` — planned backend services, authorization, tenant isolation, persistence, and collaboration.
-- `apps/web/` — static React/TypeScript/Vite/Tailwind shell preview implemented and published (SA-003); engineering editor planned, not implemented; no connection to the Rust command path yet.
+- `apps/web/` — live Arabic RTL manual UI (SA-013) on the Rust WASM core; 2D plan editor and Three.js 3D view planned, not implemented.
 - `apps/desktop/` — planned Tauri 2 packaging of the web experience.
 - `apps/ai-service/` — planned Python/FastAPI orchestration and provider adapters.
 - `docs/` — ADRs, engineering references, API guidance, and task records.
@@ -29,9 +30,9 @@ The marketing website is separate and deferred. The main engineering app uses Vi
 
 **Approved direction:** human UI actions and AI agent calls use the same typed command system, validated by Rust. The model is the shared project state across disciplines. Engineering elements use stable UUIDs and explicit, consistent internal SI units.
 
-**Implementation status:** the project model, stable UUIDs, SI units, and typed Command Bus with validation-before-mutation are implemented as a prototype in `crates/sanad-core` (see `README.md` and `ROADMAP.md`). History, undo/redo, and deterministic calculations remain planned.
+**Implementation status:** the project model, stable UUIDs, SI units, typed Command Bus with validation-before-mutation, and undo/redo history are implemented in `crates/sanad-core`; the calculation registry stamps jurisdiction/edition and returns `NotImplemented` for unimplemented calculations. Deterministic calculations remain gated per M3.
 
-**Future design work:** external/versioned API contracts, event/history representations, and command versioning. Internal serde serialization of the prototype model and commands exists; no external API contract is implemented or claimed.
+**Contract:** the versioned JSON command contract v1 (ADR-0006, Accepted) is implemented in `crates/sanad-wasm` and used by the live UI; the same contract serves the future backend, which will re-validate authoritatively.
 
 ## Calculation boundary and adapters
 
@@ -57,9 +58,15 @@ Exact storage, semantic merge algorithms, conflict policy, and data structures r
 
 Tauri 2 desktop packaging, Three.js visualization, and a future Rust WebAssembly target are planned directions. They must preserve the same project and command boundaries. No Tauri packaging or Three.js rendering capability is implemented.
 
+## BIM model and geometry
+
+**Target:** a Revit-class parametric BIM model — levels, grids, walls, floors, columns, beams, hosted openings, types, and parameters — owned by `sanad-core`, edited only through the Command Bus, with deterministic quantity take-off. SA-015 delivers model v1; the 2D plan editor and Three.js 3D view render core state and never bypass command validation.
+
+**Geometry strategy (ADR-0007, Proposed):** an own parametric prism kernel in Rust (extruded profiles, openings by decomposition) for the building-element subset; `i_overlay` polygon booleans in phase 2; an OCCT adapter only if a concrete need triggers it. No general B-rep kernel is adopted up front.
+
 ## Interoperability
 
-The goal is open exchange with engineering tools and formats. Supported formats, mappings, and candidate libraries require review and ADRs. No interoperability implementation is currently available.
+IFC is the first exchange format (ADR-0007, Proposed): own IFC4 Reference View STEP export subset in a future `crates/sanad-ifc`, then web-ifc (MPL-2.0) import mapping preserving GlobalIds with an unmapped-entity report; IfcOpenShell only server-side and LGPL-isolated if needed. No interoperability implementation is currently available.
 
 ## Decision and implementation labels
 
