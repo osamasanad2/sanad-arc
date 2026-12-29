@@ -37,7 +37,7 @@ impl Command {
                 if project.is_initialized() {
                     return ValidationResult::Invalid("project already initialized".into());
                 }
-                if name.is_empty() {
+                if name.trim().is_empty() {
                     return ValidationResult::Invalid("project name must not be empty".into());
                 }
                 ValidationResult::Ok

@@ -313,3 +313,18 @@ fn reusing_element_id_with_different_name_rejected_without_mutation() {
     assert_eq!(project.element_count(), 1);
     assert_eq!(project.elements()[0].name(), "alpha");
 }
+
+#[test]
+fn create_project_whitespace_name_rejected_without_mutation() {
+    let mut project = Project::empty();
+    let cmd = Command::CreateProject {
+        id: Uuid::from_u128(1),
+        name: "   ".into(),
+    };
+    let result = CommandBus::apply(&cmd, &mut project);
+    assert_eq!(
+        result,
+        ValidationResult::Invalid("project name must not be empty".into())
+    );
+    assert_eq!(project, Project::empty());
+}
