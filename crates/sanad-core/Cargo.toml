@@ -5,8 +5,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-uuid = { version = "1", features = ["v4", "serde"] }
+# No "v4" here: the core never generates UUIDs (commands carry explicit IDs),
+# and v4 pulls a randomness source that blocks wasm32-unknown-unknown.
+uuid = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
