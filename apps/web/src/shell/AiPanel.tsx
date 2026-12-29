@@ -6,13 +6,21 @@
 import { useState } from 'react';
 import {
   AI_PROVIDERS, loadAiConfig, localCheck, parseProposal, runAi, saveAiConfig,
-  type AiConfig, type AiMode, type AiProposal, type AiProviderId,
+  type AiConfig, type AiImage, type AiMode, type AiProposal, type AiProviderId,
 } from '../ai';
 import type { CoreResponse } from '../model';
 
 const STR = {
   en: {
-    title: 'AI Assistant', ask: 'Ask', propose: 'Propose', check: 'Check',
+    title: 'AI Assistant', ask: 'Ask', propose: 'Propose', check: 'Check', image: 'Image → BIM',
+    imagePh: 'What to trace, e.g. outer walls and doors of this plan…',
+    imagePick: 'Upload plan / photo', imageScale: 'Reference dimension (e.g. front wall = 12 m)',
+    imageLimits: 'Honest limits: the AI estimates coordinates from pixels — a starting trace for your review, ' +
+      'not a survey and not code-checked. Give a reference dimension for scale. Needs a vision provider ' +
+      '(Gemini with your key, or a local Ollama vision model such as qwen2.5vl/llava); Mock cannot see images. ' +
+      'The proposal still passes core dry-run and your explicit Accept before anything is applied.',
+    imageTooBig: 'Image is larger than 8 MB; resize it and try again.',
+    imageBadType: 'Choose a PNG, JPEG, WebP or GIF image.',
     askPh: 'Ask about this model…', proposePh: 'Describe a change, e.g. add a 5 m wall…',
     checkPh: 'Audit focus (optional)…', send: 'Send', settings: 'Provider settings',
     none: 'No provider (setup required)', mock: 'Mock — offline demo, not AI',
@@ -32,7 +40,15 @@ const STR = {
     close: 'Close', working: 'Working…', added: 'added', removed: 'removed', modified: 'modified',
   },
   ar: {
-    title: 'مساعد AI', ask: 'اسأل', propose: 'اقترح', check: 'افحص',
+    title: 'مساعد AI', ask: 'اسأل', propose: 'اقترح', check: 'افحص', image: 'صورة ← BIM',
+    imagePh: 'ما الذي يُتتبع، مثال: الجدران الخارجية والأبواب في هذا المخطط…',
+    imagePick: 'ارفع مخططًا / صورة', imageScale: 'بعد مرجعي (مثال: الجدار الأمامي = 12م)',
+    imageLimits: 'حدود صريحة: الذكاء الاصطناعي يقدّر الإحداثيات من البكسلات — تتبع أولي لمراجعتك، ' +
+      'ليس مسحًا ولا فحص كود. أعطِ بعدًا مرجعيًا للمقياس. يحتاج مزود رؤية ' +
+      '(Gemini بمفتاحك، أو نموذج رؤية محلي Ollama مثل qwen2.5vl/llava)؛ Mock لا يرى الصور. ' +
+      'المقترح يمر بمعاينة النواة وقبولك الصريح قبل تطبيق أي شيء.',
+    imageTooBig: 'الصورة أكبر من 8MB؛ صغّرها وحاول مجددًا.',
+    imageBadType: 'اختر صورة PNG أو JPEG أو WebP أو GIF.',
     askPh: 'اسأل عن هذا النموذج…', proposePh: 'صِف تغييرًا، مثال: أضف جدارًا 5م…',
     checkPh: 'تركيز الفحص (اختياري)…', send: 'إرسال', settings: 'إعدادات المزود',
     none: 'لا مزود (يلزم الإعداد)', mock: 'Mock — عرض تجريبي دون اتصال، ليس AI',
@@ -57,7 +73,7 @@ export default function AiPanel(props: {
   response: CoreResponse;
   lang: string;
   author: string;
-  initialMode: AiMode;
+  initialMode: AiMode | 'image';
   selectedId: string | null;
   activeLevelId: string | null;
   dispatch: (request: unknown) => CoreResponse | null;
@@ -65,7 +81,7 @@ export default function AiPanel(props: {
   onClose: () => void;
 }): JSX.Element {
   const t = props.lang === 'ar' ? STR.ar : STR.en;
-  const [mode, setMode] = useState<AiMode>(props.initialMode);
+  const [mode, setMode] = useState<AiMode | 'image'>(props.initialMode);
   const [config, setConfig] = useState<AiConfig>(() => loadAiConfig());
   const [prompt, setPrompt] = useState('');
   const [busy, setBusy] = useState(false);
@@ -74,6 +90,8 @@ export default function AiPanel(props: {
   const [proposal, setProposal] = useState<AiProposal | null>(null);
   const [preview, setPreview] = useState<CoreResponse['ai_preview']>(undefined);
   const [providerLabel, setProviderLabel] = useState('');
+  const [image, setImage] = useState<(AiImage & { previewUrl: string }) | null>(null);
+  const [imageScale, setImageScale] = useState('');
 
   const state = props.response.state;
   const context = {
@@ -85,11 +103,36 @@ export default function AiPanel(props: {
 
   const updateConfig = (next: AiConfig) => { setConfig(next); saveAiConfig(next); };
 
+  const pickImage = (file: File | undefined) => {
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
+      setError(t.imageBadType); return;
+    }
+    if (file.size > 8 * 1024 * 1024) { setError(t.imageTooBig); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? '');
+      const comma = dataUrl.indexOf(',');
+      if (comma < 0) return;
+      setError(null);
+      setImage({ mimeType: file.type, dataBase64: dataUrl.slice(comma + 1),
+        name: file.name, previewUrl: dataUrl });
+    };
+    reader.readAsDataURL(file);
+  };
+
   const send = async () => {
     setBusy(true); setError(null); setAnswer(null); setProposal(null); setPreview(undefined);
     try {
-      const text = await runAi({ mode, prompt, context }, config);
-      if (mode === 'propose') {
+      const effectivePrompt = mode === 'image'
+        ? `${prompt}${imageScale.trim() ? ` Reference dimension: ${imageScale.trim()}.` : ' No reference dimension given.'}`
+        : prompt;
+      const text = await runAi({
+        mode: mode === 'image' ? 'propose' : mode,
+        prompt: effectivePrompt, context,
+        ...(mode === 'image' && image ? { image } : {}),
+      }, config);
+      if (mode === 'propose' || mode === 'image') {
         const parsed = parseProposal(text);
         const res = props.dispatch({
           contract_version: 1, op: 'dry_run', commands: parsed.commands,
@@ -121,7 +164,7 @@ export default function AiPanel(props: {
     props.dispatch({
       contract_version: 1, op: 'sevc_commit',
       author: `AI (${providerLabel || config.provider}) proposed · approved by ${props.author || 'engineer'}`,
-      message: `AI proposal: ${proposal.summary}`,
+      message: `${mode === 'image' ? 'AI image-to-BIM proposal' : 'AI proposal'}: ${proposal.summary}`,
       timestamp_ms: Date.now(),
     });
     setProposal(null); setPreview(undefined);
@@ -136,7 +179,7 @@ export default function AiPanel(props: {
       <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
         <strong className="text-sm">{t.title}</strong>
         <div className="ms-2 flex rounded bg-slate-100 p-0.5 dark:bg-slate-800">
-          {(['ask', 'propose', 'check'] as AiMode[]).map((m) => (
+          {(['ask', 'propose', 'check', 'image'] as const).map((m) => (
             <button key={m} type="button" onClick={() => setMode(m)}
               className={`rounded px-2 py-0.5 text-xs ${mode === m
                 ? 'bg-sky-600 font-medium text-white' : 'text-slate-600 dark:text-slate-300'}`}>
@@ -197,10 +240,31 @@ export default function AiPanel(props: {
           </div>
         )}
 
+        {mode === 'image' && (
+          <div className="space-y-2">
+            <label className="block cursor-pointer rounded border border-dashed border-slate-400 px-3 py-2 text-center text-sm hover:bg-slate-50 dark:border-slate-600 dark:hover:bg-slate-800">
+              {image ? image.name : t.imagePick}
+              <input type="file" accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                onChange={(e) => pickImage(e.target.files?.[0])} />
+            </label>
+            {image && (
+              <img src={image.previewUrl} alt={image.name}
+                className="max-h-56 w-full rounded border border-slate-300 object-contain dark:border-slate-700" />
+            )}
+            <input value={imageScale} onChange={(e) => setImageScale(e.target.value)}
+              placeholder={t.imageScale} dir="auto" className={inputCls} />
+            <p className="rounded bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+              {t.imageLimits}
+            </p>
+          </div>
+        )}
+
         <textarea value={prompt} rows={3}
-          placeholder={mode === 'ask' ? t.askPh : mode === 'propose' ? t.proposePh : t.checkPh}
+          placeholder={mode === 'ask' ? t.askPh : mode === 'propose' ? t.proposePh
+            : mode === 'image' ? t.imagePh : t.checkPh}
           className={inputCls} onChange={(e) => setPrompt(e.target.value)} />
-        <button type="button" disabled={busy || (mode !== 'check' && !prompt.trim())}
+        <button type="button" disabled={busy || (mode === 'image' ? !image : mode !== 'check' && !prompt.trim())}
           onClick={() => void send()}
           className="rounded bg-sky-600 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
           {busy ? t.working : t.send}

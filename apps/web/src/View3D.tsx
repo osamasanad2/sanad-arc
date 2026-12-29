@@ -254,6 +254,8 @@ export default function View3D({
   onWallGrip,
   onTrimPick,
   onDoubleClickElement,
+  arRequest = null,
+  lang = 'en',
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -307,6 +309,9 @@ export default function View3D({
   onTrimPick?: (id: string | null, point: Point) => void;
   /** SA-044: double-click an element to rename it inline. */
   onDoubleClickElement?: (id: string, x: number, y: number) => void;
+  /** SA-052: ribbon/voice AR request (nonce). */
+  arRequest?: { nonce: number } | null;
+  lang?: string;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -329,6 +334,90 @@ export default function View3D({
   editRef.current = { selectedIds, editTool, snapEnabled, snapEndpoint,
     onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick };
   const [readout, setReadout] = useState<string | null>(null);
+  // SA-052 WebXR AR: immersive-ar where device/browser support it,
+  // honest fallback message otherwise (never a fake AR button).
+  const [arSupported, setArSupported] = useState<boolean | null>(null);
+  const [arMessage, setArMessage] = useState<string | null>(null);
+  const [arScale, setArScale] = useState(0.1);
+  const arScaleRef = useRef(0.1);
+  arScaleRef.current = arScale;
+  const arSessionRef = useRef<{ end(): Promise<void> } | null>(null);
+  const arText = lang === 'ar' ? {
+    ar: 'عرض AR', checking: 'جارٍ فحص AR…',
+    unsupported: 'AR غير متاح هنا: يحتاج WebXR immersive-ar (متصفح Chrome على أندرويد يدعم ARCore، واتصال HTTPS). ' +
+      'على هذا الجهاز استخدم Walk/Fly للتجول داخل النموذج.',
+    failed: 'تعذر بدء جلسة AR. تأكد من إذن الكاميرا وأن الجهاز يدعم ARCore، ثم حاول مجددًا.',
+    scale: 'مقياس AR', hint: 'وجّه الكاميرا نحو سطح مستوٍ؛ النموذج بمقياس مصغّر أمامك.',
+  } : {
+    ar: 'AR View', checking: 'Checking AR…',
+    unsupported: 'AR is not available here: it needs WebXR immersive-ar (Chrome on an ARCore Android device, over HTTPS). ' +
+      'On this device use Walk/Fly to move inside the model instead.',
+    failed: 'Could not start the AR session. Check camera permission and ARCore support, then try again.',
+    scale: 'AR scale', hint: 'Point the camera at a flat surface; the model appears scaled in front of you.',
+  };
+  useEffect(() => {
+    let cancelled = false;
+    const xr = (navigator as unknown as {
+      xr?: { isSessionSupported(mode: string): Promise<boolean> };
+    }).xr;
+    if (!xr || !window.isSecureContext) { setArSupported(false); return; }
+    xr.isSessionSupported('immersive-ar')
+      .then((ok) => { if (!cancelled) setArSupported(ok); })
+      .catch(() => { if (!cancelled) setArSupported(false); });
+    return () => { cancelled = true; };
+  }, []);
+  const startAr = async () => {
+    const renderer = rendererRef.current;
+    const xr = (navigator as unknown as {
+      xr?: { requestSession(mode: string, init?: unknown): Promise<{
+        addEventListener(type: string, fn: () => void): void;
+        end(): Promise<void>;
+      }> };
+    }).xr;
+    if (!renderer || !xr || arSupported !== true) {
+      setArMessage(arText.unsupported);
+      return;
+    }
+    try {
+      const session = await xr.requestSession('immersive-ar', {
+        optionalFeatures: ['local-floor', 'hit-test', 'dom-overlay'],
+      });
+      arSessionRef.current = session;
+      const model = modelRef.current;
+      const sky = skyMeshRef.current;
+      const plinth = plinthRef.current;
+      if (sky) sky.visible = false;
+      if (plinth) plinth.visible = false;
+      if (model) {
+        const box3 = new THREE.Box3().setFromObject(model);
+        const center = box3.isEmpty() ? new THREE.Vector3()
+          : box3.getCenter(new THREE.Vector3());
+        const k = arScaleRef.current;
+        model.scale.setScalar(k);
+        model.position.set(-center.x * k, -box3.min.y * k, -1.6 - center.z * k);
+      }
+      session.addEventListener('end', () => {
+        arSessionRef.current = null;
+        if (sky) sky.visible = true;
+        if (plinth) plinth.visible = true;
+        if (model) { model.scale.setScalar(1); model.position.set(0, 0, 0); }
+        setArMessage(null);
+      });
+      renderer.xr.setReferenceSpaceType('local-floor');
+      await renderer.xr.setSession(session as never);
+      setArMessage(arText.hint);
+    } catch {
+      setArMessage(arText.failed);
+    }
+  };
+  const startArRef = useRef(startAr);
+  startArRef.current = startAr;
+  const arReqRef = useRef(0);
+  useEffect(() => {
+    if (!arRequest || arRequest.nonce === arReqRef.current) return;
+    arReqRef.current = arRequest.nonce;
+    void startArRef.current();
+  }, [arRequest]);
   const readoutRef = useRef(setReadout);
   readoutRef.current = setReadout;
   const orientationRef = useRef(onOrientation);
@@ -439,6 +528,7 @@ export default function View3D({
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
+    renderer.xr.enabled = true; // SA-052 WebXR AR
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -565,9 +655,7 @@ export default function View3D({
         (cameraRef.current ?? camera).position.set(10, 9, 12);
       }
     };
-    let frame = 0;
     const animate = () => {
-      frame = requestAnimationFrame(animate);
       const now = performance.now();
       const dt = Math.min(0.05, (now - (camRef.current.lastTime || now)) / 1000);
       camRef.current.lastTime = now;
@@ -633,7 +721,8 @@ export default function View3D({
       }
       renderer.render(scene, activeCam);
     };
-    animate();
+    // setAnimationLoop (not rAF) so WebXR sessions drive frames.
+    renderer.setAnimationLoop(animate);
 
     // Click (not drag) raycast -> selection sync with the 2D/properties UI.
     // SA-032: door/window placement on wall faces + drag openings along
@@ -1187,7 +1276,7 @@ export default function View3D({
     renderer.domElement.addEventListener('dblclick', onDblClick);
 
     return () => {
-      cancelAnimationFrame(frame);
+      renderer.setAnimationLoop(null);
       observer.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
       renderer.domElement.removeEventListener('pointerup', onUp);
@@ -1616,6 +1705,15 @@ export default function View3D({
         <div className="pointer-events-none absolute bottom-16 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full border border-amber-300/50 bg-[#1c1206]/85 px-3.5 py-1.5 font-mono text-[12px] font-semibold text-amber-100 shadow-xl backdrop-blur"
           dir="ltr" role="status">{readout}</div>
       )}
+      {arMessage && (
+        <div className="absolute bottom-16 left-1/2 z-10 w-[min(520px,92%)] -translate-x-1/2 rounded-xl border border-emerald-300/40 bg-[#04150c]/90 px-3.5 py-2 text-center text-[12px] text-emerald-50 shadow-xl backdrop-blur"
+          role="status">
+          {arMessage}
+          <button type="button" aria-label="Close"
+            className="ms-2 rounded px-1 hover:bg-white/15"
+            onClick={() => setArMessage(null)}>✕</button>
+        </div>
+      )}
       {analysisOverlay && (
         <div className="pointer-events-none absolute bottom-3 right-3 z-10 rounded-xl border border-cyan-300/30 bg-[#061423]/85 px-3 py-2 text-[11px] text-cyan-50 shadow-xl backdrop-blur">
           <div className="font-bold">
@@ -1649,6 +1747,22 @@ export default function View3D({
           <input type="range" min={0.4} max={3} step={0.1} value={eyeHeight}
             onChange={(e) => setEyeHeight(Number(e.target.value))} className="w-14" />
           {eyeHeight.toFixed(1)} m</label>
+        <button type="button" onClick={() => void startAr()}
+          title={arSupported ? arText.hint : arText.unsupported}
+          className={`rounded-full px-2.5 py-1 font-semibold ${arSupported
+            ? 'bg-emerald-500 text-white hover:bg-emerald-400'
+            : 'bg-white/10 hover:bg-white/20'}`}>
+          {arSupported === null ? arText.checking : `◈ ${arText.ar}`}
+        </button>
+        <label className="flex items-center gap-1">{arText.scale}
+          <select value={arScale} onChange={(e) => setArScale(Number(e.target.value))}
+            className="rounded bg-white/10 px-1 py-0.5" dir="ltr">
+            <option value={0.02}>1:50</option>
+            <option value={0.05}>1:20</option>
+            <option value={0.1}>1:10</option>
+            <option value={0.5}>1:2</option>
+            <option value={1}>1:1</option>
+          </select></label>
         <button type="button" className="rounded-full bg-white/10 px-2.5 py-1 font-semibold hover:bg-white/20"
           onClick={saveView}>Save view</button>
         {savedViews.map((v) => (

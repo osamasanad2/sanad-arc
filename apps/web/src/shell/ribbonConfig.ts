@@ -77,7 +77,7 @@ export const RIBBON: RibbonTab[] = [
     ] },
     { id: 'camera', tools: [
       live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
-      live('cameraFly', 'view3d', 'camera:fly'),
+      live('cameraFly', 'view3d', 'camera:fly'), live('arTool', 'ar', 'ar:open', 'AR'),
     ] },
     { id: 'render', tools: [
       live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
@@ -223,7 +223,10 @@ export const RIBBON: RibbonTab[] = [
   ] },
   { id: 'ai', panels: [
     { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
-      live('aiPropose', 'ai', 'ai:propose')] },
+      live('aiPropose', 'ai', 'ai:propose'),
+      live('voiceTool', 'mic', 'voice:open', 'VOICE'),
+      live('imageBimTool', 'image', 'ai:image', 'IMG2BIM'),
+      live('arTool', 'ar', 'ar:open', 'AR')] },
     { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
       live('modelAudit', 'check', 'ai:check')] },
   ] },

@@ -100,6 +100,9 @@ const P: Record<string, ReactNode> = {
   meshCylinder: <path d="M6 5a6 2.5 0 0 1 12 0a6 2.5 0 0 1-12 0 M6 5v14a6 2.5 0 0 0 12 0V5 M6 12a6 2.5 0 0 0 12 0" />,
   play: <path d="M7 4l13 8-13 8z" />,
   film: <path d="M4 4h16v16H4z M4 9h16 M4 15h16 M9 4v16 M15 4v16" />,
+  mic: <path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z M5 11a7 7 0 0 0 14 0 M12 18v3 M8 21h8" />,
+  image: <path d="M4 5h16v14H4z M4 16l5-5 3 3 3-4 5 6 M9 9h.01" />,
+  ar: <path d="M7 3h7l4 4v14H7z M14 3v4h4 M10 17l3-6 3 6 M11.2 14.5h3.6" transform="translate(-2 0)" />,
   generic: <rect x="5" y="5" width="14" height="14" rx="2" />,
 };
 

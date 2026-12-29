@@ -47,10 +47,20 @@ export interface AiContext {
   activeLevelId: string | null;
 }
 
+export interface AiImage {
+  mimeType: string;
+  /** Base64 payload without the data: prefix. */
+  dataBase64: string;
+  name: string;
+}
+
 export interface AiRequest {
   mode: AiMode;
   prompt: string;
   context: AiContext;
+  /** SA-052 image-to-BIM: plan/photo the proposal is traced from.
+   * Only vision-capable providers can use it; mock/none refuse. */
+  image?: AiImage;
 }
 
 /** Provider-independent adapter: returns raw model text only. */
@@ -111,9 +121,25 @@ const PROPOSAL_SCHEMA = [
   'it is never engineering approval.',
 ].join('\n');
 
+const IMAGE_SCHEMA = [
+  'The user attached an image (floor plan, sketch, or building photo).',
+  'Trace only what is clearly visible: walls, doors, windows, columns, rooms.',
+  'Scale from the reference dimension in the request; if none is given, state',
+  'the assumed scale in the summary. Coordinates are estimates for human',
+  'review — never present them as surveyed or code-checked. If the image is',
+  'not a plan/photo of a building, return one RenameProject command keeping',
+  'the current name and explain in the summary why nothing was traced.',
+].join('\n');
+
 export function buildPrompt(request: AiRequest): { system: string; user: string } {
   const ctx = contextSummary(request.context);
   if (request.mode === 'propose') {
+    if (request.image) {
+      return {
+        system: `${SYSTEM}\n${PROPOSAL_SCHEMA}\n${IMAGE_SCHEMA}`,
+        user: `Model context:\n${ctx}\n\nImage-to-BIM request: ${request.prompt}`,
+      };
+    }
     return {
       system: `${SYSTEM}\n${PROPOSAL_SCHEMA}`,
       user: `Model context:\n${ctx}\n\nRequested change: ${request.prompt}`,
@@ -140,6 +166,12 @@ const mockProvider: AiProvider = {
   id: 'mock',
   label: 'Mock (offline demo, not AI)',
   async complete(request) {
+    if (request.image) {
+      throw new AiNotConfiguredError(
+        'Mock is an offline demo and cannot see images. Image-to-BIM needs a ' +
+        'vision provider: Gemini with your own key, or a local Ollama vision ' +
+        'model (e.g. qwen2.5vl / llava). Nothing was traced or invented.');
+    }
     const s = request.context.state;
     if (request.mode === 'propose') {
       const wallType = s.types.find((t) => t.kind.family === 'wall');
@@ -192,7 +224,12 @@ const geminiProvider: AiProvider = {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.geminiKey.trim() },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
+          contents: [{ role: 'user', parts: [
+            ...(request.image ? [{ inlineData: {
+              mimeType: request.image.mimeType, data: request.image.dataBase64,
+            } }] : []),
+            { text: user },
+          ] }],
           generationConfig: request.mode === 'propose'
             ? { responseMimeType: 'application/json', temperature: 0.2 }
             : { temperature: 0.2 },
@@ -227,7 +264,8 @@ const ollamaProvider: AiProvider = {
           ...(request.mode === 'propose' ? { format: 'json' } : {}),
           messages: [
             { role: 'system', content: system },
-            { role: 'user', content: user },
+            { role: 'user', content: user,
+              ...(request.image ? { images: [request.image.dataBase64] } : {}) },
           ],
         }),
       });
