@@ -335,6 +335,10 @@ export default function App(): JSX.Element {
   // First click of rectangle/circle; clicks collected for arc.
   const [sketchAnchor, setSketchAnchor] = useState<Point | null>(null);
   const [arcClicks, setArcClicks] = useState<Point[]>([]);
+  // SA-067 exact dimensions typed in Properties before the first
+  // click (preset) — applied on that click; while drawing, editing
+  // a live dimension creates the shape at the exact size.
+  const [pendingExact, setPendingExact] = useState<Record<string, number>>({});
   const [roofSlopeDeg, setRoofSlopeDeg] = useState(30);
   const [definesSlope, setDefinesSlope] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -782,6 +786,155 @@ export default function App(): JSX.Element {
     const types = (state?.types ?? []).filter((ty) => ty.kind.family === family);
     return types.find((ty) => ty.id === typeChoice[family]) ?? types[0];
   }, [state?.types, typeChoice]);
+
+
+  // SA-067 live dimensions in Properties while drawing (owner:
+  // rectangle shows length x width, line shows length, circle
+  // radius — editable exact values, like Revit/AutoCAD).
+  const addWallSegment = useCallback((start: Point, end: Point): boolean => {
+    const wallType = chosenType('wall');
+    if (!wallType || !defaults || dist(start, end) < 0.01) return false;
+    const res = execute({
+      type: 'AddBimElement', id: crypto.randomUUID(),
+      name: `Wall ${walls.length + 1}`,
+      kind: { kind: 'wall', type_id: wallType.id, start, end,
+        base_level: baseLevelId ?? defaults.l0!.id,
+        top_level: topLevelId ?? defaults.l1!.id, unconnected_height: null },
+    });
+    return res?.status === 'ok';
+  }, [chosenType, defaults, execute, walls.length, baseLevelId, topLevelId]);
+  const applySketchPoints = useCallback((pts: Point[]) => {
+    if (tool === 'wall') {
+      let made = 0;
+      for (const [a, b] of ringSegments(pts)) if (addWallSegment(a, b)) made++;
+      setHint(made ? (lang === 'ar' ? `أُنشئ ${made} جدارًا بالمقاس الدقيق ✓`
+        : `${made} walls created at exact size ✓`)
+        : (lang === 'ar' ? 'تعذّر الإنشاء' : 'Could not create.'));
+    } else {
+      setFloorPoints(pts);
+      setHint(lang === 'ar' ? 'الحدود بالمقاس الدقيق جاهزة — Enter / Finish'
+        : 'Exact-size boundary ready — Enter / Finish to create.');
+    }
+    setSketchAnchor(null);
+    setPendingExact({});
+  }, [tool, addWallSegment, lang]);
+  // Create from preset exact dims typed before the first click.
+  const exactShapeFrom = useCallback((anchor: Point): boolean => {
+    const d = pendingExact;
+    if (sketchMode === 'rectangle' && d.length > 0 && d.width > 0) {
+      applySketchPoints(rectanglePoints(anchor,
+        { x: anchor.x + d.length, y: anchor.y + d.width }));
+      return true;
+    }
+    if (sketchMode === 'circle' && d.radius > 0) {
+      applySketchPoints(circlePoints(anchor, { x: anchor.x + d.radius, y: anchor.y },
+        tool === 'wall' ? CIRCLE_WALL_SEGMENTS : 48));
+      return true;
+    }
+    if ((sketchMode === 'line' || sketchMode === 'polyline') && d.length > 0) {
+      const ang = ((d.angle ?? 0) * Math.PI) / 180;
+      const end = { x: anchor.x + d.length * Math.cos(ang),
+        y: anchor.y + d.length * Math.sin(ang) };
+      if (tool === 'wall') { if (addWallSegment(anchor, end)) setWallStart(end); }
+      else setFloorPoints((pts) => [...pts, anchor, end]);
+      setPendingExact({});
+      return true;
+    }
+    return false;
+  }, [pendingExact, sketchMode, applySketchPoints, tool, addWallSegment]);
+  const commitLiveDim = useCallback((key: string, value: number) => {
+    if (!Number.isFinite(value) || (key !== 'angle' && value <= 0)) return;
+    const anchor = sketchAnchor ?? wallStart
+      ?? floorPoints[floorPoints.length - 1] ?? arcClicks[0] ?? null;
+    if (!anchor) {
+      setPendingExact((d) => ({ ...d, [key]: value }));
+      setHint(lang === 'ar'
+        ? 'مقاس دقيق محفوظ — انقر نقطة البداية ليُنشأ به'
+        : 'Exact size saved — click the start point to create with it.');
+      return;
+    }
+    const cur = cursor ?? anchor;
+    if (sketchMode === 'rectangle') {
+      const len = key === 'length' ? value : Math.abs(cur.x - anchor.x);
+      const wid = key === 'width' ? value : Math.abs(cur.y - anchor.y);
+      if (len < 0.01 || wid < 0.01) return;
+      const sx = Math.sign(cur.x - anchor.x) || 1;
+      const sy = Math.sign(cur.y - anchor.y) || 1;
+      applySketchPoints(rectanglePoints(anchor,
+        { x: anchor.x + sx * len, y: anchor.y + sy * wid }));
+    } else if (sketchMode === 'circle') {
+      const r = key === 'radius' ? value
+        : key === 'diameter' ? value / 2 : dist(anchor, cur);
+      if (r < 0.01) return;
+      applySketchPoints(circlePoints(anchor, { x: anchor.x + r, y: anchor.y },
+        tool === 'wall' ? CIRCLE_WALL_SEGMENTS : 48));
+    } else if (sketchMode === 'line' || sketchMode === 'polyline') {
+      const len = key === 'length' ? value : dist(anchor, cur);
+      const ang = key === 'angle' ? (value * Math.PI) / 180
+        : Math.atan2(cur.y - anchor.y, cur.x - anchor.x);
+      if (len < 0.01) return;
+      const end = { x: anchor.x + len * Math.cos(ang),
+        y: anchor.y + len * Math.sin(ang) };
+      if (tool === 'wall') { if (addWallSegment(anchor, end)) setWallStart(end); }
+      else setFloorPoints((pts) => [...pts, end]);
+      setPendingExact({});
+    }
+  }, [sketchAnchor, wallStart, floorPoints, arcClicks, cursor, sketchMode,
+    applySketchPoints, tool, addWallSegment, lang]);
+  const liveDims = (() => {
+    if (!['wall', 'floor', 'roof', 'ceiling'].includes(tool)
+      || sketchMode === 'pickWalls') return null;
+    const ar = lang === 'ar';
+    const anchor = sketchAnchor ?? wallStart
+      ?? floorPoints[floorPoints.length - 1] ?? arcClicks[0] ?? null;
+    const cur = anchor && cursor ? cursor : null;
+    const modeLabel = ar ? SKETCH_MODE_LABELS[sketchMode].ar
+      : SKETCH_MODE_LABELS[sketchMode].en;
+    const title = ar ? `أبعاد حية — ${modeLabel}` : `Live dimensions — ${modeLabel}`;
+    const hint = anchor
+      ? (ar ? 'تتحدث مع الحركة؛ عدّل أي قيمة واضغط Enter للإنشاء بالمقاس الدقيق'
+        : 'Updates as you move; edit a value + Enter to create at exact size.')
+      : (ar ? 'اكتب المقاس الدقيق ثم انقر نقطة البداية، أو انقر وحرّك لترى الأبعاد حية'
+        : 'Type an exact size then click the start point, or click and move to see live dimensions.');
+    const F = (key: string, label: string, metres: number, editable = true) =>
+      ({ key, label, metres, editable });
+    if (sketchMode === 'rectangle') {
+      const len = cur && anchor ? Math.abs(cur.x - anchor.x) : (pendingExact.length ?? 0);
+      const wid = cur && anchor ? Math.abs(cur.y - anchor.y) : (pendingExact.width ?? 0);
+      return { title, hint, fields: [
+        F('length', ar ? 'الطول' : 'Length', len),
+        F('width', ar ? 'العرض' : 'Width', wid),
+        F('area', ar ? 'المساحة م²' : 'Area m²', len * wid, false),
+        F('perimeter', ar ? 'المحيط' : 'Perimeter', 2 * (len + wid), false),
+      ] };
+    }
+    if (sketchMode === 'circle') {
+      const r = cur && anchor ? dist(anchor, cur) : (pendingExact.radius ?? 0);
+      return { title, hint, fields: [
+        F('radius', ar ? 'نصف القطر' : 'Radius', r),
+        F('diameter', ar ? 'القطر' : 'Diameter', 2 * r),
+        F('circumference', ar ? 'المحيط' : 'Circumference', 2 * Math.PI * r, false),
+      ] };
+    }
+    if (sketchMode === 'arc') {
+      const chord = arcClicks.length >= 2 ? dist(arcClicks[0], arcClicks[1])
+        : cur && anchor ? dist(anchor, cur) : 0;
+      return { title, hint, fields: [
+        F('chord', ar ? 'طول الوتر' : 'Chord length', chord, false),
+      ] };
+    }
+    const len = cur && anchor ? dist(anchor, cur) : (pendingExact.length ?? 0);
+    const ang = cur && anchor
+      ? (Math.atan2(cur.y - anchor.y, cur.x - anchor.x) * 180) / Math.PI
+      : (pendingExact.angle ?? 0);
+    return { title, hint, fields: [
+      F('length', ar ? 'الطول / المسافة' : 'Length / distance', len),
+      { key: 'angle', label: ar ? 'الزاوية °' : 'Angle °',
+        raw: Math.round(ang * 10) / 10, editable: true },
+      F('dx', 'Δx', cur && anchor ? Math.abs(cur.x - anchor.x) : 0, false),
+      F('dy', 'Δy', cur && anchor ? Math.abs(cur.y - anchor.y) : 0, false),
+    ] };
+  })();
 
   const toScreen = useCallback(
     (p: Point) => ({ x: view.ox + p.x * view.scale, y: view.oy - p.y * view.scale }),
@@ -1608,6 +1761,7 @@ export default function App(): JSX.Element {
     setSketchAnchor(null);
     setArcClicks([]);
     setWallStart(null);
+    setPendingExact({});
     setHint(lang === 'ar'
       ? `وضع الرسم: ${SKETCH_MODE_LABELS[m].ar}`
       : `Sketch mode: ${SKETCH_MODE_LABELS[m].en}`);
@@ -2527,7 +2681,9 @@ export default function App(): JSX.Element {
       }
       if (sketchMode === 'rectangle' || sketchMode === 'circle') {
         if (!sketchAnchor) {
+          if (exactShapeFrom(p)) return;
           setSketchAnchor(p);
+          setPropsOpen(true);
           setHint(sketchMode === 'rectangle'
             ? (ar ? 'مستطيل: انقر الركن المقابل' : 'Rectangle: click the opposite corner.')
             : (ar ? 'دائرة: انقر نقطة على المحيط (جدران مقسّمة)'
@@ -2576,7 +2732,10 @@ export default function App(): JSX.Element {
       }
       // Line / Polyline: chained segments; Polyline clicking back
       // near the chain start closes the loop and stops.
-      if (!wallStart) { setWallStart(p); return; }
+      if (!wallStart) {
+        if (exactShapeFrom(p)) return;
+        setWallStart(p); setPropsOpen(true); return;
+      }
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(), name: `Wall ${walls.length + 1}`,
         kind: { kind: 'wall', type_id: wallType.id, start: wallStart, end: p,
@@ -2627,7 +2786,9 @@ export default function App(): JSX.Element {
       const ar = lang === 'ar';
       if (sketchMode === 'rectangle' || sketchMode === 'circle') {
         if (!sketchAnchor) {
+          if (exactShapeFrom(p)) return;
           setSketchAnchor(p);
+          setPropsOpen(true);
           setHint(sketchMode === 'rectangle'
             ? (ar ? 'مستطيل: انقر الركن المقابل' : 'Rectangle: click the opposite corner.')
             : (ar ? 'دائرة: انقر نقطة على المحيط (حدود مقسّمة)'
@@ -4672,6 +4833,7 @@ export default function App(): JSX.Element {
           onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
           onRenameProject={(name) => execute({ type: 'RenameProject', name })}
           onAddMaterial={() => setMaterialsOpen(true)}
+          liveDims={liveDims} onLiveDim={commitLiveDim}
           activeViewName={activeView ? viewName(activeView) : s.none}
           scaleLabel={scalePreset.label} />
         </div>

@@ -11,6 +11,11 @@ import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 import { displayUnitLabel, displayValue, parseDisplay, uQuantity } from '../units';
 
+export interface LiveDimField {
+  key: string; label: string; metres?: number; raw?: number; editable: boolean;
+}
+export interface LiveDims { title: string; hint: string; fields: LiveDimField[]; }
+
 interface Props {
   s: ShellStrings;
   t: Strings;
@@ -26,6 +31,9 @@ interface Props {
   onRenameProject: (name: string) => void;
   /** SA-044: open the materials catalog to add/choose/create. */
   onAddMaterial: () => void;
+  /** SA-067 live sketch dimensions while drawing. */
+  liveDims: LiveDims | null;
+  onLiveDim: (key: string, value: number) => void;
   activeViewName: string;
   scaleLabel: string;
 }
@@ -337,6 +345,25 @@ export default function PropertiesPalette(p: Props): JSX.Element {
             </form>
             <dl className="mt-1"><Row k={s.discipline} v={s.allDisciplines} /></dl>
           </Group>
+
+          {p.liveDims && (
+            <Group title={p.liveDims.title}>
+              <div className="grid grid-cols-2 gap-2.5">
+                {p.liveDims.fields.map((f) => f.editable ? (
+                  <NumField key={f.key} label={f.label} metres={f.metres} raw={f.raw}
+                    onCommit={(v) => p.onLiveDim(f.key, v)} />
+                ) : (
+                  <div key={f.key}>
+                    <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">{f.label}</span>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[13px] font-semibold" dir="ltr">
+                      {f.raw !== undefined ? f.raw.toFixed(1) : (f.metres ?? 0).toFixed(3)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-2 text-[11px] text-slate-400">{p.liveDims.hint}</p>
+            </Group>
+          )}
 
           {selected && p.infoRows ? (
             <>
