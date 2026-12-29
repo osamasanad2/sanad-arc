@@ -12,7 +12,15 @@ import { NO_PROJECT_ACTIONS, RIBBON } from './ribbonConfig';
 
 export type DialogKind =
   | 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | 'newProject'
-  | 'editLevel' | 'editGrid' | 'units' | 'theme' | 'render' | null;
+  | 'editLevel' | 'editGrid' | 'units' | 'theme' | 'render'
+  | 'copyFloor' | 'rotate' | 'array' | 'offset' | null;
+
+export interface CopyFloorRequest {
+  sourceLevelId: string;
+  targetLevelId: string;
+  scope: 'all' | 'selected';
+  repeat: number;
+}
 
 function Modal({ title, closeLabel, onClose, children }: {
   title: string; closeLabel: string; onClose: () => void; children: React.ReactNode;
@@ -65,9 +73,17 @@ export interface DialogsProps {
   onRender?: (cfg: RenderSettings) => void;
   onRenderNow?: () => void;
   rtl?: boolean;
+  /** SA-032 copy floor + Modify dialogs. */
+  selectedCount?: number;
+  activeLevelId?: string | null;
+  onCopyFloor?: (req: CopyFloorRequest) => { status: string } | null;
+  onRotate?: (angleDeg: number) => { status: string } | null;
+  onArray?: (rows: number, columns: number, rowSpacing: number, columnSpacing: number) =>
+    { status: string } | null;
+  onOffset?: (distance: number) => { status: string } | null;
 }
 
-export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, hasProject, editLevel, editGrid, levels, units, onUnits, theme, onTheme, render, onRender, onRenderNow, rtl }: DialogsProps): JSX.Element | null {
+export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, hasProject, editLevel, editGrid, levels, units, onUnits, theme, onTheme, render, onRender, onRenderNow, rtl, selectedCount, activeLevelId, onCopyFloor, onRotate, onArray, onOffset }: DialogsProps): JSX.Element | null {
   const [family, setFamily] = useState<Family>('wall');
   const [attempted, setAttempted] = useState(false);
   if (!kind) return null;
@@ -121,6 +137,133 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, 
             <button type="submit"
               className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.create}</button>
           </div>
+        </form>
+      </Modal>
+    );
+  }
+
+  const errorBox = attempted && error && (
+    <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>
+  );
+  const formButtons = (label: string) => (
+    <div className="mt-4 flex justify-end gap-2">
+      <button type="button" onClick={onClose}
+        className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.cancel}</button>
+      <button type="submit"
+        className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{label}</button>
+    </div>
+  );
+  if (kind === 'copyFloor' && levels && onCopyFloor) {
+    const sorted = [...levels].sort((a, b) => a.elevation - b.elevation);
+    const sourceDefault = activeLevelId ?? sorted[0]?.id;
+    const sourceIdx = sorted.findIndex((l) => l.id === sourceDefault);
+    const targetDefault = sorted[sourceIdx + 1]?.id ?? sorted[sorted.length - 1]?.id;
+    return (
+      <Modal title={s.copyFloorTitle} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const res = onCopyFloor({
+            sourceLevelId: String(fd.get('source')),
+            targetLevelId: String(fd.get('target')),
+            scope: String(fd.get('scope')) as 'all' | 'selected',
+            repeat: Math.max(0, Math.floor(Number(fd.get('repeat')) || 0)),
+          });
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {errorBox}
+          <Field label={s.sourceLevel}>
+            <select name="source" defaultValue={sourceDefault} className={inputCls}>
+              {sorted.map((l) => <option key={l.id} value={l.id}>{l.name} ({l.elevation} m)</option>)}
+            </select>
+          </Field>
+          <Field label={s.targetLevel}>
+            <select name="target" defaultValue={targetDefault} className={inputCls}>
+              {sorted.map((l) => <option key={l.id} value={l.id}>{l.name} ({l.elevation} m)</option>)}
+            </select>
+          </Field>
+          <Field label={s.copyScope}>
+            <select name="scope" defaultValue={(selectedCount ?? 0) > 0 ? 'selected' : 'all'} className={inputCls}>
+              <option value="all">{s.copyAll}</option>
+              <option value="selected">{s.copySelected} ({selectedCount ?? 0})</option>
+            </select>
+          </Field>
+          <Field label={s.typicalRepeat}>
+            <input name="repeat" type="number" min="0" max="50" step="1" defaultValue="0"
+              className={inputCls} dir="ltr" />
+          </Field>
+          <p className="mb-3 text-xs leading-relaxed text-slate-500">{s.copyFloorNote}</p>
+          {formButtons(s.copyFloorGo)}
+        </form>
+      </Modal>
+    );
+  }
+  if (kind === 'rotate' && onRotate) {
+    return (
+      <Modal title={s.rotateTitle} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const res = onRotate(Number(fd.get('angle')));
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {errorBox}
+          <Field label={s.angleDeg}>
+            <input name="angle" type="number" step="1" required defaultValue="90" autoFocus
+              className={inputCls} dir="ltr" />
+          </Field>
+          <p className="mb-3 text-xs text-slate-500">{s.pivotCentroid} · {s.selectedCount.replace('{n}', String(selectedCount ?? 0))}</p>
+          {formButtons(s.apply)}
+        </form>
+      </Modal>
+    );
+  }
+  if (kind === 'array' && onArray) {
+    return (
+      <Modal title={s.arrayTitle} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const res = onArray(
+            Math.floor(Number(fd.get('rows'))), Math.floor(Number(fd.get('columns'))),
+            Number(fd.get('rowSpacing')), Number(fd.get('columnSpacing')));
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {errorBox}
+          <div className="grid grid-cols-2 gap-3">
+            <Field label={s.rows}>
+              <input name="rows" type="number" min="1" max="50" step="1" required defaultValue="2" className={inputCls} dir="ltr" />
+            </Field>
+            <Field label={s.columns}>
+              <input name="columns" type="number" min="1" max="50" step="1" required defaultValue="3" className={inputCls} dir="ltr" />
+            </Field>
+            <Field label={s.rowSpacing}>
+              <input name="rowSpacing" type="number" step="0.1" required defaultValue="4" className={inputCls} dir="ltr" />
+            </Field>
+            <Field label={s.columnSpacing}>
+              <input name="columnSpacing" type="number" step="0.1" required defaultValue="6" className={inputCls} dir="ltr" />
+            </Field>
+          </div>
+          {formButtons(s.apply)}
+        </form>
+      </Modal>
+    );
+  }
+  if (kind === 'offset' && onOffset) {
+    return (
+      <Modal title={s.offsetTitle} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const res = onOffset(Number(fd.get('distance')));
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {errorBox}
+          <Field label={s.offsetDistance}>
+            <input name="distance" type="number" step="0.1" required defaultValue="1" autoFocus
+              className={inputCls} dir="ltr" />
+          </Field>
+          {formButtons(s.apply)}
         </form>
       </Modal>
     );

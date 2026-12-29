@@ -56,7 +56,7 @@ export const STRINGS = {
     commandHelp: 'Commands: WA wall · ST stair · RF roof · RP ramp · CE ceiling · DR door · WN window · CL column · FL floor · BM beam · RM room · RS separator · TG tag room · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
     darkMode: 'Dark mode', lightMode: 'Light mode', language: 'Language',
     toolsList: {
-      select: { label: 'Select', hint: 'Click to select; drag element or wall/beam endpoint to move; Delete removes' },
+      select: { label: 'Select', hint: 'Click select (Shift adds); drag empty space: left→right window (fully inside, blue), right→left crossing (any touch, green); drag element to move' },
       move: { label: 'Move', hint: 'Drag an element (or wall/beam endpoint) to move it; core validates on release' },
       copy: { label: 'Copy', hint: 'Drag an element to copy it to the drop position; core validates on release' },
       wall: { label: 'Wall', hint: 'Click start then end (chain); Esc ends; Shift for ortho' },
@@ -78,6 +78,8 @@ export const STRINGS = {
       roof: { label: 'Roof', hint: 'Click footprint points; click first point or Enter to close (gable, 30° default)' },
       ramp: { label: 'Ramp', hint: 'Click bottom then top of the ramp run' },
       ceiling: { label: 'Ceiling', hint: 'Click polygon points; click first point or Enter to close' },
+      mirror: { label: 'Mirror', hint: 'Select element(s), then click two points for the mirror axis' },
+      trim: { label: 'Trim/Extend', hint: 'Click a linear element, then click the boundary element/line' },
     },
     kinds: {
       generic: 'Generic element',
@@ -185,6 +187,8 @@ export const STRINGS = {
       roof: { label: 'سقف', hint: 'انقر نقاط المسقط؛ انقر النقطة الأولى أو Enter للإغلاق (جملوني 30° افتراضيًا)' },
       ramp: { label: 'منحدر', hint: 'انقر أسفل ثم أعلى مسار المنحدر' },
       ceiling: { label: 'سقف مستعار', hint: 'انقر نقاط المضلع؛ انقر النقطة الأولى أو Enter للإغلاق' },
+      mirror: { label: 'انعكاس', hint: 'حدّد العناصر ثم انقر نقطتين لمحور الانعكاس' },
+      trim: { label: 'قص/مد', hint: 'انقر عنصرًا خطيًا ثم انقر عنصر/خط الحد' },
     },
     kinds: {
       generic: 'عنصر عام',

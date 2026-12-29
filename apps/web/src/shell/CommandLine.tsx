@@ -23,6 +23,10 @@ export const COMMAND_SUGGESTIONS: { cmd: string; label: string }[] = [
   { cmd: 'LV', label: 'Add level' }, { cmd: 'UNITS', label: 'Units settings' },
   { cmd: 'THEME', label: 'Theme picker' }, { cmd: 'RENDER', label: 'Render + PNG' },
   { cmd: 'HELP', label: 'List commands' },
+  { cmd: 'RO', label: 'Rotate selected' }, { cmd: 'MI', label: 'Mirror' },
+  { cmd: 'AR', label: 'Array' }, { cmd: 'OFF', label: 'Offset copy' },
+  { cmd: 'AL', label: 'Align' }, { cmd: 'TR', label: 'Trim/Extend' },
+  { cmd: 'CF', label: 'Copy floor to level' },
 ];
 
 export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
@@ -35,6 +39,7 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const query = value.trim().toUpperCase();
@@ -46,6 +51,9 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
     [query],
   );
   const showPanel = focused && (suggestions.length > 0 || history.length > 0);
+  // SA-032: like the ViewCube, the bar shrinks to a small pill when
+  // idle/away and expands clearly on hover/click/focus/typing.
+  const expanded = focused || hovered || value.length > 0;
   const submit = (raw: string) => {
     const cmd = raw.trim();
     if (!cmd) return;
@@ -58,7 +66,15 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
   return (
     <div dir="ltr"
       className="pointer-events-none absolute inset-x-0 bottom-3 z-30 flex justify-center px-2">
-      <div className="pointer-events-auto w-[min(460px,100%)]">
+      <div className="pointer-events-auto origin-bottom transition-all duration-300 ease-out"
+        style={{
+          width: expanded ? 'min(460px,100%)' : 'min(240px,70%)',
+          transform: expanded ? 'scale(1)' : 'scale(0.82)',
+          opacity: expanded ? 1 : 0.78,
+        }}
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onClick={() => inputRef.current?.focus()}>
         {showPanel && (
           <div className="mb-1.5 overflow-hidden rounded-xl border border-slate-300/80 bg-white/95 shadow-2xl backdrop-blur">
             {history.length > 0 && (
@@ -129,8 +145,8 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
             Enter
           </kbd>
         </div>
-        <div className="mx-auto mt-1 w-fit max-w-full truncate rounded-full bg-slate-900/70 px-2.5 py-0.5 text-[11px] text-slate-100"
-          title={echo}>
+        <div className={`mx-auto mt-1 w-fit max-w-full truncate rounded-full bg-slate-900/70 px-2.5 py-0.5 text-[11px] text-slate-100 transition-opacity duration-300 ${expanded ? 'opacity-100' : 'opacity-0'}`}
+          title={echo} aria-hidden={!expanded}>
           {echo}
         </div>
       </div>

@@ -181,7 +181,7 @@ export type CoreResponse = {
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
-  | 'stair' | 'roof' | 'ramp' | 'ceiling';
+  | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {
