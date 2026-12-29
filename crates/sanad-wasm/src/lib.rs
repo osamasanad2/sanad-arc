@@ -3,7 +3,7 @@
 //! Request:  `{ "contract_version": 1,
 //!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc"|
 //!              "sevc_commit"|"sevc_branch"|"sevc_checkout"|"sevc_tag"|"sevc_rollback"|
-//!              "sevc_merge"|"sevc_diff"|"sevc_import"|"dry_run",
+//!              "sevc_merge"|"sevc_diff"|"sevc_import"|"dry_run"|"import_file",
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
@@ -29,6 +29,7 @@ use sanad_core::components::{component_catalog, ComponentCatalogEntry, Component
 use sanad_core::disciplines::{discipline_catalog, DisciplineCatalogEntry, DisciplineComputed};
 use sanad_core::flow::{evaluate as evaluate_flow, FlowEvaluation, FlowGraph};
 use sanad_core::history::CommandHistory;
+use sanad_core::import::{decode_base64, parse_import, ImportOptions, ImportReport};
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
 use sanad_core::model::{ElementId, Project};
@@ -95,6 +96,20 @@ struct Request {
     day_of_year: Option<u32>,
     #[serde(default)]
     hour_utc: Option<f64>,
+    /// SA-048 import_file inputs: format/extension, file name, and
+    /// base64 content (binary-safe for GLB/STL).
+    #[serde(default)]
+    import_format: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+    #[serde(default)]
+    unit_scale: Option<f64>,
+    #[serde(default)]
+    target_level: Option<Uuid>,
+    #[serde(default)]
+    y_up: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -724,6 +739,11 @@ struct Response {
     /// report, present only on analysis_run. Not code design/check.
     #[serde(skip_serializing_if = "Option::is_none")]
     analysis: Option<AnalysisReport>,
+    /// Additive within contract v1 (SA-048): import report, present
+    /// only on import_file responses (mapped counts, unmapped list,
+    /// warnings, guidance).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import_report: Option<ImportReport>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -766,6 +786,7 @@ pub struct SessionCore {
     last_sheet: Option<SheetProjection>,
     last_schedule: Option<ScheduleTable>,
     last_analysis: Option<AnalysisReport>,
+    last_import_report: Option<ImportReport>,
 }
 
 impl Default for SessionCore {
@@ -790,6 +811,7 @@ impl SessionCore {
             last_sheet: None,
             last_schedule: None,
             last_analysis: None,
+            last_import_report: None,
         }
     }
 
@@ -992,6 +1014,53 @@ impl SessionCore {
                 },
                 None => self.respond("malformed", Some("analysis_run requires analysis".into())),
             },
+            // SA-048: import an exchange file (IFC/OBJ/glTF/GLB/STL/
+            // DXF/ASCII FBX) as one atomic ImportBatch command on the
+            // Command Bus (one history/SEVC batch, idempotent
+            // re-import). Proprietary formats return export guidance.
+            "import_file" => {
+                let format = request.import_format.clone().unwrap_or_default();
+                let file_name = request.file_name.clone().unwrap_or_else(|| "import".into());
+                let Some(encoded) = request.content_base64.clone() else {
+                    return self.respond(
+                        "malformed",
+                        Some("import_file requires content_base64".into()),
+                    );
+                };
+                let Some(bytes) = decode_base64(&encoded) else {
+                    return self.respond(
+                        "malformed",
+                        Some("import_file content_base64 is not valid base64".into()),
+                    );
+                };
+                let options = ImportOptions {
+                    unit_scale: request.unit_scale.unwrap_or(1.0),
+                    target_level: request.target_level.map(LevelId::new),
+                    y_up: request.y_up.unwrap_or(false),
+                };
+                match parse_import(&format, &bytes, &file_name, &options) {
+                    Ok(plan) => {
+                        self.last_import_report = Some(plan.report.clone());
+                        let before = self.history.project().clone();
+                        let command = Command::ImportBatch { plan };
+                        let response = match self.history.execute(&command) {
+                            ValidationResult::Ok => {
+                                if *self.history.project() != before {
+                                    self.revision += 1;
+                                    self.pending.push(command);
+                                }
+                                self.respond("ok", None)
+                            }
+                            ValidationResult::Invalid(message) => {
+                                self.respond("invalid", Some(message))
+                            }
+                        };
+                        self.last_import_report = None;
+                        response
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                }
+            }
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
         }
@@ -1197,6 +1266,7 @@ impl SessionCore {
             sheet: self.last_sheet.clone(),
             schedule_table: self.last_schedule.clone(),
             analysis: self.last_analysis.clone(),
+            import_report: self.last_import_report.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1981,5 +2051,35 @@ mod tests {
         // One-shot payloads do not leak into the next response.
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
         assert!(r.get("flow").is_none() && r.get("clash").is_none());
+    }
+
+    #[test]
+    fn import_file_obj_and_proprietary_guidance() {
+        let mut s = SessionCore::new();
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"execute","command":{"type":"CreateProject","id":"11111111-1111-4111-8111-111111111111","name":"Import"}}"#,
+        ));
+        assert_eq!(r["status"], "ok");
+        let request = format!(
+            r#"{{"contract_version":1,"op":"import_file","import_format":"obj","file_name":"box.obj","content_base64":"byBCb3gKdiAwIDAgMAp2IDEgMCAwCnYgMSAxIDAKdiAwIDEgMApmIDEgMiAzIDQK"}}"#
+        );
+        let r = parse(&s.handle(&request));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["import_report"]["by_kind"]["mesh"], 1);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+        // Idempotent re-import: same deterministic ids, no duplicate.
+        let r = parse(&s.handle(&request));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+        // Revit native: honest guidance, nothing imported.
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"import_file","import_format":"rvt","file_name":"model.rvt","content_base64":"AA=="}"#,
+        ));
+        assert_eq!(r["status"], "invalid");
+        assert!(
+            r["message"].as_str().unwrap().contains("Export > IFC"),
+            "{r}"
+        );
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
     }
 }

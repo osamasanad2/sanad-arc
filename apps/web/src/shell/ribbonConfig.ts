@@ -55,7 +55,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'file', panels: [{ id: 'project', tools: [
     live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
     live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'), live('exportIfc', 'export', 'exportIfc'),
-    live('import', 'import', 'open'),
+    live('import', 'import', 'import:open'),
   ] }] },
   { id: 'edit', panels: [
     { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
@@ -259,7 +259,7 @@ export const RIBBON: RibbonTab[] = [
       planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
-      planned('importIfc', 'import', 'M10')] },
+      live('importIfc', 'import', 'import:open')] },
   ] },
   { id: 'window', panels: [{ id: 'windows', tools: [
     live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),

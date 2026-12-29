@@ -47,7 +47,8 @@ type ElementKind =
       limit_offset: number; boundary_location: string }
   | { kind: 'room_separator'; level: string; start: Point; end: Point }
   | { kind: 'stair' | 'ramp'; type_id: string; start: Point; end: Point;
-      base_level: string; top_level: string | null; unconnected_height: number | null }
+      base_level: string; top_level: string | null; unconnected_height: number | null;
+      shape?: string }
   | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
   | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
@@ -91,6 +92,9 @@ export type View3DState = {
   stairs?: {
     element_id: string; riser_count: number; riser_height_m: number;
     tread_count: number; tread_depth_m: number; width_m: number;
+    shape?: string;
+    treads?: { x: number; y: number; angle_rad: number; width_m: number;
+      depth_m: number; z_top_m: number }[];
     railing_segments: [{ x: number; y: number; z: number },
                         { x: number; y: number; z: number }][];
   }[];
@@ -1981,7 +1985,18 @@ function buildModel(
       group.position.set(k.start.x, baseY, -k.start.y);
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
       model.add(group);
-      if (computed) {
+      if (computed?.treads?.length) {
+        // SA-048: core-derived treads for every shape (world coords).
+        for (const tread of computed.treads) {
+          const h = Math.max(tread.z_top_m - baseY, 0.01);
+          const treadGroup = new THREE.Group();
+          treadGroup.position.set(tread.x, baseY, -tread.y);
+          treadGroup.rotation.y = tread.angle_rad;
+          model.add(treadGroup);
+          box(treadGroup, el.id, 'stair', selected, tread.depth_m, h, tread.width_m,
+            0, h / 2, 0);
+        }
+      } else if (computed) {
         for (let i = 0; i < computed.tread_count; i++) {
           const h = (i + 1) * computed.riser_height_m;
           box(group, el.id, 'stair', selected, computed.tread_depth_m, h, computed.width_m,

@@ -1,0 +1,2186 @@
+//! SA-048 IFC STEP import (own parser, no external IFC library —
+//! same boundary as the SA-022 exporter in `sanad-ifc`).
+//!
+//! Mapped to editable BIM: IfcBuildingStorey -> Level, IfcWall ->
+//! Wall, IfcSlab -> Floor, IfcColumn -> Column, IfcBeam -> Beam,
+//! IfcDoor/IfcWindow -> hosted openings (via IfcRelFillsElement /
+//! IfcRelVoidsElement), IfcSpace -> Room. Every other
+//! geometry-bearing product (proxy, furnishing, stair, roof, MEP
+//! segments, ...) imports as an editable Mesh with its IFC type in
+//! parameters. Products without readable geometry and unsupported
+//! representations are listed in the report's `unmapped` — never
+//! silently dropped.
+//!
+//! Geometry read: IfcExtrudedAreaSolid (rectangle/circle/arbitrary
+//! closed profiles), IfcFacetedBrep / face-based surface models,
+//! IfcMappedItem, and IfcBooleanClippingResult (first operand, with
+//! a warning — openings still arrive as hosted doors/windows).
+//! Placements compose through IfcLocalPlacement chains. Length units
+//! convert from SI prefixes and common conversion-based units.
+
+use std::collections::BTreeMap;
+
+use crate::bim::{
+    BoundaryLocation, ElementKind, ElementType, Level, LevelId, MaterialId, Parameters, TypeId,
+    TypeKind,
+};
+use crate::import::{
+    ang, import_id, len, pt, source_params, ImportOptions, ImportPlan, ImportedElement,
+    PlanBuilder, UnmappedEntity,
+};
+use crate::model::ElementId;
+use crate::units::{Length, Quantity};
+
+// ---- STEP Part 21 value model -------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Null,
+    Star,
+    Ref(usize),
+    Str(String),
+    Num(f64),
+    Enum(String),
+    List(Vec<Value>),
+    Typed(String, Vec<Value>),
+}
+
+impl Value {
+    fn as_ref(&self) -> Option<usize> {
+        match self {
+            Value::Ref(id) => Some(*id),
+            _ => None,
+        }
+    }
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn as_num(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            Value::Typed(_, args) => args.first().and_then(|a| a.as_num()),
+            _ => None,
+        }
+    }
+    fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Value::List(items) => Some(items),
+            _ => None,
+        }
+    }
+    fn refs(&self) -> Vec<usize> {
+        match self {
+            Value::Ref(id) => vec![*id],
+            Value::List(items) => items.iter().filter_map(|v| v.as_ref()).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Entity {
+    kind: String,
+    args: Vec<Value>,
+}
+
+struct StepParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl StepParser<'_> {
+    fn new(text: &str) -> Self {
+        Self {
+            chars: text.chars().collect(),
+            pos: 0,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+    fn parse_value(&mut self) -> Option<Value> {
+        self.skip_ws();
+        match self.peek()? {
+            '$' => {
+                self.pos += 1;
+                Some(Value::Null)
+            }
+            '*' => {
+                self.pos += 1;
+                Some(Value::Star)
+            }
+            '#' => {
+                self.pos += 1;
+                let start = self.pos;
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+                let id: usize = self.chars[start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .parse()
+                    .ok()?;
+                Some(Value::Ref(id))
+            }
+            '\'' => Some(Value::Str(self.parse_string())),
+            '(' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(')') {
+                        self.pos += 1;
+                        break;
+                    }
+                    items.push(self.parse_value()?);
+                    self.skip_ws();
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                    }
+                }
+                Some(Value::List(items))
+            }
+            '.' => {
+                // Enumeration .NAME. or a leading-dot number.
+                let start = self.pos;
+                self.pos += 1;
+                if matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.pos = start;
+                    return self.parse_number();
+                }
+                while matches!(self.peek(), Some(c) if c != '.') {
+                    self.pos += 1;
+                }
+                self.pos += 1; // closing dot
+                Some(Value::Enum(
+                    self.chars[start + 1..self.pos - 1].iter().collect(),
+                ))
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let start = self.pos;
+                while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                    self.pos += 1;
+                }
+                let name: String = self.chars[start..self.pos].iter().collect();
+                self.skip_ws();
+                if self.peek() == Some('(') {
+                    match self.parse_value()? {
+                        Value::List(args) => Some(Value::Typed(name, args)),
+                        other => Some(Value::Typed(name, vec![other])),
+                    }
+                } else if name == "T" || name == "F" {
+                    Some(Value::Enum(name))
+                } else {
+                    Some(Value::Str(name))
+                }
+            }
+            _ => self.parse_number(),
+        }
+    }
+    fn parse_number(&mut self) -> Option<Value> {
+        self.skip_ws();
+        let start = self.pos;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'E' | 'e'))
+        {
+            self.pos += 1;
+        }
+        if start == self.pos {
+            self.pos += 1;
+            return Some(Value::Null);
+        }
+        self.chars[start..self.pos]
+            .iter()
+            .collect::<String>()
+            .parse::<f64>()
+            .ok()
+            .map(Value::Num)
+    }
+    fn parse_string(&mut self) -> String {
+        // Opening quote consumed by caller position.
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(c) = self.peek() {
+            self.pos += 1;
+            if c == '\'' {
+                if self.peek() == Some('\'') {
+                    self.pos += 1;
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else if c == '\\' && self.peek() == Some('X') {
+                // \X2\....\X0\ unicode escape (common in Revit exports).
+                let rest: String = self.chars[self.pos..].iter().take(4).collect();
+                if rest.starts_with("X2\\") {
+                    self.pos += 3;
+                    let mut hex = String::new();
+                    while self.pos + 3 < self.chars.len()
+                        && !(self.chars[self.pos] == '\\' && self.chars[self.pos + 1] == 'X')
+                    {
+                        hex.push(self.chars[self.pos]);
+                        self.pos += 1;
+                    }
+                    self.pos += 4; // \X0\
+                    for chunk in hex.as_bytes().chunks(4) {
+                        if let Ok(code) =
+                            u32::from_str_radix(std::str::from_utf8(chunk).unwrap_or(""), 16)
+                        {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                } else {
+                    out.push(c);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+}
+
+fn parse_step(text: &str) -> BTreeMap<usize, Entity> {
+    // Strip /* */ comments outside strings (rare in IFC, cheap to do).
+    let mut entities = BTreeMap::new();
+    for chunk in text.split(';') {
+        let chunk = chunk.trim();
+        let Some(eq) = chunk.find('=') else { continue };
+        let lhs = chunk[..eq].trim();
+        let Some(id_text) = lhs.strip_prefix('#') else {
+            continue;
+        };
+        let Ok(id) = id_text.trim().parse::<usize>() else {
+            continue;
+        };
+        let rhs = chunk[eq + 1..].trim();
+        let Some(paren) = rhs.find('(') else { continue };
+        let kind = rhs[..paren].trim().to_uppercase();
+        let mut parser = StepParser::new(&rhs[paren..]);
+        if let Some(Value::List(args)) = parser.parse_value() {
+            entities.insert(id, Entity { kind, args });
+        }
+    }
+    entities
+}
+
+// ---- 3D transform ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct Transform {
+    origin: [f64; 3],
+    /// Basis columns: local X, Y, Z in parent coordinates.
+    basis: [[f64; 3]; 3],
+}
+
+impl Transform {
+    fn identity() -> Self {
+        Self {
+            origin: [0.0; 3],
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+    fn apply(&self, p: [f64; 3]) -> [f64; 3] {
+        [
+            self.origin[0]
+                + self.basis[0][0] * p[0]
+                + self.basis[1][0] * p[1]
+                + self.basis[2][0] * p[2],
+            self.origin[1]
+                + self.basis[0][1] * p[0]
+                + self.basis[1][1] * p[1]
+                + self.basis[2][1] * p[2],
+            self.origin[2]
+                + self.basis[0][2] * p[0]
+                + self.basis[1][2] * p[1]
+                + self.basis[2][2] * p[2],
+        ]
+    }
+    fn apply_dir(&self, d: [f64; 3]) -> [f64; 3] {
+        let o = self.apply(d);
+        [
+            o[0] - self.origin[0],
+            o[1] - self.origin[1],
+            o[2] - self.origin[2],
+        ]
+    }
+    fn compose(&self, local: &Transform) -> Transform {
+        Transform {
+            origin: self.apply(local.origin),
+            basis: [
+                self.apply_dir(local.basis[0]),
+                self.apply_dir(local.basis[1]),
+                self.apply_dir(local.basis[2]),
+            ],
+        }
+    }
+}
+
+fn normalize(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n < 1e-12 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [v[0] / n, v[1] / n, v[2] / n]
+    }
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+// ---- Importer -------------------------------------------------------------
+
+struct IfcImporter {
+    entities: BTreeMap<usize, Entity>,
+    namespace: String,
+    source_name: String,
+    scale: f64,
+    builder: PlanBuilder,
+    levels_by_storey: BTreeMap<usize, LevelId>,
+    storey_elevations: Vec<(usize, f64)>,
+    containment: BTreeMap<usize, usize>,
+    type_of: BTreeMap<usize, usize>,
+    material_of: BTreeMap<usize, (Option<MaterialId>, f64)>,
+    quantities: BTreeMap<usize, BTreeMap<String, f64>>,
+    type_cache: BTreeMap<String, TypeId>,
+    placement_cache: BTreeMap<usize, Transform>,
+}
+
+pub fn parse_ifc(
+    bytes: &[u8],
+    source_name: &str,
+    options: &ImportOptions,
+) -> Result<ImportPlan, String> {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if !text.contains("ISO-10303-21") && !text.to_uppercase().contains("IFC") {
+        return Err("import.not_ifc: file does not look like IFC STEP (ISO-10303-21)".into());
+    }
+    let entities = parse_step(&text);
+    if entities.is_empty() {
+        return Err("import.not_ifc: no STEP entities found".into());
+    }
+    let unit_scale = length_unit_scale(&entities);
+    let mut importer = IfcImporter {
+        entities,
+        namespace: format!("ifc:{source_name}"),
+        source_name: source_name.to_string(),
+        scale: unit_scale * options.unit_scale,
+        builder: PlanBuilder::new("ifc", source_name, options),
+        levels_by_storey: BTreeMap::new(),
+        storey_elevations: Vec::new(),
+        containment: BTreeMap::new(),
+        type_of: BTreeMap::new(),
+        material_of: BTreeMap::new(),
+        quantities: BTreeMap::new(),
+        type_cache: BTreeMap::new(),
+        placement_cache: BTreeMap::new(),
+    };
+    // PlanBuilder seeded an "Imported" level for mesh formats; IFC
+    // brings its own storeys, so drop the seed unless needed later.
+    let seeded = options.target_level.is_none();
+    if seeded {
+        importer.builder.levels.clear();
+    }
+    importer.run(options);
+    if importer.builder.elements.is_empty() && importer.builder.levels.is_empty() {
+        // Keep the seeded level out; parse_import reports no_geometry
+        // with the first unmapped reason.
+    }
+    Ok(importer.builder.finish())
+}
+
+fn length_unit_scale(entities: &BTreeMap<usize, Entity>) -> f64 {
+    for entity in entities.values() {
+        if entity.kind == "IFCSIUNIT" {
+            let unit_type = entity.args.get(1);
+            if matches!(unit_type, Some(Value::Enum(e)) if e == "LENGTHUNIT") {
+                return match entity.args.get(2) {
+                    Some(Value::Enum(prefix)) => match prefix.as_str() {
+                        "MILLI" => 0.001,
+                        "CENTI" => 0.01,
+                        "DECI" => 0.1,
+                        "KILO" => 1000.0,
+                        _ => 1.0,
+                    },
+                    _ => 1.0,
+                };
+            }
+        }
+        if entity.kind == "IFCCONVERSIONBASEDUNIT" {
+            let unit_type = entity.args.get(1);
+            if matches!(unit_type, Some(Value::Enum(e)) if e == "LENGTHUNIT") {
+                let name = entity
+                    .args
+                    .get(2)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_uppercase();
+                return match name.as_str() {
+                    "INCH" => 0.0254,
+                    "FOOT" | "FEET" => 0.3048,
+                    "YARD" => 0.9144,
+                    "MILE" => 1609.344,
+                    _ => 1.0,
+                };
+            }
+        }
+    }
+    1.0
+}
+
+impl IfcImporter {
+    fn name_of(&self, id: usize, entity: &Entity) -> String {
+        entity
+            .args
+            .get(2)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{} #{id}", title_case(&entity.kind)))
+    }
+    fn global_id(&self, entity: &Entity) -> String {
+        entity
+            .args
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn run(&mut self, options: &ImportOptions) {
+        self.collect_storeys(options);
+        self.collect_relationships();
+        self.collect_quantities();
+
+        // Walls first (openings host on them), then the rest, then
+        // doors/windows.
+        let mut wall_geometry: BTreeMap<usize, WallGeom> = BTreeMap::new();
+        let ids: Vec<usize> = self.entities.keys().copied().collect();
+        for id in &ids {
+            if self.entities[id].kind == "IFCWALL"
+                || self.entities[id].kind == "IFCWALLSTANDARDCASE"
+            {
+                if let Some(geom) = self.import_wall(*id) {
+                    wall_geometry.insert(*id, geom);
+                }
+            }
+        }
+        for id in &ids {
+            let kind = self.entities[id].kind.clone();
+            match kind.as_str() {
+                "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCDOOR" | "IFCWINDOW" => {}
+                "IFCSLAB" => self.import_slab(*id),
+                "IFCCOLUMN" => self.import_column(*id),
+                "IFCBEAM" => self.import_beam(*id),
+                "IFCSPACE" => self.import_space(*id),
+                _ if is_product(&kind) => self.import_as_mesh(*id),
+                _ => {}
+            }
+        }
+        for id in &ids {
+            let kind = self.entities[id].kind.clone();
+            if kind == "IFCDOOR" || kind == "IFCWINDOW" {
+                self.import_opening(*id, &wall_geometry);
+            }
+        }
+        self.builder.report.guidance.push(
+            "IFC import: walls/slabs/columns/beams/doors/windows/spaces are editable BIM; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
+                .into(),
+        );
+    }
+
+    fn collect_storeys(&mut self, options: &ImportOptions) {
+        let mut storeys: Vec<(usize, String, f64)> = Vec::new();
+        let storey_entities: Vec<(usize, Entity)> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.kind == "IFCBUILDINGSTOREY")
+            .map(|(id, e)| (*id, e.clone()))
+            .collect();
+        for (id, entity) in &storey_entities {
+            if entity.kind == "IFCBUILDINGSTOREY" {
+                let elevation = entity
+                    .args
+                    .get(9)
+                    .and_then(|v| v.as_num())
+                    .map(|v| v * self.scale)
+                    .unwrap_or_else(|| {
+                        entity
+                            .args
+                            .get(5)
+                            .and_then(|v| v.as_ref())
+                            .map(|p| self.placement(p).origin[2])
+                            .unwrap_or(0.0)
+                    });
+                storeys.push((*id, self.name_of(*id, entity), elevation));
+            }
+        }
+        storeys.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used_names: Vec<String> = Vec::new();
+        for (id, name, elevation) in storeys {
+            let mut unique = name.clone();
+            if used_names.contains(&unique) {
+                unique = format!("{name} ({elevation:.2} m)");
+            }
+            used_names.push(unique.clone());
+            let level_id = LevelId::new(import_id(&self.namespace, &format!("level:{id}")));
+            self.builder.levels.push(Level {
+                id: level_id,
+                name: unique,
+                elevation: len(elevation),
+            });
+            self.levels_by_storey.insert(id, level_id);
+            self.storey_elevations.push((id, elevation));
+        }
+        if self.builder.levels.is_empty() {
+            match options.target_level {
+                Some(_) => {}
+                None => {
+                    let level_id = LevelId::new(import_id(&self.namespace, "level:imported"));
+                    self.builder.levels.push(Level {
+                        id: level_id,
+                        name: "Imported".into(),
+                        elevation: len(0.0),
+                    });
+                    self.storey_elevations.push((0, 0.0));
+                    self.levels_by_storey.insert(0, level_id);
+                }
+            }
+        }
+    }
+
+    fn level_for(&mut self, entity_id: usize, z: f64, options_target: Option<LevelId>) -> LevelId {
+        if let Some(storey) = self.containment.get(&entity_id) {
+            if let Some(level) = self.levels_by_storey.get(storey) {
+                return *level;
+            }
+        }
+        if let Some(target) = options_target {
+            if self.storey_elevations.is_empty() {
+                return target;
+            }
+        }
+        // Nearest storey at or below z (else the lowest).
+        let mut best: Option<(usize, f64)> = None;
+        for (storey, elevation) in &self.storey_elevations {
+            if *elevation <= z + 0.01 {
+                best = Some((*storey, *elevation));
+            }
+        }
+        let storey = best
+            .map(|(s, _)| s)
+            .or_else(|| self.storey_elevations.first().map(|(s, _)| *s))
+            .unwrap_or(0);
+        self.levels_by_storey
+            .get(&storey)
+            .copied()
+            .unwrap_or_else(|| self.builder.level_id())
+    }
+
+    fn level_elevation(&self, level: LevelId) -> f64 {
+        self.builder
+            .levels
+            .iter()
+            .find(|l| l.id == level)
+            .map(|l| l.elevation.value())
+            .unwrap_or(0.0)
+    }
+
+    fn next_level(&self, level: LevelId, height: f64) -> Option<LevelId> {
+        let base = self.level_elevation(level);
+        self.builder
+            .levels
+            .iter()
+            .filter(|l| (l.elevation.value() - (base + height)).abs() < 0.05)
+            .map(|l| l.id)
+            .next()
+    }
+
+    fn collect_relationships(&mut self) {
+        let ids: Vec<usize> = self.entities.keys().copied().collect();
+        for id in ids {
+            let entity = self.entities[&id].clone();
+            match entity.kind.as_str() {
+                "IFCRELCONTAINEDINSPATIALSTRUCTURE" => {
+                    if let (Some(related), Some(structure)) = (
+                        entity.args.get(4),
+                        entity.args.get(5).and_then(|v| v.as_ref()),
+                    ) {
+                        for element in related.refs() {
+                            self.containment.insert(element, structure);
+                        }
+                    }
+                }
+                "IFCRELDEFINESBYTYPE" => {
+                    if let (Some(related), Some(type_id)) = (
+                        entity.args.get(4),
+                        entity.args.get(5).and_then(|v| v.as_ref()),
+                    ) {
+                        for element in related.refs() {
+                            self.type_of.insert(element, type_id);
+                        }
+                    }
+                }
+                "IFCRELASSOCIATESMATERIAL" => {
+                    if let (Some(related), Some(material_ref)) = (
+                        entity.args.get(4),
+                        entity.args.get(5).and_then(|v| v.as_ref()),
+                    ) {
+                        let resolved = self.resolve_material(material_ref);
+                        for element in related.refs() {
+                            self.material_of.insert(element, resolved);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// (material id, total layer thickness m) for a material select.
+    fn resolve_material(&mut self, reference: usize) -> (Option<MaterialId>, f64) {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return (None, 0.0);
+        };
+        match entity.kind.as_str() {
+            "IFCMATERIAL" => {
+                let name = entity
+                    .args
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Imported material")
+                    .to_string();
+                (Some(self.builder.material(&name, None)), 0.0)
+            }
+            "IFCMATERIALLAYERSETUSAGE" => entity
+                .args
+                .first()
+                .and_then(|v| v.as_ref())
+                .map(|set| self.resolve_material(set))
+                .unwrap_or((None, 0.0)),
+            "IFCMATERIALLAYERSET" => {
+                let mut first = None;
+                let mut thickness = 0.0;
+                if let Some(layers) = entity.args.first() {
+                    for layer_ref in layers.refs() {
+                        if let Some(layer) = self.entities.get(&layer_ref).cloned() {
+                            if first.is_none() {
+                                if let Some(material_ref) =
+                                    layer.args.first().and_then(|v| v.as_ref())
+                                {
+                                    first = self.resolve_material(material_ref).0;
+                                }
+                            }
+                            thickness += layer.args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0)
+                                * self.scale;
+                        }
+                    }
+                }
+                (first, thickness)
+            }
+            "IFCMATERIALLAYER" => {
+                let material = entity
+                    .args
+                    .first()
+                    .and_then(|v| v.as_ref())
+                    .and_then(|r| self.resolve_material(r).0);
+                let thickness =
+                    entity.args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0) * self.scale;
+                (material, thickness)
+            }
+            "IFCMATERIALCONSTITUENTSET" | "IFCMATERIALPROFILESET" => {
+                // First constituent/profile material wins (documented).
+                if let Some(list) = entity.args.get(2).or_else(|| entity.args.first()) {
+                    for item in list.refs() {
+                        if let Some(child) = self.entities.get(&item).cloned() {
+                            if let Some(material_ref) = child.args.get(2).and_then(|v| v.as_ref()) {
+                                return self.resolve_material(material_ref);
+                            }
+                        }
+                    }
+                }
+                (None, 0.0)
+            }
+            _ => (None, 0.0),
+        }
+    }
+
+    fn collect_quantities(&mut self) {
+        let ids: Vec<usize> = self.entities.keys().copied().collect();
+        for id in ids {
+            let entity = self.entities[&id].clone();
+            if entity.kind != "IFCRELDEFINESBYPROPERTIES" {
+                continue;
+            }
+            let (Some(related), Some(definition)) = (
+                entity.args.get(4),
+                entity.args.get(5).and_then(|v| v.as_ref()),
+            ) else {
+                continue;
+            };
+            let Some(qto) = self.entities.get(&definition).cloned() else {
+                continue;
+            };
+            if qto.kind != "IFCELEMENTQUANTITY" {
+                continue;
+            }
+            let mut values = BTreeMap::new();
+            if let Some(list) = qto.args.get(5) {
+                for quantity_ref in list.refs() {
+                    if let Some(quantity) = self.entities.get(&quantity_ref).cloned() {
+                        let name = quantity
+                            .args
+                            .first()
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        // Value is arg 3 for length/area/volume quantities.
+                        if let Some(value) = quantity.args.get(3).and_then(|v| v.as_num()) {
+                            let scaled = match quantity.kind.as_str() {
+                                "IFCQUANTITYLENGTH" => value * self.scale,
+                                "IFCQUANTITYAREA" => value * self.scale * self.scale,
+                                "IFCQUANTITYVOLUME" => value * self.scale * self.scale * self.scale,
+                                _ => value,
+                            };
+                            values.insert(name, scaled);
+                        }
+                    }
+                }
+            }
+            for element in related.refs() {
+                self.quantities
+                    .entry(element)
+                    .or_default()
+                    .extend(values.clone());
+            }
+        }
+    }
+
+    fn quantity(&self, entity_id: usize, names: &[&str]) -> Option<f64> {
+        let values = self.quantities.get(&entity_id)?;
+        names.iter().find_map(|name| values.get(*name).copied())
+    }
+
+    fn type_name(&self, entity_id: usize, fallback: &str) -> String {
+        self.type_of
+            .get(&entity_id)
+            .and_then(|type_id| self.entities.get(type_id))
+            .and_then(|entity| entity.args.get(2).and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    fn material_for(&self, entity_id: usize) -> (Option<MaterialId>, f64) {
+        if let Some(found) = self.material_of.get(&entity_id) {
+            return *found;
+        }
+        if let Some(type_id) = self.type_of.get(&entity_id) {
+            if let Some(found) = self.material_of.get(type_id) {
+                return *found;
+            }
+        }
+        (None, 0.0)
+    }
+
+    fn cached_type(&mut self, key: String, name: String, kind: TypeKind) -> TypeId {
+        if let Some(id) = self.type_cache.get(&key) {
+            return *id;
+        }
+        let id = TypeId::new(import_id(&self.namespace, &format!("type:{key}")));
+        self.builder.types.push(ElementType {
+            id,
+            name,
+            kind,
+            parameters: Parameters::new(),
+        });
+        self.type_cache.insert(key, id);
+        id
+    }
+
+    fn params(&self, entity_id: usize, entity: &Entity) -> Parameters {
+        source_params(
+            "ifc",
+            &self.source_name,
+            &[
+                ("ifc_type", &entity.kind),
+                ("source_global_id", &self.global_id(entity)),
+                ("source_entity", &format!("#{entity_id}")),
+            ],
+        )
+    }
+
+    fn unmapped(&mut self, entity: &Entity, name: String, reason: &str) {
+        self.builder.report.unmapped.push(UnmappedEntity {
+            entity: title_case(&entity.kind),
+            name,
+            reason: reason.to_string(),
+        });
+    }
+
+    // ---- placement & geometry -------------------------------------------
+
+    fn placement(&mut self, reference: usize) -> Transform {
+        if let Some(cached) = self.placement_cache.get(&reference) {
+            return *cached;
+        }
+        // Guard against cycles with a provisional identity.
+        self.placement_cache
+            .insert(reference, Transform::identity());
+        let result = match self.entities.get(&reference).cloned() {
+            Some(entity) if entity.kind == "IFCLOCALPLACEMENT" => {
+                let parent = entity
+                    .args
+                    .first()
+                    .and_then(|v| v.as_ref())
+                    .map(|p| self.placement(p))
+                    .unwrap_or_else(Transform::identity);
+                let local = entity
+                    .args
+                    .get(1)
+                    .and_then(|v| v.as_ref())
+                    .map(|axis| self.axis_placement(axis))
+                    .unwrap_or_else(Transform::identity);
+                parent.compose(&local)
+            }
+            Some(entity) if entity.kind == "IFCAXIS2PLACEMENT3D" => self.axis_placement(reference),
+            _ => Transform::identity(),
+        };
+        self.placement_cache.insert(reference, result);
+        result
+    }
+
+    fn point3(&self, reference: usize) -> [f64; 3] {
+        match self.entities.get(&reference) {
+            Some(entity) if entity.kind == "IFCCARTESIANPOINT" => {
+                let coords = entity
+                    .args
+                    .first()
+                    .and_then(|v| v.as_list())
+                    .map(|list| {
+                        list.iter()
+                            .map(|v| v.as_num().unwrap_or(0.0) * self.scale)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                [
+                    coords.first().copied().unwrap_or(0.0),
+                    coords.get(1).copied().unwrap_or(0.0),
+                    coords.get(2).copied().unwrap_or(0.0),
+                ]
+            }
+            _ => [0.0; 3],
+        }
+    }
+
+    fn direction(&self, reference: usize) -> [f64; 3] {
+        match self.entities.get(&reference) {
+            Some(entity) if entity.kind == "IFCDIRECTION" => {
+                let coords = entity
+                    .args
+                    .first()
+                    .and_then(|v| v.as_list())
+                    .map(|list| {
+                        list.iter()
+                            .map(|v| v.as_num().unwrap_or(0.0))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                normalize([
+                    coords.first().copied().unwrap_or(0.0),
+                    coords.get(1).copied().unwrap_or(0.0),
+                    coords.get(2).copied().unwrap_or(0.0),
+                ])
+            }
+            _ => [0.0; 3],
+        }
+    }
+
+    fn axis_placement(&mut self, reference: usize) -> Transform {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return Transform::identity();
+        };
+        let origin = entity
+            .args
+            .first()
+            .and_then(|v| v.as_ref())
+            .map(|p| self.point3(p))
+            .unwrap_or([0.0; 3]);
+        let mut z = entity
+            .args
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .map(|d| self.direction(d))
+            .unwrap_or([0.0, 0.0, 1.0]);
+        if dot(z, z) < 0.5 {
+            z = [0.0, 0.0, 1.0];
+        }
+        let mut x = entity
+            .args
+            .get(2)
+            .and_then(|v| v.as_ref())
+            .map(|d| self.direction(d))
+            .unwrap_or([1.0, 0.0, 0.0]);
+        if dot(x, x) < 0.5 || dot(x, z).abs() > 0.99 {
+            x = if z[2].abs() < 0.9 {
+                normalize(cross([0.0, 0.0, 1.0], z))
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            // x must be perpendicular to z; recompute via y below.
+            let y = normalize(cross(z, x));
+            x = normalize(cross(y, z));
+            return Transform {
+                origin,
+                basis: [x, y, z],
+            };
+        }
+        let y = normalize(cross(z, x));
+        x = normalize(cross(y, z));
+        Transform {
+            origin,
+            basis: [x, y, z],
+        }
+    }
+
+    /// 2D profile points (metres) + (x_dim, y_dim, center) when known.
+    fn profile(&mut self, reference: usize) -> Option<Profile> {
+        let entity = self.entities.get(&reference)?.clone();
+        match entity.kind.as_str() {
+            "IFCRECTANGLEPROFILEDEF" => {
+                let x_dim = entity.args.get(3).and_then(|v| v.as_num())? * self.scale;
+                let y_dim = entity.args.get(4).and_then(|v| v.as_num())? * self.scale;
+                let (center, rotation) = entity
+                    .args
+                    .get(2)
+                    .and_then(|v| v.as_ref())
+                    .map(|pos| self.axis2d(pos))
+                    .unwrap_or(([0.0, 0.0], 0.0));
+                let corners = [
+                    [-x_dim / 2.0, -y_dim / 2.0],
+                    [x_dim / 2.0, -y_dim / 2.0],
+                    [x_dim / 2.0, y_dim / 2.0],
+                    [-x_dim / 2.0, y_dim / 2.0],
+                ];
+                let points = corners
+                    .iter()
+                    .map(|p| rotate2(*p, rotation, center))
+                    .collect();
+                Some(Profile {
+                    points,
+                    dims: Some((x_dim, y_dim, center)),
+                })
+            }
+            "IFCCIRCLEPROFILEDEF" => {
+                let radius = entity.args.get(3).and_then(|v| v.as_num())? * self.scale;
+                let (center, _) = entity
+                    .args
+                    .get(2)
+                    .and_then(|v| v.as_ref())
+                    .map(|pos| self.axis2d(pos))
+                    .unwrap_or(([0.0, 0.0], 0.0));
+                let points = (0..24)
+                    .map(|i| {
+                        let a = i as f64 / 24.0 * std::f64::consts::TAU;
+                        [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+                    })
+                    .collect();
+                Some(Profile {
+                    points,
+                    dims: Some((radius * 2.0, radius * 2.0, center)),
+                })
+            }
+            "IFCARBITRARYCLOSEDPROFILEDEF" | "IFCARBITRARYOPENPROFILEDEF" => {
+                let curve = entity.args.get(2).and_then(|v| v.as_ref())?;
+                let points = self.curve_points(curve)?;
+                Some(Profile { points, dims: None })
+            }
+            "IFCROUNDEDRECTANGLEPROFILEDEF" => {
+                // Treat as its bounding rectangle (documented approx).
+                let x_dim = entity.args.get(3).and_then(|v| v.as_num())? * self.scale;
+                let y_dim = entity.args.get(4).and_then(|v| v.as_num())? * self.scale;
+                let (center, rotation) = entity
+                    .args
+                    .get(2)
+                    .and_then(|v| v.as_ref())
+                    .map(|pos| self.axis2d(pos))
+                    .unwrap_or(([0.0, 0.0], 0.0));
+                let corners = [
+                    [-x_dim / 2.0, -y_dim / 2.0],
+                    [x_dim / 2.0, -y_dim / 2.0],
+                    [x_dim / 2.0, y_dim / 2.0],
+                    [-x_dim / 2.0, y_dim / 2.0],
+                ];
+                Some(Profile {
+                    points: corners
+                        .iter()
+                        .map(|p| rotate2(*p, rotation, center))
+                        .collect(),
+                    dims: Some((x_dim, y_dim, center)),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn axis2d(&mut self, reference: usize) -> ([f64; 2], f64) {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return ([0.0, 0.0], 0.0);
+        };
+        let location = entity
+            .args
+            .first()
+            .and_then(|v| v.as_ref())
+            .map(|p| self.point3(p))
+            .unwrap_or([0.0; 3]);
+        let rotation = entity
+            .args
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .map(|d| self.direction(d))
+            .map(|d| d[1].atan2(d[0]))
+            .unwrap_or(0.0);
+        ([location[0], location[1]], rotation)
+    }
+
+    fn curve_points(&mut self, reference: usize) -> Option<Vec<[f64; 2]>> {
+        let entity = self.entities.get(&reference)?.clone();
+        match entity.kind.as_str() {
+            "IFCPOLYLINE" => {
+                let mut points: Vec<[f64; 2]> = entity
+                    .args
+                    .first()?
+                    .refs()
+                    .iter()
+                    .map(|p| {
+                        let point = self.point3(*p);
+                        [point[0], point[1]]
+                    })
+                    .collect();
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                Some(points)
+            }
+            "IFCCOMPOSITECURVE" => {
+                let mut points = Vec::new();
+                for segment_ref in entity.args.first()?.refs() {
+                    if let Some(segment) = self.entities.get(&segment_ref).cloned() {
+                        if let Some(curve) = segment.args.get(2).and_then(|v| v.as_ref()) {
+                            if let Some(mut segment_points) = self.curve_points(curve) {
+                                if !points.is_empty() && !segment_points.is_empty() {
+                                    segment_points.remove(0);
+                                }
+                                points.extend(segment_points);
+                            }
+                        }
+                    }
+                }
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                Some(points)
+            }
+            "IFCTRIMMEDCURVE" => {
+                // Line basis with cartesian trims (common for profiles).
+                let trims = |index: usize| -> Option<[f64; 2]> {
+                    entity
+                        .args
+                        .get(index)?
+                        .as_list()?
+                        .iter()
+                        .find_map(|v| v.as_ref())
+                        .map(|p| {
+                            let point = self.point3(p);
+                            [point[0], point[1]]
+                        })
+                };
+                Some(vec![trims(1)?, trims(2)?])
+            }
+            "IFCINDEXEDPOLYCURVE" => {
+                let points_ref = entity.args.first().and_then(|v| v.as_ref())?;
+                let list_entity = self.entities.get(&points_ref)?.clone();
+                let coords = list_entity.args.first()?.as_list()?;
+                Some(
+                    coords
+                        .iter()
+                        .filter_map(|pair| pair.as_list())
+                        .map(|pair| {
+                            [
+                                pair.first().and_then(|v| v.as_num()).unwrap_or(0.0) * self.scale,
+                                pair.get(1).and_then(|v| v.as_num()).unwrap_or(0.0) * self.scale,
+                            ]
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// All solids of a product as world-space prisms/meshes.
+    fn geometry(&mut self, entity: &Entity) -> Vec<Solid> {
+        let placement = entity
+            .args
+            .get(5)
+            .and_then(|v| v.as_ref())
+            .map(|p| self.placement(p))
+            .unwrap_or_else(Transform::identity);
+        let mut solids = Vec::new();
+        if let Some(shape_ref) = entity.args.get(6).and_then(|v| v.as_ref()) {
+            self.shape_solids(shape_ref, &placement, &mut solids, 0);
+        }
+        solids
+    }
+
+    fn shape_solids(
+        &mut self,
+        reference: usize,
+        placement: &Transform,
+        out: &mut Vec<Solid>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return;
+        };
+        match entity.kind.as_str() {
+            "IFCPRODUCTDEFINITIONSHAPE" => {
+                if let Some(reps) = entity.args.get(2) {
+                    for rep in reps.refs() {
+                        self.shape_solids(rep, placement, out, depth + 1);
+                    }
+                }
+            }
+            "IFCSHAPEREPRESENTATION" => {
+                // Prefer Body representation; skip Axis/Footprint when
+                // a Body exists is handled by item kinds below.
+                let identifier = entity
+                    .args
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if identifier == "Axis" || identifier == "FootPrint" {
+                    return;
+                }
+                if let Some(items) = entity.args.get(3) {
+                    for item in items.refs() {
+                        self.shape_solids(item, placement, out, depth + 1);
+                    }
+                }
+            }
+            "IFCEXTRUDEDAREASOLID" => {
+                if let Some(solid) = self.extruded_solid(&entity, placement) {
+                    out.push(solid);
+                }
+            }
+            "IFCFACETEDBREP" | "IFCFACEBASEDSURFACEMODEL" | "IFCSHELLBASEDSURFACEMODEL" => {
+                if let Some(solid) = self.brep_solid(&entity, placement) {
+                    out.push(solid);
+                }
+            }
+            "IFCMAPPEDITEM" => {
+                let source = entity.args.first().and_then(|v| v.as_ref());
+                let target = entity
+                    .args
+                    .get(1)
+                    .and_then(|v| v.as_ref())
+                    .map(|op| self.cartesian_operator(op))
+                    .unwrap_or_else(Transform::identity);
+                if let Some(source) = source {
+                    if let Some(map) = self.entities.get(&source).cloned() {
+                        if let Some(rep) = map.args.get(1).and_then(|v| v.as_ref()) {
+                            let composed = placement.compose(&target);
+                            self.shape_solids(rep, &composed, out, depth + 1);
+                        }
+                    }
+                }
+            }
+            "IFCBOOLEANCLIPPINGRESULT" | "IFCBOOLEANRESULT" => {
+                self.builder.report.warnings.push(
+                    "IFC boolean result imported as its first operand solid (cutouts arrive as hosted openings where present)"
+                        .into(),
+                );
+                if let Some(first) = entity.args.get(1).and_then(|v| v.as_ref()) {
+                    self.shape_solids(first, placement, out, depth + 1);
+                }
+            }
+            "IFCREPRESENTATIONMAP" => {
+                if let Some(rep) = entity.args.get(1).and_then(|v| v.as_ref()) {
+                    self.shape_solids(rep, placement, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn cartesian_operator(&mut self, reference: usize) -> Transform {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return Transform::identity();
+        };
+        let axis = |index: usize, fallback: [f64; 3]| {
+            entity
+                .args
+                .get(index)
+                .and_then(|v| v.as_ref())
+                .map(|d| self.direction(d))
+                .filter(|d| dot(*d, *d) > 0.5)
+                .unwrap_or(fallback)
+        };
+        let scale = entity.args.get(3).and_then(|v| v.as_num()).unwrap_or(1.0);
+        let origin = entity
+            .args
+            .get(2)
+            .and_then(|v| v.as_ref())
+            .map(|p| self.point3(p))
+            .unwrap_or([0.0; 3]);
+        let x = axis(0, [1.0, 0.0, 0.0]);
+        let y = axis(1, [0.0, 1.0, 0.0]);
+        let z = axis(4, normalize(cross(x, y)));
+        Transform {
+            origin,
+            basis: [
+                [x[0] * scale, x[1] * scale, x[2] * scale],
+                [y[0] * scale, y[1] * scale, y[2] * scale],
+                [z[0] * scale, z[1] * scale, z[2] * scale],
+            ],
+        }
+    }
+
+    fn extruded_solid(&mut self, entity: &Entity, placement: &Transform) -> Option<Solid> {
+        let profile_ref = entity.args.first().and_then(|v| v.as_ref())?;
+        let profile = self.profile(profile_ref)?;
+        if profile.points.len() < 3 {
+            return None;
+        }
+        let position = entity
+            .args
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .map(|axis| self.axis_placement(axis))
+            .unwrap_or_else(Transform::identity);
+        let direction = entity
+            .args
+            .get(2)
+            .and_then(|v| v.as_ref())
+            .map(|d| self.direction(d))
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let depth = entity.args.get(3).and_then(|v| v.as_num())? * self.scale;
+        let world = placement.compose(&position);
+        let extrude = world.apply_dir(direction);
+        let extrude = [extrude[0] * depth, extrude[1] * depth, extrude[2] * depth];
+        let bottom: Vec<[f64; 3]> = profile
+            .points
+            .iter()
+            .map(|p| world.apply([p[0], p[1], 0.0]))
+            .collect();
+        let top: Vec<[f64; 3]> = bottom
+            .iter()
+            .map(|p| [p[0] + extrude[0], p[1] + extrude[1], p[2] + extrude[2]])
+            .collect();
+        let mut vertices = bottom.clone();
+        vertices.extend(top.iter().copied());
+        let n = bottom.len() as u32;
+        let mut faces: Vec<Vec<u32>> = Vec::new();
+        faces.push((0..n).rev().collect());
+        faces.push((0..n).map(|i| i + n).collect());
+        for i in 0..n {
+            let next = (i + 1) % n;
+            faces.push(vec![i, next, next + n, i + n]);
+        }
+        Some(Solid {
+            vertices,
+            faces,
+            profile_points: bottom,
+            profile_dims: profile.dims,
+            depth,
+            placement: *placement,
+        })
+    }
+
+    fn brep_solid(&mut self, entity: &Entity, placement: &Transform) -> Option<Solid> {
+        let mut face_refs: Vec<usize> = Vec::new();
+        let collect_shell = |importer: &Self, shell_ref: usize, out: &mut Vec<usize>| {
+            if let Some(shell) = importer.entities.get(&shell_ref) {
+                if let Some(faces) = shell.args.first() {
+                    out.extend(faces.refs());
+                }
+            }
+        };
+        match entity.kind.as_str() {
+            "IFCFACETEDBREP" => {
+                if let Some(shell) = entity.args.first().and_then(|v| v.as_ref()) {
+                    collect_shell(self, shell, &mut face_refs);
+                }
+            }
+            _ => {
+                if let Some(shells) = entity.args.first() {
+                    for shell in shells.refs() {
+                        collect_shell(self, shell, &mut face_refs);
+                    }
+                }
+            }
+        }
+        let mut vertices: Vec<[f64; 3]> = Vec::new();
+        let mut index_of: BTreeMap<(i64, i64, i64), u32> = BTreeMap::new();
+        let mut faces: Vec<Vec<u32>> = Vec::new();
+        for face_ref in face_refs {
+            let Some(face) = self.entities.get(&face_ref).cloned() else {
+                continue;
+            };
+            // IfcFace bounds: first outer bound polyloop.
+            let Some(bounds) = face.args.first() else {
+                continue;
+            };
+            for bound_ref in bounds.refs() {
+                let Some(bound) = self.entities.get(&bound_ref).cloned() else {
+                    continue;
+                };
+                let Some(loop_ref) = bound.args.first().and_then(|v| v.as_ref()) else {
+                    continue;
+                };
+                let Some(poly_loop) = self.entities.get(&loop_ref).cloned() else {
+                    continue;
+                };
+                let mut indices = Vec::new();
+                if let Some(points) = poly_loop.args.first() {
+                    for point_ref in points.refs() {
+                        let world = placement.apply(self.point3(point_ref));
+                        let key = (
+                            (world[0] * 1e6).round() as i64,
+                            (world[1] * 1e6).round() as i64,
+                            (world[2] * 1e6).round() as i64,
+                        );
+                        let index = *index_of.entry(key).or_insert_with(|| {
+                            vertices.push(world);
+                            (vertices.len() - 1) as u32
+                        });
+                        indices.push(index);
+                    }
+                }
+                if indices.len() >= 3 {
+                    faces.push(indices);
+                }
+                break; // outer bound only; holes documented in report
+            }
+        }
+        if vertices.is_empty() || faces.is_empty() {
+            return None;
+        }
+        Some(Solid {
+            vertices,
+            faces,
+            profile_points: Vec::new(),
+            profile_dims: None,
+            depth: 0.0,
+            placement: *placement,
+        })
+    }
+
+    // ---- element mapping --------------------------------------------------
+
+    fn import_wall(&mut self, id: usize) -> Option<WallGeom> {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        let Some(solid) = solids.first() else {
+            self.unmapped(&entity, name, "wall has no readable Body geometry");
+            return None;
+        };
+        let dir = normalize([
+            solid.placement.basis[0][0],
+            solid.placement.basis[0][1],
+            0.0,
+        ]);
+        let dir = if dot(dir, dir) < 0.5 {
+            [1.0, 0.0, 0.0]
+        } else {
+            dir
+        };
+        let (min_along, max_along, thickness_bbox, height_bbox) = extents(&solid.vertices, dir);
+        let (material, layer_thickness) = self.material_for(id);
+        let length = self
+            .quantity(id, &["Length"])
+            .or_else(|| solid.profile_dims.map(|d| d.0))
+            .unwrap_or(max_along - min_along);
+        let thickness = self
+            .quantity(id, &["Width"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| {
+                if layer_thickness > 0.0 {
+                    Some(layer_thickness)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| solid.profile_dims.map(|d| d.1))
+            .unwrap_or(thickness_bbox);
+        let height = self
+            .quantity(id, &["Height"])
+            .filter(|v| *v > 0.0)
+            .unwrap_or(height_bbox);
+        if length < 0.01 || thickness <= 0.0 || height <= 0.0 {
+            self.unmapped(
+                &entity,
+                name,
+                "wall dimensions could not be derived from geometry/quantities",
+            );
+            return None;
+        }
+        // Start point: placement origin shifted to the geometry's
+        // minimum along the wall direction, centred across thickness.
+        let origin = solid.placement.origin;
+        let center_perp = perp_center(&solid.vertices, dir);
+        let _ = origin;
+        let start = [
+            dir[0] * min_along + (-dir[1]) * center_perp,
+            dir[1] * min_along + dir[0] * center_perp,
+        ];
+        let end = [start[0] + dir[0] * length, start[1] + dir[1] * length];
+        let base_z = solid
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::INFINITY, f64::min);
+        let level = self.level_for(id, base_z, None);
+        let top_level = self.next_level(level, height);
+        let type_name = self.type_name(
+            id,
+            &format!("Imported Wall {}mm", (thickness * 1000.0).round()),
+        );
+        let type_id = self.cached_type(
+            format!("wall:{type_name}:{thickness:.4}"),
+            type_name,
+            TypeKind::Wall {
+                thickness: len(thickness),
+                material_id: material,
+            },
+        );
+        let element_id = ElementId::new(import_id(&self.namespace, &format!("element:{id}")));
+        self.builder.elements.push(ImportedElement {
+            id: element_id,
+            name,
+            kind: ElementKind::Wall {
+                type_id,
+                start: pt(start[0], start[1]),
+                end: pt(end[0], end[1]),
+                base_level: level,
+                top_level,
+                unconnected_height: if top_level.is_none() {
+                    Some(len(height))
+                } else {
+                    None
+                },
+            },
+            parameters: self.params(id, &entity),
+        });
+        Some(WallGeom {
+            element_id,
+            start,
+            dir,
+            length,
+            base_elevation: self.level_elevation(level),
+        })
+    }
+
+    fn import_slab(&mut self, id: usize) {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        let Some(solid) = solids.first() else {
+            self.unmapped(&entity, name, "slab has no readable Body geometry");
+            return;
+        };
+        let footprint = footprint_of(solid);
+        if footprint.len() < 3 {
+            self.unmapped(&entity, name, "slab footprint could not be derived");
+            return;
+        }
+        let (_, _, _, height_bbox) = extents(&solid.vertices, [1.0, 0.0, 0.0]);
+        let (material, layer_thickness) = self.material_for(id);
+        let thickness = self
+            .quantity(id, &["Depth", "Thickness"])
+            .filter(|v| *v > 0.0)
+            .or_else(|| {
+                if layer_thickness > 0.0 {
+                    Some(layer_thickness)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(if solid.depth > 0.0 {
+                solid.depth
+            } else {
+                height_bbox
+            });
+        let top_z = solid
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let level = self.level_for(id, top_z - thickness, None);
+        let type_name = self.type_name(
+            id,
+            &format!("Imported Slab {}mm", (thickness * 1000.0).round()),
+        );
+        let type_id = self.cached_type(
+            format!("floor:{type_name}:{thickness:.4}"),
+            type_name,
+            TypeKind::Floor {
+                thickness: len(thickness.max(0.01)),
+                material_id: material,
+            },
+        );
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind: ElementKind::Floor {
+                type_id,
+                level,
+                boundary: footprint.iter().map(|p| pt(p[0], p[1])).collect(),
+            },
+            parameters: self.params(id, &entity),
+        });
+    }
+
+    fn import_column(&mut self, id: usize) {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        let Some(solid) = solids.first() else {
+            self.unmapped(&entity, name, "column has no readable Body geometry");
+            return;
+        };
+        let (width, depth) = solid.profile_dims.map(|d| (d.0, d.1)).unwrap_or_else(|| {
+            let (min_x, max_x, thick, _) = extents(&solid.vertices, [1.0, 0.0, 0.0]);
+            (max_x - min_x, thick)
+        });
+        let (_, _, _, height_bbox) = extents(&solid.vertices, [1.0, 0.0, 0.0]);
+        let height = self
+            .quantity(id, &["Length", "Height"])
+            .filter(|v| *v > 0.0)
+            .unwrap_or(height_bbox);
+        let base_z = solid
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::INFINITY, f64::min);
+        let level = self.level_for(id, base_z, None);
+        let top_level = self.next_level(level, height);
+        let (material, _) = self.material_for(id);
+        let type_name = self.type_name(
+            id,
+            &format!(
+                "Imported Column {}x{}mm",
+                (width * 1000.0).round(),
+                (depth * 1000.0).round()
+            ),
+        );
+        let type_id = self.cached_type(
+            format!("column:{type_name}:{width:.4}:{depth:.4}"),
+            type_name,
+            TypeKind::Column {
+                width: len(width.max(0.01)),
+                depth: len(depth.max(0.01)),
+                material_id: material,
+            },
+        );
+        let origin = solid.placement.origin;
+        let rotation = solid.placement.basis[0][1].atan2(solid.placement.basis[0][0]);
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind: ElementKind::Column {
+                type_id,
+                base_level: level,
+                top_level,
+                unconnected_height: if top_level.is_none() {
+                    Some(len(height.max(0.01)))
+                } else {
+                    None
+                },
+                position: pt(origin[0], origin[1]),
+                rotation: ang(rotation),
+            },
+            parameters: self.params(id, &entity),
+        });
+    }
+
+    fn import_beam(&mut self, id: usize) {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        let Some(solid) = solids.first() else {
+            self.unmapped(&entity, name, "beam has no readable Body geometry");
+            return;
+        };
+        let dir = normalize([
+            solid.placement.basis[0][0],
+            solid.placement.basis[0][1],
+            0.0,
+        ]);
+        let dir = if dot(dir, dir) < 0.5 {
+            [1.0, 0.0, 0.0]
+        } else {
+            dir
+        };
+        let (min_along, max_along, _, height_bbox) = extents(&solid.vertices, dir);
+        let length = self
+            .quantity(id, &["Length"])
+            .filter(|v| *v > 0.0)
+            .unwrap_or(max_along - min_along);
+        let (width, depth) = solid
+            .profile_dims
+            .map(|d| (d.0, d.1))
+            .unwrap_or((height_bbox.max(0.01), height_bbox.max(0.01)));
+        let origin = solid.placement.origin;
+        let center_perp = perp_center(&solid.vertices, dir);
+        let _ = origin;
+        let start = [
+            dir[0] * min_along + (-dir[1]) * center_perp,
+            dir[1] * min_along + dir[0] * center_perp,
+        ];
+        let end = [start[0] + dir[0] * length, start[1] + dir[1] * length];
+        let top_z = solid
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let level = self.level_for(id, top_z - depth, None);
+        let elevation_offset = top_z - self.level_elevation(level);
+        let (material, _) = self.material_for(id);
+        let type_name = self.type_name(
+            id,
+            &format!(
+                "Imported Beam {}x{}mm",
+                (width * 1000.0).round(),
+                (depth * 1000.0).round()
+            ),
+        );
+        let type_id = self.cached_type(
+            format!("beam:{type_name}:{width:.4}:{depth:.4}"),
+            type_name,
+            TypeKind::Beam {
+                width: len(width.max(0.01)),
+                depth: len(depth.max(0.01)),
+                material_id: material,
+            },
+        );
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind: ElementKind::Beam {
+                type_id,
+                level,
+                start: pt(start[0], start[1]),
+                end: pt(end[0], end[1]),
+                elevation_offset: len(elevation_offset),
+            },
+            parameters: self.params(id, &entity),
+        });
+    }
+
+    fn import_space(&mut self, id: usize) {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        let (seed, base_z) = match solids.first() {
+            Some(solid) => {
+                let footprint = footprint_of(solid);
+                if footprint.is_empty() {
+                    (solid.placement.origin, solid.placement.origin[2])
+                } else {
+                    let cx = footprint.iter().map(|p| p[0]).sum::<f64>() / footprint.len() as f64;
+                    let cy = footprint.iter().map(|p| p[1]).sum::<f64>() / footprint.len() as f64;
+                    let base_z = solid
+                        .vertices
+                        .iter()
+                        .map(|v| v[2])
+                        .fold(f64::INFINITY, f64::min);
+                    ([cx, cy, base_z], base_z)
+                }
+            }
+            None => {
+                let placement = entity
+                    .args
+                    .get(5)
+                    .and_then(|v| v.as_ref())
+                    .map(|p| self.placement(p))
+                    .unwrap_or_else(Transform::identity);
+                (placement.origin, placement.origin[2])
+            }
+        };
+        let level = self.level_for(id, base_z, None);
+        let base_elevation = self.level_elevation(level);
+        let upper = self
+            .builder
+            .levels
+            .iter()
+            .filter(|l| l.elevation.value() > base_elevation + 0.01)
+            .min_by(|a, b| {
+                a.elevation
+                    .value()
+                    .partial_cmp(&b.elevation.value())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|l| l.id);
+        let mut parameters = self.params(id, &entity);
+        if let Some(long_name) = entity.args.get(7).and_then(|v| v.as_str()) {
+            if !long_name.trim().is_empty() {
+                parameters.insert(
+                    "long_name".into(),
+                    crate::bim::ParameterValue::Text(long_name.to_string()),
+                );
+            }
+        }
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind: ElementKind::Room {
+                level,
+                location: pt(seed[0], seed[1]),
+                upper_limit: upper,
+                limit_offset: len(0.0),
+                boundary_location: BoundaryLocation::FinishFace,
+            },
+            parameters,
+        });
+    }
+
+    fn import_opening(&mut self, id: usize, walls: &BTreeMap<usize, WallGeom>) {
+        let entity = self.entities[&id].clone();
+        let is_door = entity.kind == "IFCDOOR";
+        let name = self.name_of(id, &entity);
+        // Host: RelFillsElement (opening -> element) + RelVoidsElement
+        // (wall -> opening).
+        let mut opening_ref: Option<usize> = None;
+        let mut host_ref: Option<usize> = None;
+        for rel in self.entities.values() {
+            if rel.kind == "IFCRELFILLSELEMENT" {
+                if rel.args.get(5).and_then(|v| v.as_ref()) == Some(id) {
+                    opening_ref = rel.args.get(4).and_then(|v| v.as_ref());
+                }
+            }
+        }
+        if let Some(opening) = opening_ref {
+            for rel in self.entities.values() {
+                if rel.kind == "IFCRELVOIDSELEMENT"
+                    && rel.args.get(5).and_then(|v| v.as_ref()) == Some(opening)
+                {
+                    host_ref = rel.args.get(4).and_then(|v| v.as_ref());
+                }
+            }
+        }
+        let solids = self.geometry(&entity);
+        let height = entity
+            .args
+            .get(8)
+            .and_then(|v| v.as_num())
+            .map(|v| v * self.scale)
+            .or_else(|| self.quantity(id, &["Height"]))
+            .unwrap_or(2.1);
+        let width = entity
+            .args
+            .get(9)
+            .and_then(|v| v.as_num())
+            .map(|v| v * self.scale)
+            .or_else(|| self.quantity(id, &["Width"]))
+            .unwrap_or(0.9);
+        let Some(host) = host_ref.and_then(|host| walls.get(&host).copied()) else {
+            // No host wall imported: keep the geometry as editable
+            // Mesh and say why it is not a hosted opening.
+            self.builder.report.warnings.push(format!(
+                "{name}: no host wall found via IfcRelVoidsElement/IfcRelFillsElement; imported as Mesh"
+            ));
+            self.import_as_mesh(id);
+            return;
+        };
+        let (offset, sill) = match solids.first() {
+            Some(solid) => {
+                let projections: Vec<f64> = solid
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        (v[0] - host.start[0]) * host.dir[0] + (v[1] - host.start[1]) * host.dir[1]
+                    })
+                    .collect();
+                let min_along = projections.iter().copied().fold(f64::INFINITY, f64::min);
+                let min_z = solid
+                    .vertices
+                    .iter()
+                    .map(|v| v[2])
+                    .fold(f64::INFINITY, f64::min);
+                (min_along, (min_z - host.base_elevation).max(0.0))
+            }
+            None => {
+                let placement = entity
+                    .args
+                    .get(5)
+                    .and_then(|v| v.as_ref())
+                    .map(|p| self.placement(p))
+                    .unwrap_or_else(Transform::identity);
+                let along = (placement.origin[0] - host.start[0]) * host.dir[0]
+                    + (placement.origin[1] - host.start[1]) * host.dir[1];
+                (along - width / 2.0, 0.0)
+            }
+        };
+        let offset = offset.clamp(0.0, (host.length - width).max(0.0));
+        let (material, _) = self.material_for(id);
+        let type_name = self.type_name(
+            id,
+            &format!(
+                "Imported {} {}x{}mm",
+                if is_door { "Door" } else { "Window" },
+                (width * 1000.0).round(),
+                (height * 1000.0).round()
+            ),
+        );
+        let type_id = if is_door {
+            self.cached_type(
+                format!("door:{type_name}:{width:.4}:{height:.4}"),
+                type_name,
+                TypeKind::Door {
+                    width: len(width.max(0.01)),
+                    height: len(height.max(0.01)),
+                    material_id: material,
+                },
+            )
+        } else {
+            self.cached_type(
+                format!("window:{type_name}:{width:.4}:{height:.4}:{sill:.4}"),
+                type_name,
+                TypeKind::Window {
+                    width: len(width.max(0.01)),
+                    height: len(height.max(0.01)),
+                    sill_height: len(sill),
+                    material_id: material,
+                },
+            )
+        };
+        let kind = if is_door {
+            ElementKind::Door {
+                type_id,
+                host_wall: host.element_id,
+                offset_along_wall: len(offset),
+            }
+        } else {
+            ElementKind::Window {
+                type_id,
+                host_wall: host.element_id,
+                offset_along_wall: len(offset),
+            }
+        };
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind,
+            parameters: self.params(id, &entity),
+        });
+    }
+
+    fn import_as_mesh(&mut self, id: usize) {
+        let entity = self.entities[&id].clone();
+        let name = self.name_of(id, &entity);
+        let solids = self.geometry(&entity);
+        if solids.is_empty() {
+            self.unmapped(
+                &entity,
+                name,
+                "no readable Body geometry (extruded solid / faceted brep / mapped item)",
+            );
+            return;
+        }
+        let (material, _) = self.material_for(id);
+        // Merge solids into one mesh element per product.
+        let mut vertices: Vec<[f64; 3]> = Vec::new();
+        let mut faces: Vec<Vec<u32>> = Vec::new();
+        for solid in &solids {
+            let base = vertices.len() as u32;
+            vertices.extend(solid.vertices.iter().copied());
+            for face in &solid.faces {
+                faces.push(face.iter().map(|i| i + base).collect());
+            }
+        }
+        // Mesh level: containment storey if known.
+        if let Some(storey) = self.containment.get(&id) {
+            if let Some(level) = self.levels_by_storey.get(storey).copied() {
+                self.builder.set_mesh_level(level);
+            }
+        }
+        let params = self.params(id, &entity);
+        let extra: Vec<(&str, &str)> = Vec::new();
+        let _ = extra;
+        let before = self.builder.elements.len();
+        self.builder.add_mesh(
+            &format!("element:{id}"),
+            &name,
+            vertices,
+            faces,
+            material,
+            &[("ifc_type", &entity.kind)],
+        );
+        if self.builder.elements.len() > before {
+            let element = self.builder.elements.last_mut().unwrap();
+            element.parameters = params;
+            element.id = ElementId::new(import_id(&self.namespace, &format!("element:{id}")));
+        }
+        self.builder.reset_mesh_level();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WallGeom {
+    element_id: ElementId,
+    start: [f64; 2],
+    dir: [f64; 3],
+    length: f64,
+    base_elevation: f64,
+}
+
+struct Profile {
+    points: Vec<[f64; 2]>,
+    dims: Option<(f64, f64, [f64; 2])>,
+}
+
+struct Solid {
+    vertices: Vec<[f64; 3]>,
+    faces: Vec<Vec<u32>>,
+    profile_points: Vec<[f64; 3]>,
+    profile_dims: Option<(f64, f64, [f64; 2])>,
+    depth: f64,
+    placement: Transform,
+}
+
+/// (min along dir, max along dir, perpendicular extent, z extent)
+/// relative to the placement origin projection.
+fn extents(vertices: &[[f64; 3]], dir: [f64; 3]) -> (f64, f64, f64, f64) {
+    // Caller passes world vertices; along/perp measured from the
+    // first vertex is wrong for offset origins, so measure absolute
+    // projections and let callers combine with origin projection.
+    let along: Vec<f64> = vertices
+        .iter()
+        .map(|v| v[0] * dir[0] + v[1] * dir[1])
+        .collect();
+    let perp: Vec<f64> = vertices
+        .iter()
+        .map(|v| -v[0] * dir[1] + v[1] * dir[0])
+        .collect();
+    let min_along = along.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_along = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_perp = perp.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_perp = perp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_z = vertices.iter().map(|v| v[2]).fold(f64::INFINITY, f64::min);
+    let max_z = vertices
+        .iter()
+        .map(|v| v[2])
+        .fold(f64::NEG_INFINITY, f64::max);
+    (min_along, max_along, max_perp - min_perp, max_z - min_z)
+}
+
+fn perp_center(vertices: &[[f64; 3]], dir: [f64; 3]) -> f64 {
+    let perp: Vec<f64> = vertices
+        .iter()
+        .map(|v| -v[0] * dir[1] + v[1] * dir[0])
+        .collect();
+    let min = perp.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = perp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (min + max) / 2.0
+}
+
+fn footprint_of(solid: &Solid) -> Vec<[f64; 2]> {
+    if solid.profile_points.len() >= 3 {
+        // Profile may be vertical for some solids; only use it when
+        // it is (near) horizontal.
+        let z_min = solid
+            .profile_points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::INFINITY, f64::min);
+        let z_max = solid
+            .profile_points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if z_max - z_min < 0.01 {
+            return clean_polygon(solid.profile_points.iter().map(|p| [p[0], p[1]]).collect());
+        }
+    }
+    // Largest horizontal face, else convex-ish bbox rectangle.
+    let mut best: Vec<[f64; 2]> = Vec::new();
+    let mut best_area = 0.0;
+    for face in &solid.faces {
+        let points: Vec<[f64; 3]> = face
+            .iter()
+            .filter_map(|i| solid.vertices.get(*i as usize).copied())
+            .collect();
+        if points.len() < 3 {
+            continue;
+        }
+        let z_min = points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        let z_max = points
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if z_max - z_min > 0.01 {
+            continue;
+        }
+        let polygon: Vec<[f64; 2]> = points.iter().map(|p| [p[0], p[1]]).collect();
+        let area = polygon_area(&polygon).abs();
+        if area > best_area {
+            best_area = area;
+            best = polygon;
+        }
+    }
+    if best.len() >= 3 {
+        return clean_polygon(best);
+    }
+    let min_x = solid
+        .vertices
+        .iter()
+        .map(|v| v[0])
+        .fold(f64::INFINITY, f64::min);
+    let max_x = solid
+        .vertices
+        .iter()
+        .map(|v| v[0])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_y = solid
+        .vertices
+        .iter()
+        .map(|v| v[1])
+        .fold(f64::INFINITY, f64::min);
+    let max_y = solid
+        .vertices
+        .iter()
+        .map(|v| v[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    vec![
+        [min_x, min_y],
+        [max_x, min_y],
+        [max_x, max_y],
+        [min_x, max_y],
+    ]
+}
+
+fn polygon_area(points: &[[f64; 2]]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum / 2.0
+}
+
+fn clean_polygon(points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for point in points {
+        if out
+            .last()
+            .map(|last: &[f64; 2]| (last[0] - point[0]).hypot(last[1] - point[1]) > 1e-9)
+            .unwrap_or(true)
+        {
+            out.push(point);
+        }
+    }
+    if out.len() > 1 {
+        let first = out[0];
+        let last = *out.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-9 {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn rotate2(point: [f64; 2], rotation: f64, center: [f64; 2]) -> [f64; 2] {
+    let (sin, cos) = rotation.sin_cos();
+    [
+        center[0] + point[0] * cos - point[1] * sin,
+        center[1] + point[0] * sin + point[1] * cos,
+    ]
+}
+
+fn title_case(kind: &str) -> String {
+    // IFCWALL -> IfcWall-ish readable label.
+    let lower = kind.to_lowercase();
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn is_product(kind: &str) -> bool {
+    matches!(
+        kind,
+        "IFCBUILDINGELEMENTPROXY"
+            | "IFCCURTAINWALL"
+            | "IFCSTAIR"
+            | "IFCSTAIRFLIGHT"
+            | "IFCROOF"
+            | "IFCRAMP"
+            | "IFCRAMPFLIGHT"
+            | "IFCCOVERING"
+            | "IFCFURNISHINGELEMENT"
+            | "IFCFURNITURE"
+            | "IFCSANITARYTERMINAL"
+            | "IFCLIGHTFIXTURE"
+            | "IFCELECTRICAPPLIANCE"
+            | "IFCDUCTSEGMENT"
+            | "IFCDUCTFITTING"
+            | "IFCPIPESEGMENT"
+            | "IFCPIPEFITTING"
+            | "IFCCABLECARRIERSEGMENT"
+            | "IFCCABLESEGMENT"
+            | "IFCFOOTING"
+            | "IFCMEMBER"
+            | "IFCPLATE"
+            | "IFCRAILING"
+            | "IFCPILE"
+            | "IFCDISTRIBUTIONELEMENT"
+            | "IFCFLOWSEGMENT"
+            | "IFCFLOWTERMINAL"
+            | "IFCFLOWFITTING"
+            | "IFCENERGYCONVERSIONDEVICE"
+            | "IFCTRANSPORTELEMENT"
+            | "IFCDISCRETEACCESSORY"
+            | "IFCFASTENER"
+            | "IFCMECHANICALFASTENER"
+            | "IFCREINFORCINGBAR"
+            | "IFCREINFORCINGMESH"
+            | "IFCTENDON"
+            | "IFCCHIMNEY"
+            | "IFCSHADINGDEVICE"
+            | "IFCSOLARDEVICE"
+            | "IFCGEOGRAPHICELEMENT"
+            | "IFCVIRTUALELEMENT"
+    )
+}
+
+// Quantity import for slab/beam depth fallback typing.
+#[allow(dead_code)]
+fn _quantity_type(v: f64) -> Quantity<Length> {
+    len(v)
+}

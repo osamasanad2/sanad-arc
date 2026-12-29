@@ -410,6 +410,42 @@ impl DisciplineShape {
     }
 }
 
+/// SA-048 stair plan shape (owner picker). Placement stays two
+/// clicks (start = bottom/entry, end = direction + overall run);
+/// the core derives flights/treads per shape deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StairShape {
+    #[default]
+    Straight,
+    /// Two flights at 90 degrees with a landing.
+    LShape,
+    /// Two parallel flights returning 180 degrees with a landing.
+    UShape,
+    /// Full-turn spiral around a centre (start/end = diameter).
+    Spiral,
+    /// Quarter-turn curved flight (radius = run).
+    Curved,
+    /// Two interleaved straight flights in opposite directions.
+    Scissor,
+    /// L plan with triangular winder treads at the corner.
+    Winder,
+}
+
+impl StairShape {
+    pub fn key(&self) -> &'static str {
+        match self {
+            StairShape::Straight => "straight",
+            StairShape::LShape => "l_shape",
+            StairShape::UShape => "u_shape",
+            StairShape::Spiral => "spiral",
+            StairShape::Curved => "curved",
+            StairShape::Scissor => "scissor",
+            StairShape::Winder => "winder",
+        }
+    }
+}
+
 /// SA-030 roof form over a footprint polygon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -566,7 +602,9 @@ pub enum ElementKind {
         start: Point2,
         end: Point2,
     },
-    /// SA-030 straight stair run: start = bottom, end = top of run.
+    /// SA-030 stair: start = bottom/entry, end = direction + run.
+    /// SA-048 shape selects the plan form (default straight, so old
+    /// saved projects deserialize unchanged).
     Stair {
         type_id: TypeId,
         start: Point2,
@@ -574,6 +612,8 @@ pub enum ElementKind {
         base_level: LevelId,
         top_level: Option<LevelId>,
         unconnected_height: Option<Quantity<Length>>,
+        #[serde(default)]
+        shape: StairShape,
     },
     /// SA-030 roof over a footprint; pitch in radians (0 for flat).
     Roof {
@@ -1433,6 +1473,7 @@ impl Project {
                 base_level,
                 top_level,
                 unconnected_height,
+                shape,
             } => {
                 self.require_type("stair.type_not_found", *type_id, "stair")?;
                 let run = start.distance_to(end);
@@ -1444,7 +1485,12 @@ impl Project {
                 }
                 let rise =
                     self.check_span("stair", *base_level, *top_level, *unconnected_height)?;
-                let computed = crate::circulation::stair_steps(rise, run);
+                let width = match self.type_by_id(*type_id).map(|t| &t.kind) {
+                    Some(TypeKind::Stair { width, .. }) => width.value(),
+                    _ => 1.0,
+                };
+                let path = crate::circulation::stair_path_length(*shape, run, width);
+                let computed = crate::circulation::stair_steps(rise, path);
                 if computed.tread_depth < 0.20 {
                     return Err(err(
                         "stair.tread_too_shallow",

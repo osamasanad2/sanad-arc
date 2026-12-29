@@ -27,6 +27,8 @@ import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
+import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
+import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
@@ -40,6 +42,7 @@ import {
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
   type ProjectState, type RefPointState, type Tool, type ViewDef, type AnalysisOverlay,
+  type StairShape,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -277,6 +280,7 @@ export default function App(): JSX.Element {
   const [response, setResponse] = useState<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>('wall');
+  const [stairShape, setStairShape] = useState<StairShape>('straight');
   const [view, setView] = useState<PlanView>({ scale: 40, ox: 80, oy: 420 });
   const [cursor, setCursor] = useState<Point | null>(null);
   const [wallStart, setWallStart] = useState<Point | null>(null);
@@ -351,6 +355,7 @@ export default function App(): JSX.Element {
   const [envOpen, setEnvOpen] = useState(false);
   const [levelElevOpen, setLevelElevOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   // SA-044 double-click inline rename target (2D / 3D / browser).
   const [renameTarget, setRenameTarget] = useState<
     { id: string; name: string; x: number; y: number } | null>(null);
@@ -1327,6 +1332,37 @@ export default function App(): JSX.Element {
       y: modifyOpts.moveDistance * Math.sin(a), z: modifyOpts.moveZ });
   }, [selectionIdsNow, modifyOpts, edit3dMove, s]);
 
+  // SA-048: import an exchange file through the core (IFC/OBJ/glTF/
+  // GLB/STL/DXF/ASCII FBX). Proprietary files return export guidance
+  // from the core. Imported items are editable model elements.
+  const importExchangeFile = useCallback(async (
+    file: File, unitScale: number, yUp: boolean,
+  ): Promise<ImportOutcome> => {
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    if (!state?.initialized) {
+      const name = file.name.replace(/\.[^.]+$/, '') || 'Imported project';
+      const res = execute({ type: 'CreateProject', id: crypto.randomUUID(), name });
+      if (res?.status !== 'ok') return { error: res?.message ?? 'Create project first.' };
+      createDefaults(res.state);
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const res = dispatch({
+      contract_version: 1, op: 'import_file', import_format: ext,
+      file_name: file.name, content_base64: btoa(binary),
+      unit_scale: unitScale, y_up: yUp,
+      target_level: activeLevelId ?? baseLevelId ?? undefined,
+    });
+    if (res?.status === 'ok') {
+      open3d();
+      return { report: res.import_report };
+    }
+    return { error: res?.message ?? 'Import failed.' };
+  }, [state?.initialized, execute, createDefaults, dispatch, activeLevelId, baseLevelId, open3d]);
+
   const activateTool = useCallback((next: Tool) => {
     setTool(next);
     setWallStart(null);
@@ -1429,6 +1465,7 @@ export default function App(): JSX.Element {
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
+      case 'import:open': setImportOpen(true); setFileMenuOpen(false); break;
       case 'sevc:open': setHistoryOpen(true); break;
       case 'ai:open': setAiMode('ask'); break;
       case 'ai:propose': setAiMode('propose'); break;
@@ -1501,6 +1538,7 @@ export default function App(): JSX.Element {
       case 'SAVE': saveNow(); break;
       case 'NEW': newProject(); break;
       case 'OPEN': fileInputRef.current?.click(); break;
+      case 'IMPORT': case 'IFC': setImportOpen(true); break;
       case 'EXPORT': exportFile(); break;
       case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setLevelElevOpen(true); else setHint(s.needProject); break;
       case 'UNITS': setDialog('units'); break;
@@ -2161,8 +2199,11 @@ export default function App(): JSX.Element {
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(),
         name: tool === 'stair' ? 'Stair' : 'Ramp',
-        kind: { kind: tool, type_id: chosenType(tool)!.id, start: wallStart, end: p,
-          base_level: baseId, top_level: topId, unconnected_height: null },
+        kind: tool === 'stair'
+          ? { kind: 'stair', type_id: chosenType(tool)!.id, start: wallStart, end: p,
+              base_level: baseId, top_level: topId, unconnected_height: null, shape: stairShape }
+          : { kind: 'ramp', type_id: chosenType(tool)!.id, start: wallStart, end: p,
+              base_level: baseId, top_level: topId, unconnected_height: null },
       });
       if (res?.status === 'ok') setWallStart(null);
     } else if (tool === 'floor' || tool === 'roof' || tool === 'ceiling') {
@@ -2493,6 +2534,8 @@ export default function App(): JSX.Element {
     }
     if (k.kind === 'stair') {
       const c = (state?.stairs ?? []).find((x) => x.element_id === selected.id);
+      const shapeDef = STAIR_SHAPES.find((sh) => sh.key === (k.shape ?? 'straight'));
+      if (shapeDef) rows.push([t.props.shape, rtl ? shapeDef.ar : shapeDef.en]);
       if (c) {
         rows.push([t.props.rise, uLen(c.total_rise_m)]);
         rows.push([t.props.run, uLen(c.run_m)]);
@@ -2857,6 +2900,11 @@ export default function App(): JSX.Element {
 
       {/* SA-042 Modify options: floating panel under the Modify strip
           (AutoCAD/Revit style), EN/AR, works in 2D and 3D. */}
+      {tool === 'stair' && hasProject && (
+        <div className="relative z-20 mx-2 mt-1.5 shrink-0 overflow-x-auto rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 shadow-xl backdrop-blur">
+          <StairShapePicker value={stairShape} rtl={rtl} onChange={setStairShape} />
+        </div>
+      )}
       {modifyPanel && hasProject && (
         <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
           role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
@@ -3414,21 +3462,38 @@ export default function App(): JSX.Element {
                         .map((pt) => `${pt.x},${pt.y}`).join(' ');
                       const computed = k.kind === 'stair' && !ghost
                         ? (state!.stairs ?? []).find((c) => c.element_id === el.id) : undefined;
-                      const treads = computed
-                        ? Array.from({ length: computed.tread_count }, (_, i) => {
-                            const a = corner((i + 1) * computed.tread_depth_m, 1);
-                            const b = corner((i + 1) * computed.tread_depth_m, -1);
-                            return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
-                              stroke="#475569" strokeWidth={0.8} />;
-                          }) : [];
+                      const treads = computed?.treads?.length
+                        ? computed.treads.map((tread, i) => {
+                            const dx = Math.cos(tread.angle_rad) * tread.depth_m / 2;
+                            const dy = Math.sin(tread.angle_rad) * tread.depth_m / 2;
+                            const nx2 = -Math.sin(tread.angle_rad) * tread.width_m / 2;
+                            const ny2 = Math.cos(tread.angle_rad) * tread.width_m / 2;
+                            const pts = [
+                              { x: tread.x - dx + nx2, y: tread.y - dy + ny2 },
+                              { x: tread.x + dx + nx2, y: tread.y + dy + ny2 },
+                              { x: tread.x + dx - nx2, y: tread.y + dy - ny2 },
+                              { x: tread.x - dx - nx2, y: tread.y - dy - ny2 },
+                            ].map((pt) => { const sc = toScreen(pt); return `${sc.x},${sc.y}`; }).join(' ');
+                            return <polygon key={i} points={pts} fill="#fed7aa" fillOpacity={0.75}
+                              stroke="#475569" strokeWidth={0.7} />;
+                          })
+                        : computed
+                          ? Array.from({ length: computed.tread_count }, (_, i) => {
+                              const a = corner((i + 1) * computed.tread_depth_m, 1);
+                              const b = corner((i + 1) * computed.tread_depth_m, -1);
+                              return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                                stroke="#475569" strokeWidth={0.8} />;
+                            }) : [];
                       const a0 = toScreen(k.start);
                       const a1 = toScreen(k.end);
                       const color = isSel ? '#dc2626' : k.kind === 'stair' ? '#7c2d12' : '#166534';
                       return (
                         <g key={itemKey} opacity={ghost ? 0.55 : 1}>
-                          <polygon points={outline}
-                            fill={k.kind === 'stair' ? '#fed7aa' : '#bbf7d0'} fillOpacity={0.65}
-                            stroke={color} strokeWidth={isSel ? 2 : 1.2} />
+                          {!(computed?.treads?.length) && (
+                            <polygon points={outline}
+                              fill={k.kind === 'stair' ? '#fed7aa' : '#bbf7d0'} fillOpacity={0.65}
+                              stroke={color} strokeWidth={isSel ? 2 : 1.2} />
+                          )}
                           {treads}
                           <line x1={a0.x} y1={a0.y} x2={a1.x} y2={a1.y}
                             stroke={color} strokeWidth={1.4} />
@@ -4086,6 +4151,9 @@ export default function App(): JSX.Element {
             setRenameTarget(null);
           }}
           onCancel={() => setRenameTarget(null)} />
+      )}
+      {importOpen && (
+        <ImportPanel rtl={rtl} onClose={() => setImportOpen(false)} onImport={importExchangeFile} />
       )}
       {materialsOpen && state && (
         <MaterialsPanel lang={lang} state={state} execute={execute}

@@ -11,6 +11,8 @@ pub mod environment;
 pub mod flow;
 pub mod geometry2d;
 pub mod history;
+pub mod import;
+pub mod import_ifc;
 pub mod joins;
 pub mod mesh;
 pub mod model;

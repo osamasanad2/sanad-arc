@@ -384,6 +384,19 @@ impl Writer {
         self.add("IFCPRODUCTDEFINITIONSHAPE", format!("$,$,{}", refs(&[rep])))
     }
 
+    /// Body from several extruded solids (SA-048 shaped stair treads).
+    fn body_shape_items(&mut self, solids: &[usize]) -> usize {
+        let rep = self.add(
+            "IFCSHAPEREPRESENTATION",
+            format!(
+                "#{},'Body','SweptSolid',{}",
+                self.body_context,
+                refs(solids)
+            ),
+        );
+        self.add("IFCPRODUCTDEFINITIONSHAPE", format!("$,$,{}", refs(&[rep])))
+    }
+
     /// SA-033 mesh Body: IfcFacetedBrep over a closed/open shell of
     /// planar faces (IfcFace/IfcFaceOuterBound/IfcPolyLoop).
     fn brep_shape(
@@ -1183,52 +1196,92 @@ impl Writer {
                 start,
                 end,
                 base_level,
+                shape: stair_shape,
                 ..
             } => {
-                // SA-030: stepped profile extruded across the width.
+                // SA-030 straight: stepped profile extruded across
+                // width. SA-048 shaped: one extruded box per derived
+                // tread, IfcStair predefined type per shape.
+                use sanad_core::bim::StairShape;
                 let key = storey_key_for(Some(*base_level));
                 let storey = &storeys[&key];
                 let c = project
                     .stairs_computed()
                     .into_iter()
                     .find(|c| c.element_id == element.id());
-                let (run, rise, width) =
-                    c.as_ref().map_or((start.distance_to(end), 0.0, 1.0), |c| {
-                        (c.run_m, c.total_rise_m, c.width_m)
-                    });
-                let dir = (
-                    (end.x.value() - start.x.value()) / run,
-                    (end.y.value() - start.y.value()) / run,
-                    0.0,
-                );
-                let placement = self.placement(
-                    Some(storey.placement),
-                    (start.x.value(), start.y.value(), 0.0),
-                    Some(dir),
-                );
-                let mut points = vec![(0.0, 0.0), (run, 0.0)];
-                if let Some(c) = &c {
-                    for i in (0..c.tread_count).rev() {
-                        points.push((
-                            (i + 1) as f64 * c.tread_depth_m,
-                            (i + 1) as f64 * c.riser_height_m,
-                        ));
-                        points.push((
-                            i as f64 * c.tread_depth_m,
-                            (i + 1) as f64 * c.riser_height_m,
-                        ));
+                let (run, width) = c
+                    .as_ref()
+                    .map_or((start.distance_to(end), 1.0), |c| (c.run_m, c.width_m));
+                let predefined = match stair_shape {
+                    StairShape::Straight => ".STRAIGHT_RUN_STAIR.",
+                    StairShape::LShape => ".QUARTER_TURN_STAIR.",
+                    StairShape::UShape => ".HALF_TURN_STAIR.",
+                    StairShape::Spiral => ".SPIRAL_STAIR.",
+                    StairShape::Curved => ".CURVED_STAIR.",
+                    StairShape::Scissor => ".USERDEFINED.",
+                    StairShape::Winder => ".QUARTER_WINDING_STAIR.",
+                };
+                let (placement, shape) = if *stair_shape == StairShape::Straight {
+                    let dir = (
+                        (end.x.value() - start.x.value()) / run,
+                        (end.y.value() - start.y.value()) / run,
+                        0.0,
+                    );
+                    let placement = self.placement(
+                        Some(storey.placement),
+                        (start.x.value(), start.y.value(), 0.0),
+                        Some(dir),
+                    );
+                    let mut points = vec![(0.0, 0.0), (run, 0.0)];
+                    if let Some(c) = &c {
+                        for i in (0..c.tread_count).rev() {
+                            points.push((
+                                (i + 1) as f64 * c.tread_depth_m,
+                                (i + 1) as f64 * c.riser_height_m,
+                            ));
+                            points.push((
+                                i as f64 * c.tread_depth_m,
+                                (i + 1) as f64 * c.riser_height_m,
+                            ));
+                        }
                     }
-                }
-                let profile = self.poly_profile(&points);
-                let pos = self.axis3(
-                    (0.0, width / 2.0, 0.0),
-                    Some((0.0, -1.0, 0.0)),
-                    Some((1.0, 0.0, 0.0)),
-                );
-                let shape = self.body_shape(profile, pos, width);
+                    let profile = self.poly_profile(&points);
+                    let pos = self.axis3(
+                        (0.0, width / 2.0, 0.0),
+                        Some((0.0, -1.0, 0.0)),
+                        Some((1.0, 0.0, 0.0)),
+                    );
+                    (placement, self.body_shape(profile, pos, width))
+                } else {
+                    let placement = self.placement(Some(storey.placement), (0.0, 0.0, 0.0), None);
+                    let base_z = project
+                        .level(*base_level)
+                        .map_or(0.0, |l| l.elevation.value());
+                    let mut solids = Vec::new();
+                    if let Some(c) = &c {
+                        for tread in &c.treads {
+                            let profile =
+                                self.rect_profile(tread.depth_m, tread.width_m, (0.0, 0.0));
+                            let pos = self.axis3(
+                                (tread.x, tread.y, 0.0),
+                                None,
+                                Some((tread.angle_rad.cos(), tread.angle_rad.sin(), 0.0)),
+                            );
+                            let dir = self.direction3(0.0, 0.0, 1.0);
+                            solids.push(self.add(
+                                "IFCEXTRUDEDAREASOLID",
+                                format!(
+                                    "#{profile},#{pos},#{dir},{}",
+                                    step_real((tread.z_top_m - base_z).max(0.01))
+                                ),
+                            ));
+                        }
+                    }
+                    (placement, self.body_shape_items(&solids))
+                };
                 let entity = self.add(
                     "IFCSTAIR",
-                    format!("{head},#{placement},#{shape},$,.STRAIGHT_RUN_STAIR."),
+                    format!("{head},#{placement},#{shape},$,{predefined}"),
                 );
                 if let Some(c) = &c {
                     let qto = self.quantities(
@@ -1244,7 +1297,6 @@ impl Writer {
                     );
                     self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 }
-                let _ = rise;
                 (entity, key)
             }
             ElementKind::Roof {
@@ -1720,9 +1772,11 @@ impl Writer {
         let opening_placement = self.placement(Some(wall.placement), (center_x, 0.0, 0.0), None);
         let profile = self.rect_profile(width, height, (0.0, sill + height / 2.0));
         // Profile plane XZ: solid Z = wall-local Y (through thickness).
+        // Profile plane XZ with profile Y = world Z (sill up):
+        // solid Z (extrusion) = -Y through the wall thickness.
         let pos = self.axis3(
-            (0.0, -(wall.thickness / 2.0 + 0.01), 0.0),
-            Some((0.0, 1.0, 0.0)),
+            (0.0, wall.thickness / 2.0 + 0.01, 0.0),
+            Some((0.0, -1.0, 0.0)),
             Some((1.0, 0.0, 0.0)),
         );
         let shape = self.body_shape(profile, pos, wall.thickness + 0.02);
@@ -1750,8 +1804,8 @@ impl Writer {
         let placement = self.placement(Some(wall.placement), (center_x, 0.0, 0.0), None);
         let profile = self.rect_profile(width, height, (0.0, sill + height / 2.0));
         let pos = self.axis3(
-            (0.0, -0.025, 0.0),
-            Some((0.0, 1.0, 0.0)),
+            (0.0, 0.025, 0.0),
+            Some((0.0, -1.0, 0.0)),
             Some((1.0, 0.0, 0.0)),
         );
         let shape = self.body_shape(profile, pos, 0.05);
@@ -2349,6 +2403,7 @@ mod tests {
                     base_level: LevelId::new(uuid(10)),
                     top_level: Some(LevelId::new(uuid(11))),
                     unconnected_height: None,
+                    shape: sanad_core::bim::StairShape::UShape,
                 },
             ),
             (
@@ -2396,7 +2451,7 @@ mod tests {
         let ifc = export_ifc(&project).unwrap();
         for needle in [
             "IFCSTAIR(",
-            ".STRAIGHT_RUN_STAIR.",
+            ".HALF_TURN_STAIR.",
             "IFCROOF(",
             ".GABLE_ROOF.",
             "IFCRAMP(",

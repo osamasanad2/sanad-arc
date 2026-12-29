@@ -1,0 +1,17 @@
+[package]
+name = "sanad-server"
+description = "Sanad Arc M5 local server foundation: project storage + SEVC sync"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sanad-core = { path = "../sanad-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
+serde_json = "1"
