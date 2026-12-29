@@ -1465,6 +1465,15 @@ export default function App(): JSX.Element {
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
+      case 'tour:export': {
+        if (!state?.initialized) { setHint(s.needProject); break; }
+        void import('./shell/clientTour')
+          .then((m) => m.exportClientTour(state))
+          .then((bytes) => setHint(s.clientTourExported
+            .replace('{size}', String(Math.round(bytes / 1024)))))
+          .catch(() => setHint(s.clientTourFailed));
+        break;
+      }
       case 'import:open': setImportOpen(true); setFileMenuOpen(false); break;
       case 'sevc:open': setHistoryOpen(true); break;
       case 'ai:open': setAiMode('ask'); break;
@@ -1560,6 +1569,7 @@ export default function App(): JSX.Element {
       case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
       case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
       case 'ANIM': case 'ANIMATION': dispatchAction('anim:showcase'); break;
+      case 'TOUR': case 'CLIENTTOUR': dispatchAction('tour:export'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;

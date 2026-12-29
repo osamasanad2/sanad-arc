@@ -55,7 +55,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'file', panels: [{ id: 'project', tools: [
     live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
     live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'), live('exportIfc', 'export', 'exportIfc'),
-    live('import', 'import', 'import:open'),
+    live('import', 'import', 'import:open'), live('clientTourTool', 'film', 'tour:export', 'TOUR'),
   ] }] },
   { id: 'edit', panels: [
     { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
@@ -236,6 +236,7 @@ export const RIBBON: RibbonTab[] = [
       live('doorAnimTool', 'door', 'anim:doors'),
       live('turntableTool', 'rotate', 'anim:turntable'),
       live('exportVideoTool', 'export', 'anim:showcase'),
+      live('clientTourTool', 'film', 'tour:export', 'TOUR'),
     ] },
   ] },
   { id: 'flowTab', panels: [
