@@ -1,0 +1,95 @@
+// SA-019 own inline SVG line-icon set (24px grid, 1.6 stroke).
+// Functional symbols only — no third-party/Autodesk assets or trade dress.
+import type { ReactNode } from 'react';
+
+const P: Record<string, ReactNode> = {
+  logo: <path d="M4 20 L12 4 L20 20 M7.5 13 H16.5" />,
+  file: <path d="M6 3h8l4 4v14H6z M14 3v4h4" />,
+  new: <path d="M6 3h8l4 4v14H6z M12 10v6 M9 13h6" />,
+  open: <path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+  save: <path d="M5 3h11l3 3v15H5z M8 3v5h7V3 M8 21v-7h8v7" />,
+  export: <path d="M12 3v11 M7 9l5-5 5 5 M4 17v4h16v-4" />,
+  import: <path d="M12 14V3 M7 8l5 5 5-5 M4 17v4h16v-4" />,
+  undo: <path d="M8 5L4 9l4 4 M4 9h9a7 7 0 0 1 0 14h-3" />,
+  redo: <path d="M16 5l4 4-4 4 M20 9h-9a7 7 0 0 0 0 14h3" />,
+  select: <path d="M6 3l13 9-7 1-3 7z" />,
+  delete: <path d="M4 7h16 M9 7V4h6v3 M6 7l1 14h10l1-14 M10 11v6 M14 11v6" />,
+  move: <path d="M12 3v18 M3 12h18 M12 3l-3 3 M12 3l3 3 M12 21l-3-3 M12 21l3-3 M3 12l3-3 M3 12l3 3 M21 12l-3-3 M21 12l-3 3" />,
+  copy: <path d="M8 8h12v13H8z M4 16V3h12" />,
+  rotate: <path d="M20 12a8 8 0 1 1-2.3-5.6 M20 3v5h-5" />,
+  mirror: <path d="M12 3v18 M9 7L4 12l5 5z M15 7l5 5-5 5z" />,
+  wall: <path d="M3 8h18v8H3z M3 12h18 M8 8v4 M16 8v4 M12 12v4" />,
+  floor: <path d="M12 3l9 5-9 5-9-5z M3 13l9 5 9-5" />,
+  column: <path d="M7 3h10 M7 21h10 M9 3v18 M15 3v18 M7 7h10 M7 17h10" />,
+  beam: <path d="M3 9h18 M3 15h18 M6 9v6 M18 9v6" />,
+  door: <path d="M5 21V4a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v17 M3 21h18 M13 12h.01" />,
+  window: <path d="M5 4h14v14H5z M12 4v14 M5 11h14 M3 21h18" />,
+  roof: <path d="M3 12L12 4l9 8 M6 10v10h12V10" />,
+  stair: <path d="M3 20h5v-4h5v-4h5V8h3" />,
+  level: <path d="M3 7h18 M12 7l-4 6h8z M12 13v8" />,
+  grid: <path d="M5 4v16 M12 4v16 M19 4v16 M4 8h16 M4 16h16" />,
+  room: <path d="M4 4h16v16H4z M4 12h7v8 M15 15h.01" />,
+  dimension: <path d="M3 17h18 M3 13v8 M21 13v8 M6 17l-2-2 2-2 M18 17l2-2-2-2" />,
+  text: <path d="M5 5h14 M12 5v14 M9 19h6" />,
+  tag: <path d="M4 4h9l7 7-9 9-7-7z M8 8h.01" />,
+  view2d: <path d="M4 4h16v16H4z M4 12h8V4 M12 12v8" />,
+  view3d: <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z M4 7.5l8 4.5 8-4.5 M12 12v9" />,
+  eye: <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z M12 12h.01" />,
+  sheet: <path d="M5 3h14v18H5z M8 7h8 M8 17h8 M8 20h5" />,
+  schedule: <path d="M4 4h16v16H4z M4 9h16 M4 14h16 M10 4v16" />,
+  section: <path d="M4 20L20 4 M7 4h6 M11 20h6 M5 11l2-2 M17 15l2-2" />,
+  elevation: <path d="M4 21h16 M6 21V8l6-4 6 4v13 M10 21v-5h4v5" />,
+  material: <circle cx="12" cy="12" r="8" />,
+  type: <path d="M4 6h16 M4 12h16 M4 18h10" />,
+  settings: <circle cx="12" cy="12" r="3" />,
+  help: <path d="M9 9a3 3 0 1 1 4.6 2.3c-.9.5-1.6 1-1.6 2.2 M12 18h.01" />,
+  about: <circle cx="12" cy="12" r="9" />,
+  keyboard: <path d="M3 7h18v10H3z M7 11h.01 M11 11h.01 M15 11h.01 M7 14h10" />,
+  ai: <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z" />,
+  check: <path d="M4 12l5 5L20 6" />,
+  duct: <path d="M3 8h13a5 5 0 0 1 0 10H9 M3 13h13" />,
+  pipe: <path d="M4 5v10a5 5 0 0 0 5 5h11 M4 10h6a4 4 0 0 1 4 4v1" />,
+  cable: <path d="M3 6h18 M3 12h18 M6 6v12 M12 6v12 M18 6v12" />,
+  device: <path d="M7 3h10v18H7z M12 8h.01 M12 13h.01" />,
+  panel: <path d="M6 3h12v18H6z M9 7h6 M9 11h6 M9 15h3" />,
+  light: <circle cx="12" cy="10" r="5" />,
+  road: <path d="M6 21L10 3 M18 21L14 3 M12 18v-3 M12 12V9 M12 6V4" />,
+  bridge: <path d="M2 17h20 M4 17a8 8 0 0 1 16 0 M8 17v-6 M12 17V8 M16 17v-6" />,
+  terrain: <path d="M3 18l5-7 4 4 3-5 6 8z" />,
+  foundation: <path d="M12 3v8 M5 11h14l-2 10H7z" />,
+  rebar: <path d="M6 3v18 M12 3v18 M18 3v18 M3 8h18 M3 16h18" />,
+  load: <path d="M12 3v12 M7 10l5 5 5-5 M4 20h16" />,
+  pan: <path d="M8 12V6a1.5 1.5 0 0 1 3 0V5a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v7a7 7 0 0 1-7 7h-.6a7 7 0 0 1-5.6-2.8L2 14.6a1.6 1.6 0 0 1 2.5-1.9L6 14V7a1.5 1.5 0 0 1 2-1.4z" />,
+  search: <circle cx="11" cy="11" r="6" />,
+  close: <path d="M5 5l14 14 M19 5L5 19" />,
+  plus: <path d="M12 5v14 M5 12h14" />,
+  windowTab: <path d="M4 5h16v14H4z M4 9h16 M7 7h.01" />,
+  defaults: <path d="M4 20h16 M6 20V10l6-6 6 6v10" />,
+  language: <circle cx="12" cy="12" r="9" />,
+  generic: <rect x="5" y="5" width="14" height="14" rx="2" />,
+};
+
+export function Icon({ name, size = 22 }: { name: string; size?: number }): JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      {P[name] ?? P.generic}
+      {name === 'material' && <path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none" opacity={0.35} />}
+      {name === 'settings' && <path d="M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M19 5l-2 2 M7 17l-2 2" />}
+      {name === 'about' && <path d="M12 11v6 M12 7h.01" />}
+      {name === 'language' && <path d="M3 12h18 M12 3c3 3.5 3 14.5 0 18 M12 3c-3 3.5-3 14.5 0 18" />}
+      {name === 'search' && <path d="M16 16l5 5" />}
+      {name === 'light' && <path d="M9 20h6 M10 17h4" />}
+    </svg>
+  );
+}

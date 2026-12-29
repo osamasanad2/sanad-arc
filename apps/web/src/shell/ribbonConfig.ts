@@ -1,0 +1,167 @@
+// SA-019 declarative ribbon registry: single source for ribbon, File menu
+// and Ctrl+K palette. A tool is live ONLY if `action` names a real handler
+// (core command or real shell behavior); otherwise `planned` carries its
+// milestone and it renders disabled — never a fake enabled button.
+import type { ShellStrings } from './i18n-shell';
+
+export type TabId = keyof ShellStrings['tabs'];
+export type ToolId = keyof ShellStrings['tools'];
+export interface RibbonTool {
+  id: ToolId;
+  icon: string;
+  action?: string; // live handler id (see App dispatchAction)
+  planned?: string; // milestone label, e.g. 'M9'
+  shortcut?: string;
+  needsProject?: boolean; // default true for live tools except file/help
+}
+export interface RibbonPanel {
+  id: keyof ShellStrings['panels'];
+  tools: RibbonTool[];
+}
+export interface RibbonTab {
+  id: TabId;
+  panels: RibbonPanel[];
+}
+
+const live = (id: ToolId, icon: string, action = id as string, shortcut?: string): RibbonTool => ({
+  id, icon, action, shortcut,
+});
+const planned = (id: ToolId, icon: string, milestone: string): RibbonTool => ({
+  id, icon, planned: milestone,
+});
+const modifyPanel: RibbonPanel = {
+  id: 'modify',
+  tools: [
+    live('select', 'select', 'tool:select', 'SE'),
+    planned('move', 'move', 'M4 (UpdateElement)'),
+    planned('copy', 'copy', 'M4'),
+    planned('rotate', 'rotate', 'M4'),
+    planned('mirror', 'mirror', 'M4'),
+    live('delete', 'delete', 'delete', 'DE'),
+  ],
+};
+const datumPanel: RibbonPanel = {
+  id: 'datum',
+  tools: [live('level', 'level', 'create:level'), live('grid', 'grid', 'create:grid'),
+    planned('refPlane', 'grid', 'M4')],
+};
+
+export const RIBBON: RibbonTab[] = [
+  { id: 'file', panels: [{ id: 'project', tools: [
+    live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
+    live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'),
+    live('import', 'import', 'open'),
+  ] }] },
+  { id: 'edit', panels: [
+    { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
+    modifyPanel,
+  ] },
+  { id: 'architecture', panels: [
+    { id: 'build', tools: [
+      live('wall', 'wall', 'tool:wall', 'WA'), live('floor', 'floor', 'tool:floor', 'FL'),
+      live('column', 'column', 'tool:column', 'CL'), live('door', 'door', 'tool:door', 'DR'),
+      live('window', 'window', 'tool:window', 'WN'), planned('roof', 'roof', 'M4'),
+      planned('stair', 'stair', 'M4'), planned('ramp', 'stair', 'M4'),
+      planned('ceiling', 'floor', 'M4'),
+    ] },
+    datumPanel,
+    { id: 'room', tools: [planned('room', 'room', 'M4'), planned('roomSeparator', 'room', 'M4'),
+      planned('area', 'room', 'M4')] },
+    modifyPanel,
+  ] },
+  { id: 'structure', panels: [
+    { id: 'structure', tools: [
+      live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),
+      live('wall', 'wall', 'tool:wall', 'WA'), live('floor', 'floor', 'tool:floor', 'FL'),
+      planned('foundation', 'foundation', 'M9'), planned('brace', 'beam', 'M9'),
+      planned('truss', 'beam', 'M9'),
+    ] },
+    { id: 'reinforcement', tools: [planned('rebar', 'rebar', 'M9')] },
+    { id: 'analysis', tools: [planned('analytical', 'load', 'M9'), planned('loads', 'load', 'M9'),
+      planned('supports', 'foundation', 'M9')] },
+    datumPanel, modifyPanel,
+  ] },
+  { id: 'civil', panels: [
+    { id: 'site', tools: [planned('terrain', 'terrain', 'M9'), planned('grading', 'terrain', 'M9'),
+      planned('propertyLine', 'room', 'M9')] },
+    { id: 'transport', tools: [planned('road', 'road', 'M9'), planned('bridge', 'bridge', 'M9'),
+      planned('tunnel', 'road', 'M9')] },
+    { id: 'utilities', tools: [planned('drainage', 'pipe', 'M9'),
+      planned('waterNetwork', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
+    datumPanel,
+  ] },
+  { id: 'infrastructure', panels: [
+    { id: 'networks', tools: [planned('utilityCorridor', 'cable', 'M9'),
+      planned('waterNetwork', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
+    { id: 'transport', tools: [planned('rail', 'road', 'M9'), planned('bridge', 'bridge', 'M9'),
+      planned('tunnel', 'road', 'M9')] },
+    { id: 'structure', tools: [planned('dam', 'terrain', 'M9'),
+      planned('retaining', 'wall', 'M9'), planned('foundation', 'foundation', 'M9')] },
+  ] },
+  { id: 'electrical', panels: [
+    { id: 'electrical', tools: [planned('cableTray', 'cable', 'M9'),
+      planned('conduit', 'pipe', 'M9'), planned('device', 'device', 'M9'),
+      planned('lighting', 'light', 'M9'), planned('panel', 'panel', 'M9')] },
+    { id: 'equipment', tools: [planned('elecEquipment', 'panel', 'M9')] },
+    { id: 'analysis', tools: [planned('loadCalc', 'load', 'M3/M9'),
+      planned('shortCircuit', 'load', 'M3/M9')] },
+  ] },
+  { id: 'mechanical', panels: [
+    { id: 'hvac', tools: [planned('duct', 'duct', 'M9'), planned('ductFitting', 'duct', 'M9'),
+      planned('airTerminal', 'duct', 'M9')] },
+    { id: 'equipment', tools: [planned('mechEquipment', 'panel', 'M9')] },
+    { id: 'analysis', tools: [planned('heatingLoad', 'load', 'M3/M9')] },
+  ] },
+  { id: 'plumbing', panels: [
+    { id: 'plumbing', tools: [planned('pipe', 'pipe', 'M9'),
+      planned('pipeFitting', 'pipe', 'M9'), planned('fixture', 'device', 'M9')] },
+    { id: 'equipment', tools: [planned('plumbEquipment', 'panel', 'M9')] },
+    { id: 'utilities', tools: [planned('drainage', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
+  ] },
+  { id: 'annotate', panels: [
+    { id: 'dimension', tools: [planned('dimAligned', 'dimension', 'M4'),
+      planned('dimLinear', 'dimension', 'M4'), planned('dimAngular', 'dimension', 'M4')] },
+    { id: 'detail', tools: [planned('text', 'text', 'M4'), planned('tag', 'tag', 'M4'),
+      planned('keynote', 'tag', 'M4'), planned('detailLine', 'dimension', 'M4')] },
+  ] },
+  { id: 'view', panels: [
+    { id: 'create', tools: [
+      live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
+      planned('elevation', 'elevation', 'M4'), planned('section', 'section', 'M4'),
+      planned('schedule', 'schedule', 'M4'), planned('sheet', 'sheet', 'M4'),
+    ] },
+    { id: 'graphics', tools: [
+      live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
+      live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
+      live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
+    ] },
+  ] },
+  { id: 'window', panels: [{ id: 'windows', tools: [
+    live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),
+    live('nextView', 'windowTab', 'window:next'), live('closeView', 'close', 'window:close'),
+    live('closeOthers', 'close', 'window:closeOthers'),
+  ] }] },
+  { id: 'manage', panels: [
+    { id: 'types', tools: [live('createType', 'type', 'create:type'),
+      live('createMaterial', 'material', 'create:material'),
+      live('createDefaults', 'defaults', 'create:defaults')] },
+    { id: 'settings', tools: [live('language', 'language', 'language'),
+      planned('units', 'settings', 'M4')] },
+    { id: 'data', tools: [planned('projectInfo', 'file', 'M5'),
+      planned('parameters', 'type', 'M4')] },
+    { id: 'ifc', tools: [planned('exportIfc', 'export', 'M10'),
+      planned('importIfc', 'import', 'M10')] },
+  ] },
+  { id: 'ai', panels: [
+    { id: 'assistant', tools: [planned('aiAssistant', 'ai', 'M6')] },
+    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'), planned('modelAudit', 'check', 'M6')] },
+  ] },
+  { id: 'help', panels: [{ id: 'help', tools: [
+    live('about', 'about', 'help:about'), live('shortcuts', 'keyboard', 'help:shortcuts'),
+  ] }] },
+];
+
+/** Live tools that work without an open project. */
+export const NO_PROJECT_ACTIONS = new Set([
+  'new', 'open', 'language', 'help:about', 'help:shortcuts',
+]);
