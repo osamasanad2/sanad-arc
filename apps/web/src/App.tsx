@@ -12,6 +12,7 @@ import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
+import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
 import { loadRender, RENDER_KEY, type RenderSettings } from './render';
 import { loadUnits, setUnitsConfig, uArea, uLen, uVol, unitLabel, UNITS_KEY, type UnitsConfig } from './units';
@@ -34,6 +35,8 @@ const View3D = lazy(() => import('./View3D'));
 const STORAGE_KEY = 'sanad-arc:project:v1';
 const LANG_KEY = 'sanad-arc:lang';
 const THEME_KEY = 'sanad-arc:theme';
+const SEVC_KEY = 'sanad-arc:sevc:v1';
+const AUTHOR_KEY = 'sanad-arc:author';
 const SCALE_PRESETS = [
   { label: '1:20', px: 100 }, { label: '1:50', px: 40 },
   { label: '1:100', px: 20 }, { label: '1:200', px: 10 },
@@ -204,6 +207,8 @@ export default function App(): JSX.Element {
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [author, setAuthor] = useState(() => window.localStorage.getItem(AUTHOR_KEY) ?? '');
   const [openViews, setOpenViews] = useState<ViewDef[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<Record<Category, boolean>>({
@@ -252,7 +257,15 @@ export default function App(): JSX.Element {
               })),
             );
             initial = restored;
-            if (restored.status === 'ok') setSavedLocally(true);
+            if (restored.status === 'ok') {
+              setSavedLocally(true);
+              const repoJson = window.localStorage.getItem(SEVC_KEY);
+              if (repoJson) {
+                initial = JSON.parse(session.handle(JSON.stringify({
+                  contract_version: 1, op: 'sevc_import', sevc_json: repoJson,
+                })));
+              }
+            }
           } catch {
             setHint(stringsFor(isLang(window.localStorage.getItem(LANG_KEY)) ? window.localStorage.getItem(LANG_KEY) as Lang : 'en').hintCorruptSave);
           }
@@ -281,6 +294,7 @@ export default function App(): JSX.Element {
     if (!response) return;
     if (!response.state.initialized) {
       window.localStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem(SEVC_KEY);
       setSavedLocally(false);
       return;
     }
@@ -289,6 +303,7 @@ export default function App(): JSX.Element {
     const timer = window.setTimeout(() => {
       try {
         window.localStorage.setItem(STORAGE_KEY, json);
+        if (response.sevc_json) window.localStorage.setItem(SEVC_KEY, response.sevc_json);
         setSavedLocally(true);
       } catch {
         setSavedLocally(false);
@@ -631,6 +646,7 @@ export default function App(): JSX.Element {
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
+      case 'sevc:open': setHistoryOpen(true); break;
       case 'undo': dispatch({ contract_version: 1, op: 'undo' }); break;
       case 'redo': dispatch({ contract_version: 1, op: 'redo' }); break;
       case 'delete': deleteSelected(); break;
@@ -2013,6 +2029,11 @@ export default function App(): JSX.Element {
         units={units} onUnits={setUnits} theme={theme} onTheme={setTheme}
         render={renderSettings} onRender={setRenderSettings} rtl={rtl}
         onRenderNow={() => { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }} />
+      {historyOpen && response && (
+        <DesignHistoryPanel response={response} lang={lang} author={author}
+          onAuthor={(a) => { setAuthor(a); window.localStorage.setItem(AUTHOR_KEY, a); }}
+          dispatch={dispatch} onClose={() => setHistoryOpen(false)} />
+      )}
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}
           onAction={dispatchAction} onClose={() => setPaletteOpen(false)} />

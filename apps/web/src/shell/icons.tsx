@@ -10,6 +10,7 @@ const P: Record<string, ReactNode> = {
   save: <path d="M5 3h11l3 3v15H5z M8 3v5h7V3 M8 21v-7h8v7" />,
   export: <path d="M12 3v11 M7 9l5-5 5 5 M4 17v4h16v-4" />,
   import: <path d="M12 14V3 M7 8l5 5 5-5 M4 17v4h16v-4" />,
+  history: <path d="M6 3v12 M6 15a3 3 0 1 0 0 6 3 3 0 0 0 0-6 M6 9a3 3 0 1 0 0 6 M18 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6 M18 12v3a6 6 0 0 1-6 6" />,
   undo: <path d="M8 5L4 9l4 4 M4 9h9a7 7 0 0 1 0 14h-3" />,
   redo: <path d="M16 5l4 4-4 4 M20 9h-9a7 7 0 0 0 0 14h3" />,
   select: <path d="M6 3l13 9-7 1-3 7z" />,

@@ -8,4 +8,5 @@ pub mod joins;
 pub mod model;
 pub mod quantities;
 pub mod rooms;
+pub mod sevc;
 pub mod units;
