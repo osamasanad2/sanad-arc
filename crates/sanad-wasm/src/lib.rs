@@ -2,15 +2,24 @@
 //!
 //! Request:  `{ "contract_version": 1, "op": "execute"|"undo"|"redo"|"state",
 //!              "command": { "type": "CreateProject"|"AddElement"|
-//!              "RenameProject"|"RenameElement"|"RemoveElement", ... } }`
+//!              "RenameProject"|"RenameElement"|"RemoveElement"|
+//!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|
+//!              "AddBimElement"|"SetParameter"|"DeleteElement", ... } }`
+//! BIM payloads (`kind`, `axis`, `parameters`) use the core serde shapes
+//! directly: lengths are bare SI metre numbers, ids are UUID strings.
 //! Response: `{ "contract_version": 1, "status": "ok"|"invalid"|"malformed"|
 //!              "unsupported_version", "message"?, "revision", "state",
 //!              "can_undo", "can_redo" }`
 //! State always comes from the core; the UI never reconstructs it.
 
+use sanad_core::bim::{
+    ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
+    MaterialId, ParameterValue, Parameters, TypeId, TypeKind,
+};
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::model::ElementId;
+use sanad_core::units::{Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
@@ -47,6 +56,45 @@ enum CommandDto {
     RemoveElement {
         id: Uuid,
     },
+    // Additive within contract v1 (SA-015 BIM model v1).
+    CreateLevel {
+        id: Uuid,
+        name: String,
+        elevation: Quantity<Length>,
+    },
+    CreateGrid {
+        id: Uuid,
+        name: String,
+        axis: GridAxis,
+    },
+    CreateMaterial {
+        id: Uuid,
+        name: String,
+        category: MaterialCategory,
+        density_kg_m3: Option<f64>,
+    },
+    CreateType {
+        id: Uuid,
+        name: String,
+        kind: TypeKind,
+        #[serde(default)]
+        parameters: Parameters,
+    },
+    AddBimElement {
+        id: Uuid,
+        name: String,
+        kind: ElementKind,
+        #[serde(default)]
+        parameters: Parameters,
+    },
+    SetParameter {
+        element_id: Uuid,
+        key: String,
+        value: Option<ParameterValue>,
+    },
+    DeleteElement {
+        id: Uuid,
+    },
 }
 
 impl From<CommandDto> for Command {
@@ -70,6 +118,65 @@ impl From<CommandDto> for Command {
             CommandDto::RemoveElement { id } => Command::RemoveElement {
                 id: ElementId::new(id),
             },
+            CommandDto::CreateLevel {
+                id,
+                name,
+                elevation,
+            } => Command::CreateLevel {
+                id: LevelId::new(id),
+                name,
+                elevation,
+            },
+            CommandDto::CreateGrid { id, name, axis } => Command::CreateGrid {
+                id: sanad_core::bim::GridId::new(id),
+                name,
+                axis,
+            },
+            CommandDto::CreateMaterial {
+                id,
+                name,
+                category,
+                density_kg_m3,
+            } => Command::CreateMaterial {
+                id: MaterialId::new(id),
+                name,
+                category,
+                density_kg_m3,
+            },
+            CommandDto::CreateType {
+                id,
+                name,
+                kind,
+                parameters,
+            } => Command::CreateType {
+                id: TypeId::new(id),
+                name,
+                kind,
+                parameters,
+            },
+            CommandDto::AddBimElement {
+                id,
+                name,
+                kind,
+                parameters,
+            } => Command::AddBimElement {
+                id: ElementId::new(id),
+                name,
+                kind,
+                parameters,
+            },
+            CommandDto::SetParameter {
+                element_id,
+                key,
+                value,
+            } => Command::SetParameter {
+                element_id: ElementId::new(element_id),
+                key,
+                value,
+            },
+            CommandDto::DeleteElement { id } => Command::DeleteElement {
+                id: ElementId::new(id),
+            },
         }
     }
 }
@@ -78,6 +185,8 @@ impl From<CommandDto> for Command {
 struct ElementDto {
     id: String,
     name: String,
+    kind: ElementKind,
+    parameters: Parameters,
 }
 
 #[derive(Serialize)]
@@ -86,6 +195,10 @@ struct StateDto {
     id: Option<String>,
     name: String,
     elements: Vec<ElementDto>,
+    levels: Vec<Level>,
+    grids: Vec<Grid>,
+    materials: Vec<Material>,
+    types: Vec<ElementType>,
 }
 
 #[derive(Serialize)]
@@ -186,8 +299,14 @@ impl SessionCore {
                     .map(|e| ElementDto {
                         id: e.id().value().to_string(),
                         name: e.name().to_string(),
+                        kind: e.kind().clone(),
+                        parameters: e.parameters().clone(),
                     })
                     .collect(),
+                levels: project.levels().to_vec(),
+                grids: project.grids().to_vec(),
+                materials: project.materials().to_vec(),
+                types: project.types().to_vec(),
             },
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
@@ -263,6 +382,90 @@ mod tests {
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"redo"}"#));
         assert_eq!(r["revision"], 4);
         assert_eq!(r["state"]["elements"][0]["id"], eid);
+    }
+
+    #[test]
+    fn bim_level_type_wall_door_flow_and_overlap_rejection() {
+        let mut s = SessionCore::new();
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let l0 = "22222222-2222-4222-8222-222222222222";
+        let l1 = "33333333-3333-4333-8333-333333333333";
+        let wall_type = "44444444-4444-4444-8444-444444444444";
+        let door_type = "55555555-5555-4555-8555-555555555555";
+        let wall = "66666666-6666-4666-8666-666666666666";
+        let door = "77777777-7777-4777-8777-777777777777";
+        let door2 = "88888888-8888-4888-8888-888888888888";
+
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"برج"}}"#),
+        );
+        assert_eq!(r["status"], "ok");
+        for (id, name, elevation) in [(l0, "L0", 0), (l1, "L1", 3)] {
+            let r = exec(
+                &mut s,
+                format!(
+                    r#"{{"type":"CreateLevel","id":"{id}","name":"{name}","elevation":{elevation}}}"#
+                ),
+            );
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CreateType","id":"{wall_type}","name":"جدار 200","kind":{{"family":"wall","thickness":0.2,"material_id":null}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CreateType","id":"{door_type}","name":"باب","kind":{{"family":"door","width":1.0,"height":2.1}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddBimElement","id":"{wall}","name":"جدار شمالي","kind":{{"kind":"wall","type_id":"{wall_type}","start":{{"x":0,"y":0}},"end":{{"x":5,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["levels"].as_array().unwrap().len(), 2);
+        assert_eq!(r["state"]["types"].as_array().unwrap().len(), 2);
+        assert_eq!(r["state"]["elements"][0]["kind"]["kind"], "wall");
+
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddBimElement","id":"{door}","name":"باب رئيسي","kind":{{"kind":"door","type_id":"{door_type}","host_wall":"{wall}","offset_along_wall":1.0}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        let revision = r["revision"].as_u64().unwrap();
+
+        // Overlapping second door is rejected by the core, state untouched.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddBimElement","id":"{door2}","name":"باب آخر","kind":{{"kind":"door","type_id":"{door_type}","host_wall":"{wall}","offset_along_wall":1.5}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "invalid");
+        assert!(
+            r["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("opening.overlap"),
+            "{r}"
+        );
+        assert_eq!(r["revision"].as_u64().unwrap(), revision);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
     }
 
     #[test]

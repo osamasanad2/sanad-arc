@@ -25,7 +25,7 @@ pub struct Angle;
 /// A typed quantity carrying a numeric value and its internal SI unit tag.
 /// The value must be finite; `U` tags the dimension so lengths, masses, times,
 /// forces, and angles cannot be mixed at compile time.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quantity<U> {
     value: f64,
     unit: std::marker::PhantomData<U>,
@@ -60,5 +60,16 @@ impl<'de, U> serde::Deserialize<'de> for Quantity<U> {
     {
         let value = f64::deserialize(deserializer)?;
         Quantity::try_new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serializes as the bare SI number (metres, radians, ...), matching the
+/// `Deserialize` impl, so quantities round-trip through JSON.
+impl<U> serde::Serialize for Quantity<U> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_f64(self.value)
     }
 }

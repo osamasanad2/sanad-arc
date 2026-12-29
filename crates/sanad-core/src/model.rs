@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue, Parameters};
+
 /// Stable UUID identity for engineering elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ElementId(pub Uuid);
@@ -10,9 +12,7 @@ impl ElementId {
     pub fn is_nil(&self) -> bool {
         self.0 == Uuid::nil()
     }
-}
 
-impl ElementId {
     pub fn new(id: Uuid) -> Self {
         Self(id)
     }
@@ -24,10 +24,15 @@ impl ElementId {
 
 /// An element in the unified project model.
 /// Identity is supplied explicitly by the caller/command; never generated here.
+/// `kind` is the typed BIM payload (SA-015); pre-BIM elements are
+/// [`ElementKind::Generic`], which is also the serde default so legacy
+/// project JSON still loads.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Element {
     id: ElementId,
     name: String,
+    kind: ElementKind,
+    parameters: Parameters,
 }
 
 impl<'de> serde::Deserialize<'de> for Element {
@@ -39,6 +44,10 @@ impl<'de> serde::Deserialize<'de> for Element {
         struct ElementRaw {
             id: ElementId,
             name: String,
+            #[serde(default)]
+            kind: ElementKind,
+            #[serde(default)]
+            parameters: Parameters,
         }
         let raw = ElementRaw::deserialize(deserializer)?;
         if raw.id.is_nil() {
@@ -52,13 +61,34 @@ impl<'de> serde::Deserialize<'de> for Element {
         Ok(Element {
             id: raw.id,
             name: raw.name,
+            kind: raw.kind,
+            parameters: raw.parameters,
         })
     }
 }
 
 impl Element {
     pub fn new(id: ElementId, name: String) -> Self {
-        Self { id, name }
+        Self {
+            id,
+            name,
+            kind: ElementKind::Generic,
+            parameters: Parameters::new(),
+        }
+    }
+
+    pub fn with_kind(
+        id: ElementId,
+        name: String,
+        kind: ElementKind,
+        parameters: Parameters,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            kind,
+            parameters,
+        }
     }
 
     pub fn id(&self) -> ElementId {
@@ -68,17 +98,42 @@ impl Element {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn kind(&self) -> &ElementKind {
+        &self.kind
+    }
+
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
+
+    pub(crate) fn set_parameter(&mut self, key: String, value: Option<ParameterValue>) {
+        match value {
+            Some(value) => {
+                self.parameters.insert(key, value);
+            }
+            None => {
+                self.parameters.remove(&key);
+            }
+        }
+    }
 }
 
 /// The top-level project model.
 /// Mutation happens only through [`crate::command::CommandBus`]; fields are
-/// private so callers cannot bypass command validation.
+/// private so callers cannot bypass command validation. Levels, grids,
+/// materials, and types are definitions/datums, separate from placed
+/// elements (SA-015).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Project {
     id: Uuid,
     name: String,
     elements: Vec<Element>,
     initialized: bool,
+    levels: Vec<Level>,
+    grids: Vec<Grid>,
+    materials: Vec<Material>,
+    types: Vec<ElementType>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -92,47 +147,31 @@ impl<'de> serde::Deserialize<'de> for Project {
             name: String,
             elements: Vec<Element>,
             initialized: bool,
+            #[serde(default)]
+            levels: Vec<Level>,
+            #[serde(default)]
+            grids: Vec<Grid>,
+            #[serde(default)]
+            materials: Vec<Material>,
+            #[serde(default)]
+            types: Vec<ElementType>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
-
-        let mut seen_ids = std::collections::HashSet::new();
-        for element in &raw.elements {
-            if element.id.is_nil() {
-                return Err(serde::de::Error::custom("element id must not be nil"));
-            }
-            if !seen_ids.insert(element.id.value()) {
-                return Err(serde::de::Error::custom("duplicate element id in project"));
-            }
-        }
-
-        if raw.initialized {
-            if raw.name.trim().is_empty() {
-                return Err(serde::de::Error::custom(
-                    "project name must not be empty or whitespace",
-                ));
-            }
-            if raw.id == Uuid::nil() {
-                return Err(serde::de::Error::custom(
-                    "initialized project id must not be nil",
-                ));
-            }
-        } else {
-            // Uninitialized project: id must be nil and elements empty.
-            // Name may be empty (matches Project::empty()).
-            if raw.id != Uuid::nil() || !raw.elements.is_empty() {
-                return Err(serde::de::Error::custom(
-                    "uninitialized project must not have populated identity or elements",
-                ));
-            }
-        }
-
-        Ok(Project {
+        let project = Project {
             id: raw.id,
             name: raw.name,
             elements: raw.elements,
             initialized: raw.initialized,
-        })
+            levels: raw.levels,
+            grids: raw.grids,
+            materials: raw.materials,
+            types: raw.types,
+        };
+        // Same shared invariants as command validation: a corrupt or
+        // hand-edited project file can never load into an invalid model.
+        project.validate().map_err(serde::de::Error::custom)?;
+        Ok(project)
     }
 }
 
@@ -147,6 +186,10 @@ impl Project {
             name: String::new(),
             elements: Vec::new(),
             initialized: false,
+            levels: Vec::new(),
+            grids: Vec::new(),
+            materials: Vec::new(),
+            types: Vec::new(),
         }
     }
 
@@ -166,6 +209,22 @@ impl Project {
         self.elements.len()
     }
 
+    pub fn levels(&self) -> &[Level] {
+        &self.levels
+    }
+
+    pub fn grids(&self) -> &[Grid] {
+        &self.grids
+    }
+
+    pub fn materials(&self) -> &[Material] {
+        &self.materials
+    }
+
+    pub fn types(&self) -> &[ElementType] {
+        &self.types
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -174,6 +233,37 @@ impl Project {
     /// can mutate the project; external callers must go through validation.
     pub(crate) fn add_element(&mut self, element: Element) {
         self.elements.push(element);
+    }
+
+    pub(crate) fn add_level(&mut self, level: Level) {
+        self.levels.push(level);
+    }
+
+    pub(crate) fn add_grid(&mut self, grid: Grid) {
+        self.grids.push(grid);
+    }
+
+    pub(crate) fn add_material(&mut self, material: Material) {
+        self.materials.push(material);
+    }
+
+    pub(crate) fn add_type(&mut self, element_type: ElementType) {
+        self.types.push(element_type);
+    }
+
+    pub(crate) fn set_element_parameter(
+        &mut self,
+        id: ElementId,
+        key: String,
+        value: Option<ParameterValue>,
+    ) -> bool {
+        match self.elements.iter_mut().find(|e| e.id == id) {
+            Some(element) => {
+                element.set_parameter(key, value);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn initialize(&mut self, id: Uuid, name: String) {

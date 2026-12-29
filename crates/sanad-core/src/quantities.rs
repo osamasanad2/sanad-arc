@@ -1,0 +1,219 @@
+//! Deterministic quantity takeoff from the BIM model (SA-015).
+//!
+//! Pure geometry — no code clauses, so no jurisdiction gate applies.
+//! Documented limitation: wall/floor/column intersections are **not**
+//! deducted (gross quantities); hosted openings are deducted only from
+//! their host wall's net area/volume.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::bim::{polygon_signed_area, ElementKind, MaterialId, TypeId, TypeKind};
+use crate::model::{ElementId, Project};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measure {
+    Length,
+    Area,
+    Volume,
+    Count,
+}
+
+impl Measure {
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Measure::Length => "m",
+            Measure::Area => "m2",
+            Measure::Volume => "m3",
+            Measure::Count => "count",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuantityLine {
+    pub element_id: ElementId,
+    pub type_id: Option<TypeId>,
+    pub material_id: Option<MaterialId>,
+    pub measure: Measure,
+    pub value: f64,
+    pub unit: &'static str,
+}
+
+fn line(
+    element_id: ElementId,
+    type_id: Option<TypeId>,
+    material_id: Option<MaterialId>,
+    measure: Measure,
+    value: f64,
+) -> QuantityLine {
+    QuantityLine {
+        element_id,
+        type_id,
+        material_id,
+        measure,
+        value,
+        unit: measure.unit(),
+    }
+}
+
+/// Quantities for one element; empty for generic/unknown elements.
+/// Assumes a validated project (commands/deserialization enforce it).
+pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine> {
+    let Some(element) = project.elements().iter().find(|e| e.id() == id) else {
+        return Vec::new();
+    };
+    let type_id = element.kind().type_id();
+    let element_type = type_id.and_then(|t| project.type_by_id(t));
+    let material_id = element_type.and_then(|t| t.kind.material_id());
+    let mut lines = Vec::new();
+    match element.kind() {
+        ElementKind::Generic => {}
+        ElementKind::Wall { .. } => {
+            let length = project.wall_length(id).unwrap_or(0.0);
+            let height = project.wall_height(id).unwrap_or(0.0);
+            let thickness = match element_type.map(|t| &t.kind) {
+                Some(TypeKind::Wall { thickness, .. }) => thickness.value(),
+                _ => 0.0,
+            };
+            let openings_area: f64 = project
+                .elements()
+                .iter()
+                .filter(|e| e.kind().host_wall() == Some(id))
+                .map(|e| opening_area(project, e.id()))
+                .sum();
+            let net_area = length * height - openings_area;
+            lines.push(line(id, type_id, material_id, Measure::Length, length));
+            lines.push(line(id, type_id, material_id, Measure::Area, net_area));
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Volume,
+                net_area * thickness,
+            ));
+        }
+        ElementKind::Floor { boundary, .. } => {
+            let area = polygon_signed_area(boundary).abs();
+            let perimeter: f64 = (0..boundary.len())
+                .map(|i| boundary[i].distance_to(&boundary[(i + 1) % boundary.len()]))
+                .sum();
+            let thickness = match element_type.map(|t| &t.kind) {
+                Some(TypeKind::Floor { thickness, .. }) => thickness.value(),
+                _ => 0.0,
+            };
+            lines.push(line(id, type_id, material_id, Measure::Length, perimeter));
+            lines.push(line(id, type_id, material_id, Measure::Area, area));
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Volume,
+                area * thickness,
+            ));
+        }
+        ElementKind::Column { .. } => {
+            let height = project.column_height(id).unwrap_or(0.0);
+            let (width, depth) = match element_type.map(|t| &t.kind) {
+                Some(TypeKind::Column { width, depth, .. }) => (width.value(), depth.value()),
+                _ => (0.0, 0.0),
+            };
+            lines.push(line(id, type_id, material_id, Measure::Length, height));
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Volume,
+                width * depth * height,
+            ));
+            lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+        }
+        ElementKind::Beam { start, end, .. } => {
+            let length = start.distance_to(end);
+            let (width, depth) = match element_type.map(|t| &t.kind) {
+                Some(TypeKind::Beam { width, depth, .. }) => (width.value(), depth.value()),
+                _ => (0.0, 0.0),
+            };
+            lines.push(line(id, type_id, material_id, Measure::Length, length));
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Volume,
+                length * width * depth,
+            ));
+        }
+        ElementKind::Door { .. } | ElementKind::Window { .. } => {
+            lines.push(line(
+                id,
+                type_id,
+                material_id,
+                Measure::Area,
+                opening_area(project, id),
+            ));
+            lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
+        }
+    }
+    lines
+}
+
+fn opening_area(project: &Project, id: ElementId) -> f64 {
+    let Some(element) = project.elements().iter().find(|e| e.id() == id) else {
+        return 0.0;
+    };
+    match element
+        .kind()
+        .type_id()
+        .and_then(|t| project.type_by_id(t))
+        .map(|t| &t.kind)
+    {
+        Some(TypeKind::Door { width, height }) | Some(TypeKind::Window { width, height, .. }) => {
+            width.value() * height.value()
+        }
+        _ => 0.0,
+    }
+}
+
+/// Whole-project takeoff: every element's quantity lines.
+/// Grouped totals are available separately via [`takeoff_totals`].
+pub fn project_takeoff(project: &Project) -> Vec<QuantityLine> {
+    project
+        .elements()
+        .iter()
+        .flat_map(|e| element_quantities(project, e.id()))
+        .collect()
+}
+
+/// One grouped total row.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuantityTotal {
+    pub type_id: Option<TypeId>,
+    pub material_id: Option<MaterialId>,
+    pub measure: Measure,
+    pub value: f64,
+    pub unit: &'static str,
+}
+
+/// Totals grouped by (type, material, measure), deterministically ordered.
+pub fn takeoff_totals(project: &Project) -> Vec<QuantityTotal> {
+    let mut grouped: BTreeMap<(Option<String>, Option<String>, Measure), QuantityTotal> =
+        BTreeMap::new();
+    for quantity in project_takeoff(project) {
+        let key = (
+            quantity.type_id.map(|t| t.value().to_string()),
+            quantity.material_id.map(|m| m.value().to_string()),
+            quantity.measure,
+        );
+        let total = grouped.entry(key).or_insert_with(|| QuantityTotal {
+            type_id: quantity.type_id,
+            material_id: quantity.material_id,
+            measure: quantity.measure,
+            value: 0.0,
+            unit: quantity.unit,
+        });
+        total.value += quantity.value;
+    }
+    grouped.into_values().collect()
+}

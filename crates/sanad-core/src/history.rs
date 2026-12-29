@@ -105,6 +105,20 @@ impl CommandHistory {
         true
     }
 
+    /// Dry-run a batch of commands (e.g. an AI proposal) against a clone
+    /// of the current project through the same Command Bus. Mutates
+    /// nothing — neither project nor history. Each result corresponds to
+    /// the command at the same index; a failed command leaves the clone
+    /// unchanged, so later commands are judged without it. The human
+    /// approves by executing the batch for real via [`Self::execute`].
+    pub fn dry_run(&self, commands: &[Command]) -> Vec<ValidationResult> {
+        let mut candidate = self.project.clone();
+        commands
+            .iter()
+            .map(|command| CommandBus::apply(command, &mut candidate))
+            .collect()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
