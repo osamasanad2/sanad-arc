@@ -33,3 +33,7 @@ Thumbs.db
 
 # Local AWS credentials/configuration
 /.aws/
+
+# Tauri desktop (SA-059)
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
