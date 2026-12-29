@@ -40,7 +40,9 @@ export type ElementKind =
   | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
   | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
-      elevation_offset: number };
+      elevation_offset: number }
+  | { kind: 'mesh'; type_id: string; level: string | null;
+      vertices: Point3[]; faces: number[][] };
 export type ElementState = {
   id: string;
   name: string;
@@ -66,7 +68,8 @@ export type TypeKind =
   | { family: 'window'; width: number; height: number; sill_height: number }
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
-  | { family: 'ramp'; width: number; thickness: number; material_id: string | null };
+  | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
+  | { family: 'mesh'; material_id: string | null };
 export type TypeState = { id: string; name: string; kind: TypeKind };
 export type Family = TypeKind['family'];
 export type RefPointState =
@@ -111,6 +114,16 @@ export type RampComputedState = {
 export type CeilingComputedState = {
   element_id: string; area_m2: number; perimeter_m: number; volume_m3: number;
 };
+/** SA-033 core-derived mesh values + canonical edges + warnings. */
+export type MeshComputedState = {
+  element_id: string; vertex_count: number; face_count: number; edge_count: number;
+  edges: [number, number][]; surface_area_m2: number; volume_m3: number;
+  signed_volume_m3: number; is_closed: boolean; centroid: Point3;
+  bounds_min: Point3; bounds_max: Point3; warnings: string[];
+};
+export type MeshSubMode = 'object' | 'vertex' | 'edge' | 'face';
+export type MeshSelection = { elementId: string; mode: Exclude<MeshSubMode, 'object'>;
+  indices: number[] } | null;
 export type ProjectState = {
   initialized: boolean;
   id: string | null;
@@ -128,6 +141,7 @@ export type ProjectState = {
   roofs?: RoofComputedState[];
   ramps?: RampComputedState[];
   ceilings?: CeilingComputedState[];
+  meshes?: MeshComputedState[];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -181,7 +195,7 @@ export type CoreResponse = {
 export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
-  | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim';
+  | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'mirror' | 'trim';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

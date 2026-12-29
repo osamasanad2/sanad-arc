@@ -269,6 +269,7 @@ const ALLOWED_COMMANDS = new Set([
   'RenameProject', 'RenameElement', 'RemoveElement', 'CreateLevel', 'CreateGrid',
   'CreateMaterial', 'CreateType', 'AddBimElement', 'SetParameter', 'DeleteElement',
   'UpdateElement', 'ChangeType', 'CopyElement', 'AddDimension', 'DeleteDimension',
+  'CreateMeshPrimitive', 'EditMesh',
   'UpdateLevel', 'UpdateGrid', 'DeleteGrid', 'AddRoomTag', 'DeleteRoomTag', 'UpdateRoomTag',
 ]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

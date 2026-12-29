@@ -72,7 +72,7 @@ function ActionRow({ label, active, onClick, actions }: {
   );
 }
 
-const FAMILIES: Family[] = ['wall', 'floor', 'column', 'beam', 'door', 'window', 'stair', 'roof', 'ramp', 'ceiling'];
+const FAMILIES: Family[] = ['wall', 'floor', 'column', 'beam', 'door', 'window', 'stair', 'roof', 'ramp', 'ceiling', 'mesh'];
 
 export default function ProjectBrowser(p: Props): JSX.Element {
   const [query, setQuery] = useState('');

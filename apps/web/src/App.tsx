@@ -13,6 +13,7 @@ import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
+import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
@@ -22,7 +23,8 @@ import { LogoMark } from './shell/LogoMark';
 import {
   dist, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
-  type ProjectState, type RefPointState, type Tool, type ViewDef,
+  type MeshSelection, type MeshSubMode, type ProjectState, type RefPointState,
+  type Tool, type ViewDef,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -46,11 +48,12 @@ const SCALE_PRESETS = [
 const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
   wall: 'wall', floor: 'floor', column: 'column', beam: 'beam', door: 'door', window: 'window',
   stair: 'stair', roof: 'roof', ramp: 'ramp', ceiling: 'ceiling',
+  meshBox: 'mesh', meshPlane: 'mesh', meshCylinder: 'mesh',
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
   se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
-  rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling',
+  rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling', mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
   mi: 'mirror', tr: 'trim',
 };
 
@@ -79,6 +82,8 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
   switch (kind.kind) {
     case 'wall': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
     case 'beam': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
+    case 'mesh':
+      return { ...kind, vertices: kind.vertices.map((v) => ({ ...v, x: v.x + offset.x, y: v.y + offset.y })) };
     case 'floor': case 'roof': case 'ceiling':
       return { ...kind, boundary: kind.boundary.map((pt) => addPt(pt, offset)) };
     case 'stair': case 'ramp':
@@ -113,6 +118,7 @@ function anchorPoints(kind: ElementKind): Point[] {
     return [kind.start, kind.end];
   if (kind.kind === 'column') return [kind.position];
   if (kind.kind === 'room') return [kind.location];
+  if (kind.kind === 'mesh') return kind.vertices.map((v) => ({ x: v.x, y: v.y }));
   if (kind.kind === 'floor' || kind.kind === 'roof' || kind.kind === 'ceiling') return kind.boundary;
   return [];
 }
@@ -222,6 +228,9 @@ export default function App(): JSX.Element {
   const [projection, setProjection] = useState<'perspective' | 'orthographic'>('perspective');
   const [cameraModeRequest, setCameraModeRequest] = useState<{ mode: 'orbit' | 'walk' | 'fly'; nonce: number } | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
+  // SA-033 mesh sub-object editing state.
+  const [meshMode, setMeshMode] = useState<MeshSubMode>('object');
+  const [meshSelection, setMeshSelection] = useState<MeshSelection>(null);
   // SA-020 responsive shell: below 1100px the side panels become overlay
   // drawers (closed by default) so the canvas always keeps the space.
   const [browserOpen, setBrowserOpen] = useState(false);
@@ -356,12 +365,13 @@ export default function App(): JSX.Element {
       wall: type('wall'), door: type('door'), window: type('window'),
       column: type('column'), floor: type('floor'), beam: type('beam'),
       stair: type('stair'), roof: type('roof'), ramp: type('ramp'), ceiling: type('ceiling'),
+      mesh: type('mesh'),
     };
   }, [state]);
   const defaultsReady = Boolean(
     defaults?.l0 && defaults?.l1 && defaults?.wall && defaults?.door && defaults?.window &&
       defaults?.column && defaults?.floor && defaults?.beam &&
-      defaults?.stair && defaults?.roof && defaults?.ramp && defaults?.ceiling,
+      defaults?.stair && defaults?.roof && defaults?.ramp && defaults?.ceiling && defaults?.mesh,
   );
 
   const createDefaults = useCallback(
@@ -404,6 +414,9 @@ export default function App(): JSX.Element {
       if (!hasType('ceiling'))
         execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Ceiling 50mm',
           kind: { family: 'ceiling', thickness: 0.05, material_id: null } });
+      if (!hasType('mesh'))
+        execute({ type: 'CreateType', id: crypto.randomUUID(), name: 'Mesh',
+          kind: { family: 'mesh', material_id: null } });
     },
     [execute, state],
   );
@@ -874,6 +887,8 @@ export default function App(): JSX.Element {
       RS: 'roomSeparator', SEPARATOR: 'roomSeparator', TG: 'roomTag', TAG: 'roomTag',
       ST: 'stair', STAIR: 'stair', RF: 'roof', ROOF: 'roof',
       RP: 'ramp', RAMP: 'ramp', CE: 'ceiling', CEILING: 'ceiling',
+      MB: 'meshBox', MESHBOX: 'meshBox', MP: 'meshPlane', MESHPLANE: 'meshPlane',
+      MC: 'meshCylinder', MESHCYLINDER: 'meshCylinder',
       MI: 'mirror', MIRROR: 'mirror', TR: 'trim', TRIM: 'trim', EXTEND: 'trim',
     };
     if (toolCommands[cmd]) {
@@ -959,6 +974,7 @@ export default function App(): JSX.Element {
     if (cat && !visibility[cat]) return false;
     if (showAllLevels || !activeLevelId || !state) return true;
     const k = el.kind;
+    if (k.kind === 'mesh') return !k.level || k.level === activeLevelId;
     if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp')
       return k.base_level === activeLevelId;
     if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
@@ -1103,6 +1119,14 @@ export default function App(): JSX.Element {
           && segmentProjection(p, el.kind.start, el.kind.end).d <= tol) return el;
     }
     for (const el of els) {
+      if (el.kind.kind === 'mesh') {
+        const mk = el.kind;
+        const inFace = mk.faces.some((f) => pointInPolygon(p,
+          f.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }))));
+        if (inFace || mk.vertices.some((v) => dist(p, { x: v.x, y: v.y }) <= tol)) return el;
+      }
+    }
+    for (const el of els) {
       if ((el.kind.kind === 'floor' || el.kind.kind === 'roof' || el.kind.kind === 'ceiling')
           && pointInPolygon(p, el.kind.boundary)) return el;
     }
@@ -1188,6 +1212,41 @@ export default function App(): JSX.Element {
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
+    if (tool === 'select' && meshMode !== 'object' && selected?.kind.kind === 'mesh') {
+      // SA-033 sub-object pick in plan: nearest vertex / canonical edge /
+      // containing face of the selected mesh; Shift adds to selection.
+      const mk = selected.kind;
+      const tol = Math.max(0.3, 14 / view.scale);
+      let index = -1;
+      if (meshMode === 'vertex') {
+        let best = tol;
+        mk.vertices.forEach((v, i) => {
+          const d = dist(raw, { x: v.x, y: v.y });
+          if (d <= best) { best = d; index = i; }
+        });
+      } else if (meshMode === 'edge') {
+        const edges = (state.meshes ?? []).find((m) => m.element_id === selected.id)?.edges ?? [];
+        let best = tol;
+        edges.forEach(([a, b], i) => {
+          const d = segmentProjection(raw,
+            { x: mk.vertices[a].x, y: mk.vertices[a].y },
+            { x: mk.vertices[b].x, y: mk.vertices[b].y }).d;
+          if (d <= best) { best = d; index = i; }
+        });
+      } else {
+        index = mk.faces.findIndex((f) => pointInPolygon(raw,
+          f.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }))));
+      }
+      if (index >= 0) {
+        setMeshSelection((prev) => {
+          const base = e.shiftKey && prev?.elementId === selected.id && prev.mode === meshMode
+            ? prev.indices : [];
+          return { elementId: selected.id, mode: meshMode,
+            indices: base.includes(index) ? base : [...base, index] };
+        });
+        return;
+      }
+    }
     if (tool === 'mirror') {
       const p = snap(raw, e.shiftKey);
       if (!mirrorAxis) { setMirrorAxis(p); return; }
@@ -1245,6 +1304,27 @@ export default function App(): JSX.Element {
       } else {
         setSelection(hitId ? [hitId] : []);
       }
+      return;
+    }
+    if (tool === 'meshBox' || tool === 'meshPlane' || tool === 'meshCylinder') {
+      // SA-033: core builds primitive geometry; UI sends intent only.
+      const p = snap(raw, e.shiftKey);
+      const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+      const meshType = familyTypes[0] ?? defaults?.mesh;
+      if (!levelId || !meshType) { setHint(t.hintDefaultsFirst); return; }
+      const z = levelById(levelId)?.elevation ?? 0;
+      const count = state.elements.filter((e2) => e2.kind.kind === 'mesh').length + 1;
+      const primitive = tool === 'meshBox'
+        ? { primitive: 'box', origin: { x: p.x - 1, y: p.y - 1, z }, size: [2, 2, 2] }
+        : tool === 'meshPlane'
+          ? { primitive: 'plane', origin: { x: p.x - 2, y: p.y - 1.5, z }, width: 4, depth: 3 }
+          : { primitive: 'cylinder', origin: { x: p.x, y: p.y, z },
+              radius: 1, height: 3, segments: 24 };
+      const id = crypto.randomUUID();
+      const res = execute({ type: 'CreateMeshPrimitive', id,
+        name: `Mesh ${count}`, type_id: meshType.id, level: levelId,
+        primitive, parameters: {} });
+      if (res?.status === 'ok') { setSelectedId(id); setMeshMode('object'); setMeshSelection(null); }
       return;
     }
     if (tool === 'room') {
@@ -1730,6 +1810,16 @@ export default function App(): JSX.Element {
       }
       rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
     }
+    if (k.kind === 'mesh') {
+      const c = (state?.meshes ?? []).find((x) => x.element_id === selected.id);
+      if (c) {
+        rows.push([t.props.area, uArea(c.surface_area_m2)]);
+        if (c.is_closed) rows.push([t.props.volume, uVol(c.volume_m3)]);
+        rows.push(['V/E/F', `${c.vertex_count}/${c.edge_count}/${c.face_count}`]);
+        if (c.warnings.length) rows.push(['⚠', c.warnings.join(' · ')]);
+      }
+      if (k.level) rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
+    }
     if (k.kind === 'ceiling') {
       const c = (state?.ceilings ?? []).find((x) => x.element_id === selected.id);
       if (c) {
@@ -1969,6 +2059,16 @@ export default function App(): JSX.Element {
       </div>
 
       {/* Main: browser | canvas | properties */}
+      {selected?.kind.kind === 'mesh' && (
+        <MeshPanel element={selected}
+          computed={(state?.meshes ?? []).find((m) => m.element_id === selected.id)}
+          mode={meshMode} selection={meshSelection} rtl={rtl}
+          onMode={(m) => { setMeshMode(m); if (m === 'object') setMeshSelection(null); }}
+          onEdit={(operation: MeshOperation) => {
+            execute({ type: 'EditMesh', id: selected.id, operation });
+            setMeshSelection(null);
+          }} />
+      )}
       <div className="relative flex min-h-0 flex-1">
         {(browserOpen || propsOpen) && (
           <button type="button" aria-label={s.close}
@@ -2112,7 +2212,17 @@ export default function App(): JSX.Element {
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings}
-                  renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest} />
+                  renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
+                  meshMode={meshMode} meshSelection={meshSelection}
+                  onMeshSelect={(sel) => setMeshSelection(sel)}
+                  onMeshDrag={(id, delta) => {
+                    if (meshSelection && meshSelection.elementId === id) {
+                      execute({ type: 'EditMesh', id, operation: {
+                        operation: 'transform_sub_object',
+                        selection: { mode: meshSelection.mode, indices: meshSelection.indices },
+                        transform: { transform: 'translate', delta } } });
+                    }
+                  }} />
               </Suspense>
             )}
 
@@ -2302,6 +2412,37 @@ export default function App(): JSX.Element {
                               {uLen(dist(k.start, k.end))}
                             </text>
                           )}
+                        </g>
+                      );
+                    }
+                    if (k.kind === 'mesh') {
+                      const computed = (state!.meshes ?? []).find((m) => m.element_id === el.id);
+                      const selIdx = isSel && meshSelection?.elementId === el.id
+                        ? meshSelection.indices : [];
+                      return (
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                          {k.faces.map((f, fi) => (
+                            <polygon key={fi}
+                              points={f.map((i) => toScreen({ x: k.vertices[i].x, y: k.vertices[i].y }))
+                                .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                              fill={isSel && meshMode === 'face' && selIdx.includes(fi)
+                                ? '#f59e0b' : '#38bdf8'}
+                              fillOpacity={isSel ? 0.3 : 0.16}
+                              stroke={isSel ? '#dc2626' : '#0369a1'} strokeWidth={0.8} />
+                          ))}
+                          {(computed?.edges ?? []).map(([a, b], ei) => {
+                            const pa = toScreen({ x: k.vertices[a].x, y: k.vertices[a].y });
+                            const pb = toScreen({ x: k.vertices[b].x, y: k.vertices[b].y });
+                            const hot = isSel && meshMode === 'edge' && selIdx.includes(ei);
+                            return <line key={`e${ei}`} x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
+                              stroke={hot ? '#f59e0b' : '#0369a1'} strokeWidth={hot ? 3 : 1} />;
+                          })}
+                          {isSel && k.vertices.map((v, vi) => {
+                            const pt = toScreen({ x: v.x, y: v.y });
+                            const hot = meshMode === 'vertex' && selIdx.includes(vi);
+                            return <circle key={`v${vi}`} cx={pt.x} cy={pt.y} r={hot ? 5 : 3}
+                              fill={hot ? '#f59e0b' : '#ffffff'} stroke="#0369a1" strokeWidth={1.4} />;
+                          })}
                         </g>
                       );
                     }

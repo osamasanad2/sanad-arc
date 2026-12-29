@@ -25,6 +25,7 @@ use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, Stair
 use sanad_core::command::{Command, CopyToLevelItem, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
+use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
 use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
@@ -182,6 +183,21 @@ enum CommandDto {
     UpdateRoomTag {
         id: Uuid,
         position: Point2,
+    },
+    // Additive within contract v1 (SA-033 mesh editing).
+    CreateMeshPrimitive {
+        id: Uuid,
+        name: String,
+        type_id: Uuid,
+        #[serde(default)]
+        level: Option<Uuid>,
+        primitive: MeshPrimitive,
+        #[serde(default)]
+        parameters: Parameters,
+    },
+    EditMesh {
+        id: Uuid,
+        operation: MeshOperation,
     },
     // Additive within contract v1 (SA-032 copy floor + Modify).
     CopyElementsToLevel {
@@ -382,6 +398,25 @@ impl From<CommandDto> for Command {
                 id: RoomTagId::new(id),
                 position,
             },
+            CommandDto::CreateMeshPrimitive {
+                id,
+                name,
+                type_id,
+                level,
+                primitive,
+                parameters,
+            } => Command::CreateMeshPrimitive {
+                id: ElementId::new(id),
+                name,
+                type_id: TypeId::new(type_id),
+                level: level.map(LevelId::new),
+                primitive,
+                parameters,
+            },
+            CommandDto::EditMesh { id, operation } => Command::EditMesh {
+                id: ElementId::new(id),
+                operation,
+            },
             CommandDto::CopyElementsToLevel {
                 source_level,
                 target_level,
@@ -504,6 +539,8 @@ struct StateDto {
     roofs: Vec<RoofComputed>,
     ramps: Vec<RampComputed>,
     ceilings: Vec<CeilingComputed>,
+    /// SA-033 derived mesh values, edges and manifold warnings.
+    meshes: Vec<MeshComputed>,
 }
 
 #[derive(Serialize)]
@@ -887,6 +924,7 @@ impl SessionCore {
                 roofs: project.roofs_computed(),
                 ramps: project.ramps_computed(),
                 ceilings: project.ceilings_computed(),
+                meshes: project.meshes_computed(),
                 room_tags: project.room_tags().to_vec(),
             },
             takeoff: project_takeoff(project),
@@ -1353,6 +1391,63 @@ mod tests {
             format!(r#"{{"type":"DeleteDimension","id":"{dim}"}}"#),
         );
         assert_eq!(r["state"]["dimensions"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn mesh_contract_flow() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let l0 = "22222222-2222-4222-8222-222222222222";
+        let mt = "33333333-3333-4333-8333-333333333333";
+        let mesh = "44444444-4444-4444-8444-444444444444";
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"P"}}"#),
+        );
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateLevel","id":"{l0}","name":"L0","elevation":0}}"#),
+        );
+        exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CreateType","id":"{mt}","name":"Mesh","kind":{{"family":"mesh","material_id":null}}}}"#
+            ),
+        );
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CreateMeshPrimitive","id":"{mesh}","name":"Box","type_id":"{mt}","level":"{l0}","primitive":{{"primitive":"box","origin":{{"x":0,"y":0,"z":0}},"size":[2,3,4]}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["meshes"][0]["volume_m3"], 24.0);
+        assert_eq!(r["state"]["meshes"][0]["edge_count"], 12);
+        assert_eq!(r["state"]["elements"][0]["kind"]["kind"], "mesh");
+        // Extrude top face (1) by 1 m: volume 24 + 2*3*1 = 30.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"EditMesh","id":"{mesh}","operation":{{"operation":"extrude_face","face":1,"distance":1}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["meshes"][0]["volume_m3"], 30.0);
+        // Invalid sub-object index is rejected, revision unchanged.
+        let revision = r["revision"].clone();
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"EditMesh","id":"{mesh}","operation":{{"operation":"inset_face","face":99,"amount":0.1}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["revision"], revision);
     }
 
     #[test]

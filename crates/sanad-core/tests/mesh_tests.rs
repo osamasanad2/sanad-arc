@@ -1,0 +1,401 @@
+//! SA-033 mesh editing known-answers: primitives, sub-object
+//! transforms, extrude/inset/bevel/subdivide, manifold warnings,
+//! quantities, copy, and rejection paths.
+
+use sanad_core::bim::{ElementKind, LevelId, Parameters, Point2, TypeId, TypeKind};
+use sanad_core::command::{Command, ValidationResult};
+use sanad_core::history::CommandHistory;
+use sanad_core::mesh::{
+    MeshAxis, MeshOperation, MeshPrimitive, MeshTransform, MeshVertex, SubObjectMode, SubSelection,
+};
+use sanad_core::model::ElementId;
+use sanad_core::quantities::{element_quantities, Measure};
+use sanad_core::units::{Length, Quantity};
+use uuid::Uuid;
+
+fn uuid(n: u128) -> Uuid {
+    Uuid::from_u128(n)
+}
+fn q(v: f64) -> Quantity<Length> {
+    Quantity::try_new(v).unwrap()
+}
+fn v(x: f64, y: f64, z: f64) -> MeshVertex {
+    MeshVertex::new(x, y, z).unwrap()
+}
+const L0: u128 = 10;
+const MESH_T: u128 = 40;
+const BOX: u128 = 100;
+
+fn ok(h: &mut CommandHistory, c: &Command) {
+    assert_eq!(h.execute(c), ValidationResult::Ok, "{c:?}");
+}
+fn invalid(h: &mut CommandHistory, c: &Command) -> String {
+    match h.execute(c) {
+        ValidationResult::Invalid(message) => message,
+        ValidationResult::Ok => panic!("expected invalid: {c:?}"),
+    }
+}
+
+fn setup() -> CommandHistory {
+    let mut h = CommandHistory::new();
+    ok(
+        &mut h,
+        &Command::CreateProject {
+            id: uuid(1),
+            name: "P".into(),
+        },
+    );
+    ok(
+        &mut h,
+        &Command::CreateLevel {
+            id: LevelId::new(uuid(L0)),
+            name: "L0".into(),
+            elevation: q(0.0),
+        },
+    );
+    ok(
+        &mut h,
+        &Command::CreateType {
+            id: TypeId::new(uuid(MESH_T)),
+            name: "Mesh".into(),
+            kind: TypeKind::Mesh { material_id: None },
+            parameters: Parameters::new(),
+        },
+    );
+    h
+}
+
+fn add_box(h: &mut CommandHistory) {
+    ok(
+        h,
+        &Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(BOX)),
+            name: "Box".into(),
+            type_id: TypeId::new(uuid(MESH_T)),
+            level: Some(LevelId::new(uuid(L0))),
+            primitive: MeshPrimitive::Box {
+                origin: v(0.0, 0.0, 0.0),
+                size: [2.0, 3.0, 4.0],
+            },
+            parameters: Parameters::new(),
+        },
+    );
+}
+
+fn computed(h: &CommandHistory) -> sanad_core::mesh::MeshComputed {
+    h.project().meshes_computed().remove(0)
+}
+
+#[test]
+fn box_primitive_known_answers_and_quantities() {
+    let mut h = setup();
+    add_box(&mut h);
+    let c = computed(&h);
+    assert_eq!((c.vertex_count, c.face_count, c.edge_count), (8, 6, 12));
+    assert!(c.is_closed);
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    // Surface 2*(2*3 + 2*4 + 3*4) = 52; volume 24.
+    assert!((c.surface_area_m2 - 52.0).abs() < 1e-9);
+    assert!((c.volume_m3 - 24.0).abs() < 1e-9);
+    assert!((c.signed_volume_m3 - 24.0).abs() < 1e-9);
+    let lines = element_quantities(h.project(), ElementId::new(uuid(BOX)));
+    assert!(lines
+        .iter()
+        .any(|l| l.measure == Measure::Area && (l.value - 52.0).abs() < 1e-9));
+    assert!(lines
+        .iter()
+        .any(|l| l.measure == Measure::Volume && (l.value - 24.0).abs() < 1e-9));
+    // Idempotent replay.
+    add_box(&mut h);
+    assert_eq!(h.project().element_count(), 1);
+}
+
+#[test]
+fn plane_and_cylinder_primitives_and_warnings() {
+    let mut h = setup();
+    ok(
+        &mut h,
+        &Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(101)),
+            name: "Plane".into(),
+            type_id: TypeId::new(uuid(MESH_T)),
+            level: None,
+            primitive: MeshPrimitive::Plane {
+                origin: v(0.0, 0.0, 0.0),
+                width: 5.0,
+                depth: 4.0,
+            },
+            parameters: Parameters::new(),
+        },
+    );
+    let c = computed(&h);
+    assert!(!c.is_closed);
+    assert_eq!(c.volume_m3, 0.0);
+    assert!((c.surface_area_m2 - 20.0).abs() < 1e-9);
+    assert_eq!(c.warnings, vec!["mesh.boundary_edges: 4".to_string()]);
+
+    ok(
+        &mut h,
+        &Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(102)),
+            name: "Cylinder".into(),
+            type_id: TypeId::new(uuid(MESH_T)),
+            level: None,
+            primitive: MeshPrimitive::Cylinder {
+                origin: v(10.0, 0.0, 0.0),
+                radius: 1.0,
+                height: 2.0,
+                segments: 8,
+            },
+            parameters: Parameters::new(),
+        },
+    );
+    let c = h.project().meshes_computed().remove(1);
+    assert_eq!((c.vertex_count, c.face_count), (16, 10));
+    assert!(c.is_closed && c.warnings.is_empty(), "{:?}", c.warnings);
+    // Octagonal prism: base area 2*sqrt(2), volume = base * 2.
+    assert!((c.volume_m3 - 4.0 * std::f64::consts::SQRT_2).abs() < 1e-9);
+}
+
+#[test]
+fn sub_object_transforms_move_rotate_scale() {
+    let mut h = setup();
+    add_box(&mut h);
+    // Move the top face (index 1) up 1 m: height 4 -> 5, volume 30.
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::TransformSubObject {
+                selection: SubSelection {
+                    mode: SubObjectMode::Face,
+                    indices: vec![1],
+                },
+                transform: MeshTransform::Translate {
+                    delta: v(0.0, 0.0, 1.0),
+                },
+            },
+        },
+    );
+    assert!((computed(&h).volume_m3 - 30.0).abs() < 1e-9);
+    // Scale one vertex about itself: no change, still valid.
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::TransformSubObject {
+                selection: SubSelection {
+                    mode: SubObjectMode::Vertex,
+                    indices: vec![0],
+                },
+                transform: MeshTransform::Scale {
+                    factors: [2.0, 2.0, 2.0],
+                    pivot: None,
+                },
+            },
+        },
+    );
+    // Rotate whole mesh 90 degrees about Z through origin via all faces:
+    // bounds swap x/y extents (2x3 -> 3x2), volume unchanged.
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::TransformSubObject {
+                selection: SubSelection {
+                    mode: SubObjectMode::Vertex,
+                    indices: (0..8).collect(),
+                },
+                transform: MeshTransform::Rotate {
+                    axis: MeshAxis::Z,
+                    angle_rad: std::f64::consts::FRAC_PI_2,
+                    pivot: Some(v(0.0, 0.0, 0.0)),
+                },
+            },
+        },
+    );
+    let c = computed(&h);
+    assert!((c.volume_m3 - 30.0).abs() < 1e-9);
+    assert!((c.bounds_max.x.value() - 0.0).abs() < 1e-9);
+    assert!((c.bounds_min.x.value() + 3.0).abs() < 1e-9);
+    assert!((c.bounds_max.y.value() - 2.0).abs() < 1e-9);
+    // Edge selection resolves through the canonical edge list.
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::TransformSubObject {
+                selection: SubSelection {
+                    mode: SubObjectMode::Edge,
+                    indices: vec![0],
+                },
+                transform: MeshTransform::Translate {
+                    delta: v(0.0, 0.0, 0.5),
+                },
+            },
+        },
+    );
+    // Rejections leave state untouched.
+    let before = h.project().clone();
+    let msg = invalid(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::TransformSubObject {
+                selection: SubSelection {
+                    mode: SubObjectMode::Face,
+                    indices: vec![99],
+                },
+                transform: MeshTransform::Translate {
+                    delta: v(1.0, 0.0, 0.0),
+                },
+            },
+        },
+    );
+    assert!(msg.starts_with("mesh.selection_out_of_range"), "{msg}");
+    assert_eq!(h.project(), &before);
+}
+
+#[test]
+fn extrude_inset_bevel_subdivide() {
+    let mut h = setup();
+    // Extrude a plane 2x2 by 3 -> closed box, volume 12.
+    ok(
+        &mut h,
+        &Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(101)),
+            name: "Plane".into(),
+            type_id: TypeId::new(uuid(MESH_T)),
+            level: None,
+            primitive: MeshPrimitive::Plane {
+                origin: v(0.0, 0.0, 0.0),
+                width: 2.0,
+                depth: 2.0,
+            },
+            parameters: Parameters::new(),
+        },
+    );
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(101)),
+            operation: MeshOperation::ExtrudeFace {
+                face: 0,
+                distance: 3.0,
+            },
+        },
+    );
+    let c = computed(&h);
+    assert!(c.is_closed && c.warnings.is_empty(), "{:?}", c.warnings);
+    assert!((c.volume_m3 - 12.0).abs() < 1e-9);
+    assert_eq!(c.face_count, 6);
+
+    // Inset the top face of a fresh box: +4 ring faces, still closed.
+    add_box(&mut h);
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::InsetFace {
+                face: 1,
+                amount: 0.25,
+            },
+        },
+    );
+    let c = h.project().meshes_computed().remove(1);
+    assert_eq!(c.face_count, 10);
+    assert!(c.is_closed, "{:?}", c.warnings);
+    assert!((c.volume_m3 - 24.0).abs() < 1e-9);
+    // Bevel raises the inner face: volume grows.
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::BevelFace {
+                face: 9,
+                amount: 0.2,
+            },
+        },
+    );
+    let c = h.project().meshes_computed().remove(1);
+    assert!(c.is_closed && c.volume_m3 > 24.0, "{:?}", c.warnings);
+    // Subdivide: every face -> one quad per corner.
+    let faces_before = c.face_count;
+    ok(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(BOX)),
+            operation: MeshOperation::Subdivide,
+        },
+    );
+    let c = h.project().meshes_computed().remove(1);
+    assert_eq!(c.face_count, faces_before * 4);
+    assert!(c.is_closed, "{:?}", c.warnings);
+    // Inset too large is rejected.
+    let msg = invalid(
+        &mut h,
+        &Command::EditMesh {
+            id: ElementId::new(uuid(101)),
+            operation: MeshOperation::InsetFace {
+                face: 0,
+                amount: 5.0,
+            },
+        },
+    );
+    assert!(msg.starts_with("mesh.inset_too_large"), "{msg}");
+}
+
+#[test]
+fn invalid_mesh_and_copy_and_legacy_load() {
+    let mut h = setup();
+    // Degenerate face (collinear) rejected through AddBimElement.
+    let msg = invalid(
+        &mut h,
+        &Command::AddBimElement {
+            id: ElementId::new(uuid(200)),
+            name: "Bad".into(),
+            kind: ElementKind::Mesh {
+                type_id: TypeId::new(uuid(MESH_T)),
+                level: None,
+                vertices: vec![v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(2.0, 0.0, 0.0)],
+                faces: vec![vec![0, 1, 2]],
+            },
+            parameters: Parameters::new(),
+        },
+    );
+    assert!(msg.starts_with("mesh.face_degenerate"), "{msg}");
+    // Bad primitive dimensions rejected.
+    let msg = invalid(
+        &mut h,
+        &Command::CreateMeshPrimitive {
+            id: ElementId::new(uuid(201)),
+            name: "Bad box".into(),
+            type_id: TypeId::new(uuid(MESH_T)),
+            level: None,
+            primitive: MeshPrimitive::Box {
+                origin: v(0.0, 0.0, 0.0),
+                size: [1.0, 0.0, 1.0],
+            },
+            parameters: Parameters::new(),
+        },
+    );
+    assert!(msg.starts_with("mesh.primitive_invalid"), "{msg}");
+
+    add_box(&mut h);
+    ok(
+        &mut h,
+        &Command::CopyElement {
+            source_id: ElementId::new(uuid(BOX)),
+            new_id: ElementId::new(uuid(300)),
+            offset: Point2::new(10.0, 0.0).unwrap(),
+        },
+    );
+    let copy = h.project().meshes_computed().remove(1);
+    assert!((copy.bounds_min.x.value() - 10.0).abs() < 1e-9);
+    assert!((copy.volume_m3 - 24.0).abs() < 1e-9);
+
+    // Serialized project round-trips through core validation.
+    let json = serde_json::to_string(h.project()).unwrap();
+    let loaded: sanad_core::model::Project = serde_json::from_str(&json).unwrap();
+    assert_eq!(&loaded, h.project());
+}

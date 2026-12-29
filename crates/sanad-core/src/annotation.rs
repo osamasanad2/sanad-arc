@@ -170,6 +170,16 @@ impl Project {
                         (start.x.value() + end.x.value()) / 2.0,
                         (start.y.value() + end.y.value()) / 2.0,
                     ),
+                    ElementKind::Mesh { vertices, .. } => {
+                        if vertices.is_empty() {
+                            return None;
+                        }
+                        let n = vertices.len() as f64;
+                        point(
+                            vertices.iter().map(|v| v.x.value()).sum::<f64>() / n,
+                            vertices.iter().map(|v| v.y.value()).sum::<f64>() / n,
+                        )
+                    }
                     ElementKind::Generic => None,
                 }
             }
