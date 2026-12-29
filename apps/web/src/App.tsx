@@ -12,6 +12,7 @@ import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
+import { LogoMark } from './shell/LogoMark';
 import {
   dist, fmt, type Category, type CoreResponse, type DimensionState, type ElementKind,
   type ElementState, type Family, type GridState, type LevelState, type Point,
@@ -1167,7 +1168,7 @@ export default function App(): JSX.Element {
       {/* Title + quick-access bar */}
       <header className="relative flex shrink-0 flex-nowrap items-center gap-3 overflow-hidden bg-slate-900 px-3 py-1.5 text-white max-[1100px]:gap-1.5 max-[1100px]:px-2">
         <span className="flex shrink-0 items-center gap-2 font-semibold">
-          <Icon name="logo" size={20} />
+          <LogoMark size={22} />
           <span className="max-[640px]:hidden">Sanad Arc{rtl ? ' — سند آرك' : ''}</span>
         </span>
         <span className="min-w-0 max-w-56 truncate text-sm text-slate-300 max-[1100px]:max-w-20 max-[640px]:hidden">
