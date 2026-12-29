@@ -1,26 +1,12 @@
-# apps/web — Sanad Arc Web Shell (Preview)
+# apps/web — Sanad Arc Web (Live Manual Slice)
 
-This directory contains a **static web shell preview only**. It is not implemented
-engineering functionality.
+Arabic RTL manual UI connected to the Rust core compiled to WASM
+(`crates/sanad-wasm`, contract v1 per ADR-0006): create project, add
+elements, validation errors from the core, undo/redo.
 
-## Contents
-
-- React 18 + TypeScript + Vite + Tailwind CSS shell.
-- A read-only preview page showing static project placeholder data.
-- Vite `base` set to `/sanad-arc/` for GitHub Pages project-site deployment.
-
-## What this is NOT
-
-- Not a connection to the Rust command bus (`crates/sanad-core`).
-- Not an engineering editor or calculation capability.
-- Not a backend, AI service, database, or secret store.
-- Not production engineering functionality.
-
-## Deployment
-
-Deployed through GitHub Actions (`.github/workflows/pages.yml`) to GitHub Pages.
-The Vite build output is published under the `/sanad-arc/` project path.
-
-**Note:** GitHub Pages may publish a publicly reachable website even when the
-source repository is private, depending on the account plan. Enable Pages only
-with owner approval.
+- State is in-memory only — reload clears it (labeled in the UI).
+- No engineering calculations, backend, AI, or database yet.
+- WASM is embedded as base64 in `src/wasm/sanad_wasm_base64.ts` as interim
+  packaging (see `docs/development/tasks/SA-013.md`); replace with a
+  CI-built wasm-pack pkg once workflow permission exists.
+- Vite `base` is `/sanad-arc/` for GitHub Pages.

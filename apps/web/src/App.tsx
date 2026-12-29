@@ -1,43 +1,200 @@
-type ProjectPreview = {
+import { useEffect, useRef, useState } from 'react';
+import init, { SanadSession } from './wasm/sanad_wasm.js';
+import { SANAD_WASM_BASE64 } from './wasm/sanad_wasm_base64';
+
+type ElementState = { id: string; name: string };
+type ProjectState = {
+  initialized: boolean;
+  id: string | null;
   name: string;
-  status: string;
-  elementCount: number;
+  elements: ElementState[];
+};
+type CoreResponse = {
+  contract_version: number;
+  status: 'ok' | 'invalid' | 'malformed' | 'unsupported_version';
+  message?: string;
+  revision: number;
+  state: ProjectState;
+  can_undo: boolean;
+  can_redo: boolean;
 };
 
-const PROJECT: ProjectPreview = {
-  name: 'Sanad Arc — Preview',
-  status: 'static shell (no engineering functionality)',
-  elementCount: 0,
-};
+function wasmBytes(): Uint8Array {
+  const binary = atob(SANAD_WASM_BASE64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 
 export default function App(): JSX.Element {
+  const sessionRef = useRef<SanadSession | null>(null);
+  const [response, setResponse] = useState<CoreResponse | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [projectName, setProjectName] = useState('');
+  const [elementName, setElementName] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        await init({ module_or_path: wasmBytes() });
+        if (cancelled) return;
+        const session = new SanadSession();
+        sessionRef.current = session;
+        setResponse(
+          JSON.parse(session.handle(JSON.stringify({ contract_version: 1, op: 'state' }))),
+        );
+      } catch (e) {
+        if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function dispatch(request: unknown): void {
+    const session = sessionRef.current;
+    if (!session) return;
+    setResponse(JSON.parse(session.handle(JSON.stringify(request))));
+  }
+
+  const state = response?.state;
+  const error =
+    response && response.status !== 'ok' ? (response.message ?? response.status) : null;
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="min-h-screen bg-slate-50 text-slate-900" dir="rtl">
       <header className="border-b border-slate-200 bg-white px-6 py-4">
-        <h1 className="text-xl font-semibold">Sanad Arc</h1>
+        <h1 className="text-xl font-semibold">سند آرك — Sanad Arc</h1>
         <p className="text-sm text-slate-500">
-          Web shell preview — static content only. No engineering functionality implemented.
+          واجهة يدوية حية تعمل على نواة Rust (WASM) عبر عقد الأوامر v1.
+        </p>
+        <p className="mt-1 text-xs font-medium text-amber-700">
+          غير محفوظ — إعادة التحميل تمسح الحالة
         </p>
       </header>
-      <main className="max-w-2xl mx-auto px-6 py-8">
-        <section className="border rounded-lg p-6 bg-white">
-          <h2 className="text-lg font-medium mb-2">Project Preview</h2>
-          <dl className="grid grid-cols-2 gap-2 text-sm">
-            <dt className="text-slate-500">Name</dt>
-            <dd className="font-mono">{PROJECT.name}</dd>
-            <dt className="text-slate-500">Status</dt>
-            <dd>{PROJECT.status}</dd>
-            <dt className="text-slate-500">Element Count</dt>
-            <dd className="font-mono">{PROJECT.elementCount}</dd>
-          </dl>
-          <p className="mt-4 text-xs text-slate-500">
-            This shell is static preview content. It does not connect to the Rust command bus,
-            performs no engineering calculations, and stores no project data.
+      <main className="mx-auto max-w-2xl px-6 py-8">
+        {loadError && (
+          <p className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+            تعذر تحميل نواة WASM: {loadError}
           </p>
-        </section>
+        )}
+        {!response && !loadError && <p className="text-sm text-slate-500">جارٍ تحميل النواة…</p>}
+        {response && state && (
+          <section className="rounded-lg border bg-white p-6">
+            {error && (
+              <p className="mb-4 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700" role="alert">
+                {error}
+              </p>
+            )}
+            {!state.initialized ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  dispatch({
+                    contract_version: 1,
+                    op: 'execute',
+                    command: {
+                      type: 'CreateProject',
+                      id: crypto.randomUUID(),
+                      name: projectName,
+                    },
+                  });
+                }}
+              >
+                <label className="mb-2 block text-sm font-medium" htmlFor="project-name">
+                  اسم المشروع
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="project-name"
+                    className="flex-1 rounded border px-3 py-2"
+                    value={projectName}
+                    onChange={(e) => setProjectName(e.target.value)}
+                  />
+                  <button className="rounded bg-slate-900 px-4 py-2 text-white" type="submit">
+                    إنشاء مشروع
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <h2 className="text-lg font-medium">{state.name}</h2>
+                <p className="mb-4 font-mono text-xs text-slate-500" dir="ltr">
+                  {state.id} · revision {response.revision}
+                </p>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    dispatch({
+                      contract_version: 1,
+                      op: 'execute',
+                      command: {
+                        type: 'AddElement',
+                        id: crypto.randomUUID(),
+                        project_id: state.id,
+                        name: elementName,
+                      },
+                    });
+                    setElementName('');
+                  }}
+                >
+                  <label className="mb-2 block text-sm font-medium" htmlFor="element-name">
+                    اسم العنصر
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="element-name"
+                      className="flex-1 rounded border px-3 py-2"
+                      value={elementName}
+                      onChange={(e) => setElementName(e.target.value)}
+                    />
+                    <button className="rounded bg-slate-900 px-4 py-2 text-white" type="submit">
+                      إضافة عنصر
+                    </button>
+                  </div>
+                </form>
+                <h3 className="mb-2 mt-6 text-sm font-medium">
+                  العناصر ({state.elements.length})
+                </h3>
+                {state.elements.length === 0 ? (
+                  <p className="text-sm text-slate-500">لا عناصر بعد.</p>
+                ) : (
+                  <ul className="divide-y">
+                    {state.elements.map((el) => (
+                      <li key={el.id} className="flex justify-between py-2 text-sm">
+                        <span>{el.name}</span>
+                        <span className="font-mono text-xs text-slate-400" dir="ltr">
+                          {el.id}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+            <div className="mt-6 flex gap-2">
+              <button
+                className="rounded border px-4 py-2 disabled:opacity-40"
+                disabled={!response.can_undo}
+                onClick={() => dispatch({ contract_version: 1, op: 'undo' })}
+              >
+                تراجع
+              </button>
+              <button
+                className="rounded border px-4 py-2 disabled:opacity-40"
+                disabled={!response.can_redo}
+                onClick={() => dispatch({ contract_version: 1, op: 'redo' })}
+              >
+                إعادة
+              </button>
+            </div>
+          </section>
+        )}
       </main>
-      <footer className="border-t border-slate-200 mt-auto px-6 py-4 text-xs text-slate-500">
-        Sanad Arc — planned unified engineering platform. Preview only.
+      <footer className="border-t border-slate-200 px-6 py-4 text-xs text-slate-500">
+        الحالة المعروضة من نواة Rust فقط؛ لا حسابات هندسية منفذة بعد.
       </footer>
     </div>
   );

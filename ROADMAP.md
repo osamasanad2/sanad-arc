@@ -57,7 +57,7 @@ This roadmap is milestone-based, not a fixed-date promise to complete the entire
 
 ### M4 — Manual 2D editor
 
-**Status:** Planned
+**Status:** In Progress (live manual slice SA-013: create project, add elements, undo/redo via WASM core; 2D editing not yet implemented)
 
 **Scope:** Initial 2D web editing workflow connected to the Rust command path.
 

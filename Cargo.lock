@@ -131,6 +131,7 @@ dependencies = [
  "sanad-core",
  "serde",
  "serde_json",
+ "uuid",
  "wasm-bindgen",
 ]
 

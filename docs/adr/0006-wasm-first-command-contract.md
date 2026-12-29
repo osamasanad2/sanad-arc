@@ -1,8 +1,8 @@
 # ADR 0006 — WASM-First Command Contract for the Manual Web Path
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-29
-- **Owner approval:** Pending. Acceptance is gated on the SA-010 WASM spike producing measured numbers (bundle size, build time, round-trip behavior); until then this ADR records a proposal, not an approved direction.
+- **Owner approval:** Accepted under owner delegation after SA-010 spike measured 168,878 B raw / 66,389 B gzip (wasm-pack pkg, no wasm-opt) and SA-013 implemented contract v1 live on Pages (184,091 B raw / 70,107 B gzip with contract envelope, base64-embedded interim packaging).
 - **Related ADRs:** [ADR 0001](0001-unified-project-model.md), [ADR 0002](0002-engineering-calculations.md), [ADR 0004](0004-ai-provider-abstraction.md), [ADR 0005](0005-data-and-multitenancy.md)
 
 ## Context
