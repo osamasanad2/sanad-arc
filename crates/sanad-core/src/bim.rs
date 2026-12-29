@@ -1,0 +1,914 @@
+//! BIM core model v1 (SA-015): levels, grids, materials, element types
+//! (families), typed element payloads, and parameters.
+//!
+//! Design boundary: straight segments and polygons only — no geometry
+//! kernel, no wall joins/trimming, no arcs. Quantities derived from this
+//! model are gross where intersections would need trimming (see
+//! [`crate::quantities`]). All lengths are SI metres via
+//! [`Quantity<Length>`]; identities are caller-supplied UUIDs, globally
+//! unique across every collection, so AI proposals and future IFC
+//! GlobalId mapping can reference anything unambiguously.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::model::{ElementId, Project};
+use crate::units::{Angle, Length, Quantity};
+
+macro_rules! id_type {
+    ($name:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            pub fn new(id: Uuid) -> Self {
+                Self(id)
+            }
+            pub fn value(&self) -> Uuid {
+                self.0
+            }
+            pub fn is_nil(&self) -> bool {
+                self.0 == Uuid::nil()
+            }
+        }
+    };
+}
+
+id_type!(LevelId, "Stable UUID identity for a level (datum).");
+id_type!(GridId, "Stable UUID identity for a grid line (datum).");
+id_type!(
+    MaterialId,
+    "Stable UUID identity for a material definition."
+);
+id_type!(
+    TypeId,
+    "Stable UUID identity for an element type (family type)."
+);
+
+/// A 2D point in project coordinates, metres.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Point2 {
+    pub x: Quantity<Length>,
+    pub y: Quantity<Length>,
+}
+
+impl Point2 {
+    pub fn new(x_m: f64, y_m: f64) -> Result<Self, String> {
+        Ok(Self {
+            x: Quantity::try_new(x_m)?,
+            y: Quantity::try_new(y_m)?,
+        })
+    }
+
+    /// Euclidean distance to another point, metres.
+    pub fn distance_to(&self, other: &Point2) -> f64 {
+        let dx = self.x.value() - other.x.value();
+        let dy = self.y.value() - other.y.value();
+        (dx * dx + dy * dy).sqrt()
+    }
+}
+
+/// A horizontal datum (storey level). Levels are definitions, not placed
+/// elements (Revit semantics).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Level {
+    pub id: LevelId,
+    pub name: String,
+    pub elevation: Quantity<Length>,
+}
+
+/// Straight grid line orientation in plan.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "axis", rename_all = "snake_case")]
+pub enum GridAxis {
+    /// Line of constant x (runs along y).
+    Vertical { x: Quantity<Length> },
+    /// Line of constant y (runs along x).
+    Horizontal { y: Quantity<Length> },
+}
+
+/// A named straight grid line (datum).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Grid {
+    pub id: GridId,
+    pub name: String,
+    pub axis: GridAxis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialCategory {
+    Concrete,
+    Steel,
+    Masonry,
+    Timber,
+    Glass,
+    Gypsum,
+    Other,
+}
+
+/// A material definition. Physical properties are user-supplied only;
+/// the core invents none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Material {
+    pub id: MaterialId,
+    pub name: String,
+    pub category: MaterialCategory,
+    pub density_kg_m3: Option<f64>,
+}
+
+/// A typed parameter value (type or instance).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "value_type", content = "value", rename_all = "snake_case")]
+pub enum ParameterValue {
+    Length(Quantity<Length>),
+    Number(f64),
+    Text(String),
+    Bool(bool),
+}
+
+/// Deterministically ordered parameter map.
+pub type Parameters = BTreeMap<String, ParameterValue>;
+
+/// The family-type payload: dimensions shared by every instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "family", rename_all = "snake_case")]
+pub enum TypeKind {
+    Wall {
+        thickness: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Floor {
+        thickness: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Column {
+        width: Quantity<Length>,
+        depth: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Beam {
+        width: Quantity<Length>,
+        depth: Quantity<Length>,
+        material_id: Option<MaterialId>,
+    },
+    Door {
+        width: Quantity<Length>,
+        height: Quantity<Length>,
+    },
+    Window {
+        width: Quantity<Length>,
+        height: Quantity<Length>,
+        sill_height: Quantity<Length>,
+    },
+}
+
+impl TypeKind {
+    /// Stable family name, matching the element-kind tag of its instances.
+    pub fn family(&self) -> &'static str {
+        match self {
+            TypeKind::Wall { .. } => "wall",
+            TypeKind::Floor { .. } => "floor",
+            TypeKind::Column { .. } => "column",
+            TypeKind::Beam { .. } => "beam",
+            TypeKind::Door { .. } => "door",
+            TypeKind::Window { .. } => "window",
+        }
+    }
+
+    pub fn material_id(&self) -> Option<MaterialId> {
+        match self {
+            TypeKind::Wall { material_id, .. }
+            | TypeKind::Floor { material_id, .. }
+            | TypeKind::Column { material_id, .. }
+            | TypeKind::Beam { material_id, .. } => *material_id,
+            TypeKind::Door { .. } | TypeKind::Window { .. } => None,
+        }
+    }
+}
+
+/// An element type (Revit family type): typed dimensions plus free
+/// type parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ElementType {
+    pub id: TypeId,
+    pub name: String,
+    pub kind: TypeKind,
+    #[serde(default)]
+    pub parameters: Parameters,
+}
+
+/// Typed payload of a placed element. `Generic` is the pre-BIM element
+/// (and the serde default, so legacy project JSON still loads).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ElementKind {
+    #[default]
+    Generic,
+    Wall {
+        type_id: TypeId,
+        start: Point2,
+        end: Point2,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+    },
+    Floor {
+        type_id: TypeId,
+        level: LevelId,
+        boundary: Vec<Point2>,
+    },
+    Column {
+        type_id: TypeId,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+        position: Point2,
+        rotation: Quantity<Angle>,
+    },
+    Beam {
+        type_id: TypeId,
+        level: LevelId,
+        start: Point2,
+        end: Point2,
+        elevation_offset: Quantity<Length>,
+    },
+    Door {
+        type_id: TypeId,
+        host_wall: ElementId,
+        offset_along_wall: Quantity<Length>,
+    },
+    Window {
+        type_id: TypeId,
+        host_wall: ElementId,
+        offset_along_wall: Quantity<Length>,
+    },
+}
+
+impl ElementKind {
+    /// Stable kind tag (`"generic"`, `"wall"`, ...), matching serde.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            ElementKind::Generic => "generic",
+            ElementKind::Wall { .. } => "wall",
+            ElementKind::Floor { .. } => "floor",
+            ElementKind::Column { .. } => "column",
+            ElementKind::Beam { .. } => "beam",
+            ElementKind::Door { .. } => "door",
+            ElementKind::Window { .. } => "window",
+        }
+    }
+
+    pub fn type_id(&self) -> Option<TypeId> {
+        match self {
+            ElementKind::Generic => None,
+            ElementKind::Wall { type_id, .. }
+            | ElementKind::Floor { type_id, .. }
+            | ElementKind::Column { type_id, .. }
+            | ElementKind::Beam { type_id, .. }
+            | ElementKind::Door { type_id, .. }
+            | ElementKind::Window { type_id, .. } => Some(*type_id),
+        }
+    }
+
+    /// Host wall for hosted openings (door/window), else `None`.
+    pub fn host_wall(&self) -> Option<ElementId> {
+        match self {
+            ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => {
+                Some(*host_wall)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn err(prefix: &str, detail: impl std::fmt::Display) -> String {
+    format!("{prefix}: {detail}")
+}
+
+fn check_name(prefix: &str, name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(err(prefix, "name must not be empty or whitespace"));
+    }
+    Ok(())
+}
+
+fn check_positive(prefix: &str, what: &str, q: Quantity<Length>) -> Result<(), String> {
+    if !q.is_finite() || q.value() <= 0.0 {
+        return Err(err(
+            prefix,
+            format!("{what} must be a finite length > 0 m, got {}", q.value()),
+        ));
+    }
+    Ok(())
+}
+
+fn check_parameters(prefix: &str, parameters: &Parameters) -> Result<(), String> {
+    for (key, value) in parameters {
+        if key.trim().is_empty() {
+            return Err(err(prefix, "parameter key must not be empty"));
+        }
+        if let ParameterValue::Number(n) = value {
+            if !n.is_finite() {
+                return Err(err(
+                    prefix,
+                    format!("parameter '{key}' must be finite, got {n}"),
+                ));
+            }
+        }
+        if let ParameterValue::Length(q) = value {
+            if !q.is_finite() {
+                return Err(err(prefix, format!("parameter '{key}' must be finite")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Signed shoelace area of a polygon (sign follows winding).
+pub fn polygon_signed_area(boundary: &[Point2]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..boundary.len() {
+        let a = &boundary[i];
+        let b = &boundary[(i + 1) % boundary.len()];
+        sum += a.x.value() * b.y.value() - b.x.value() * a.y.value();
+    }
+    sum / 2.0
+}
+
+fn segments_intersect(p1: &Point2, p2: &Point2, p3: &Point2, p4: &Point2) -> bool {
+    fn orient(a: &Point2, b: &Point2, c: &Point2) -> f64 {
+        (b.x.value() - a.x.value()) * (c.y.value() - a.y.value())
+            - (b.y.value() - a.y.value()) * (c.x.value() - a.x.value())
+    }
+    fn on_segment(a: &Point2, b: &Point2, c: &Point2) -> bool {
+        // b collinear with a-c: check within bounding box (inclusive).
+        b.x.value() >= a.x.value().min(c.x.value())
+            && b.x.value() <= a.x.value().max(c.x.value())
+            && b.y.value() >= a.y.value().min(c.y.value())
+            && b.y.value() <= a.y.value().max(c.y.value())
+    }
+    let d1 = orient(p3, p4, p1);
+    let d2 = orient(p3, p4, p2);
+    let d3 = orient(p1, p2, p3);
+    let d4 = orient(p1, p2, p4);
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    (d1 == 0.0 && on_segment(p3, p1, p4))
+        || (d2 == 0.0 && on_segment(p3, p2, p4))
+        || (d3 == 0.0 && on_segment(p1, p3, p2))
+        || (d4 == 0.0 && on_segment(p1, p4, p2))
+}
+
+impl Project {
+    /// True if any collection (or the project itself) already uses `id`.
+    pub fn id_exists(&self, id: Uuid) -> bool {
+        (self.is_initialized() && self.id() == id)
+            || self.elements().iter().any(|e| e.id().value() == id)
+            || self.levels().iter().any(|l| l.id.value() == id)
+            || self.grids().iter().any(|g| g.id.value() == id)
+            || self.materials().iter().any(|m| m.id.value() == id)
+            || self.types().iter().any(|t| t.id.value() == id)
+    }
+
+    pub fn level(&self, id: LevelId) -> Option<&Level> {
+        self.levels().iter().find(|l| l.id == id)
+    }
+
+    pub fn type_by_id(&self, id: TypeId) -> Option<&ElementType> {
+        self.types().iter().find(|t| t.id == id)
+    }
+
+    pub fn material(&self, id: MaterialId) -> Option<&Material> {
+        self.materials().iter().find(|m| m.id == id)
+    }
+
+    /// Effective parameter value: instance override wins over type value.
+    pub fn effective_parameter(&self, element_id: ElementId, key: &str) -> Option<&ParameterValue> {
+        let element = self.elements().iter().find(|e| e.id() == element_id)?;
+        if let Some(value) = element.parameters().get(key) {
+            return Some(value);
+        }
+        let type_id = element.kind().type_id()?;
+        self.type_by_id(type_id)?.parameters.get(key)
+    }
+
+    /// Derived wall length in metres, if `element_id` is a wall.
+    pub fn wall_length(&self, element_id: ElementId) -> Option<f64> {
+        let element = self.elements().iter().find(|e| e.id() == element_id)?;
+        match element.kind() {
+            ElementKind::Wall { start, end, .. } => Some(start.distance_to(end)),
+            _ => None,
+        }
+    }
+
+    /// Derived wall height: top-level elevation minus base elevation, or
+    /// the unconnected height.
+    pub fn wall_height(&self, element_id: ElementId) -> Option<f64> {
+        let element = self.elements().iter().find(|e| e.id() == element_id)?;
+        match element.kind() {
+            ElementKind::Wall {
+                base_level,
+                top_level,
+                unconnected_height,
+                ..
+            } => self.span_height(*base_level, *top_level, *unconnected_height),
+            _ => None,
+        }
+    }
+
+    /// Derived column height, same rule as walls.
+    pub fn column_height(&self, element_id: ElementId) -> Option<f64> {
+        let element = self.elements().iter().find(|e| e.id() == element_id)?;
+        match element.kind() {
+            ElementKind::Column {
+                base_level,
+                top_level,
+                unconnected_height,
+                ..
+            } => self.span_height(*base_level, *top_level, *unconnected_height),
+            _ => None,
+        }
+    }
+
+    fn span_height(
+        &self,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+    ) -> Option<f64> {
+        match (top_level, unconnected_height) {
+            (Some(top), None) => {
+                let base = self.level(base_level)?;
+                let top = self.level(top)?;
+                Some(top.elevation.value() - base.elevation.value())
+            }
+            (None, Some(height)) => Some(height.value()),
+            _ => None,
+        }
+    }
+
+    /// Shared invariant check for the whole model. Command validation and
+    /// deserialization both run this, so a hand-edited or corrupt project
+    /// can never load into an invalid state. Error strings carry stable
+    /// machine prefixes (`"wall.too_short: ..."`) for UI localization and
+    /// AI self-repair of rejected proposals.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.is_initialized() {
+            if self.id() != Uuid::nil()
+                || !self.elements().is_empty()
+                || !self.levels().is_empty()
+                || !self.grids().is_empty()
+                || !self.materials().is_empty()
+                || !self.types().is_empty()
+            {
+                return Err(err(
+                    "project.uninitialized_populated",
+                    "uninitialized project must not have populated identity or content",
+                ));
+            }
+            return Ok(());
+        }
+        if self.id() == Uuid::nil() {
+            return Err(err(
+                "project.id_nil",
+                "initialized project id must not be nil",
+            ));
+        }
+        check_name("project.name_empty", self.name())?;
+
+        // Global id uniqueness across all collections (+ project id).
+        let mut seen: HashSet<Uuid> = HashSet::new();
+        seen.insert(self.id());
+        let mut claim = |id: Uuid, what: &str| -> Result<(), String> {
+            if id == Uuid::nil() {
+                return Err(err("id.nil", format!("{what} id must not be nil")));
+            }
+            if !seen.insert(id) {
+                return Err(err(
+                    "id.duplicate",
+                    format!("{what} id {id} is already used in this project"),
+                ));
+            }
+            Ok(())
+        };
+        for level in self.levels() {
+            claim(level.id.value(), "level")?;
+            check_name("level.name_empty", &level.name)?;
+            if !level.elevation.is_finite() {
+                return Err(err(
+                    "level.elevation_not_finite",
+                    "elevation must be finite",
+                ));
+            }
+        }
+        let mut level_names = HashSet::new();
+        for level in self.levels() {
+            if !level_names.insert(level.name.trim()) {
+                return Err(err(
+                    "level.name_duplicate",
+                    format!("level name '{}' is already used", level.name.trim()),
+                ));
+            }
+        }
+        for grid in self.grids() {
+            claim(grid.id.value(), "grid")?;
+            check_name("grid.name_empty", &grid.name)?;
+        }
+        let mut grid_names = HashSet::new();
+        for grid in self.grids() {
+            if !grid_names.insert(grid.name.trim()) {
+                return Err(err(
+                    "grid.name_duplicate",
+                    format!("grid name '{}' is already used", grid.name.trim()),
+                ));
+            }
+        }
+        for material in self.materials() {
+            claim(material.id.value(), "material")?;
+            check_name("material.name_empty", &material.name)?;
+            if let Some(density) = material.density_kg_m3 {
+                if !density.is_finite() || density <= 0.0 {
+                    return Err(err(
+                        "material.density_invalid",
+                        format!("density must be finite and > 0 kg/m3, got {density}"),
+                    ));
+                }
+            }
+        }
+        for element_type in self.types() {
+            claim(element_type.id.value(), "type")?;
+            check_name("type.name_empty", &element_type.name)?;
+            check_parameters("type.parameters_invalid", &element_type.parameters)?;
+            match &element_type.kind {
+                TypeKind::Wall { thickness, .. } | TypeKind::Floor { thickness, .. } => {
+                    check_positive("type.thickness_invalid", "thickness", *thickness)?;
+                }
+                TypeKind::Column { width, depth, .. } | TypeKind::Beam { width, depth, .. } => {
+                    check_positive("type.width_invalid", "width", *width)?;
+                    check_positive("type.depth_invalid", "depth", *depth)?;
+                }
+                TypeKind::Door { width, height } => {
+                    check_positive("type.width_invalid", "width", *width)?;
+                    check_positive("type.height_invalid", "height", *height)?;
+                }
+                TypeKind::Window {
+                    width,
+                    height,
+                    sill_height,
+                } => {
+                    check_positive("type.width_invalid", "width", *width)?;
+                    check_positive("type.height_invalid", "height", *height)?;
+                    if !sill_height.is_finite() || sill_height.value() < 0.0 {
+                        return Err(err(
+                            "type.sill_height_invalid",
+                            format!(
+                                "sill height must be finite and >= 0 m, got {}",
+                                sill_height.value()
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Some(material_id) = element_type.kind.material_id() {
+                if self.material(material_id).is_none() {
+                    return Err(err(
+                        "type.material_not_found",
+                        format!("material {material_id:?} does not exist"),
+                    ));
+                }
+            }
+        }
+        for element in self.elements() {
+            claim(element.id().value(), "element")?;
+            check_name("element.name_empty", element.name())?;
+            check_parameters("element.parameters_invalid", element.parameters())?;
+            self.validate_element_kind(element.id(), element.kind())?;
+        }
+        self.validate_openings()
+    }
+
+    fn require_level(&self, prefix: &str, id: LevelId) -> Result<&Level, String> {
+        self.level(id)
+            .ok_or_else(|| err(prefix, format!("level {:?} does not exist", id.value())))
+    }
+
+    fn require_type(&self, prefix: &str, id: TypeId, family: &str) -> Result<&ElementType, String> {
+        let element_type = self
+            .type_by_id(id)
+            .ok_or_else(|| err(prefix, format!("type {:?} does not exist", id.value())))?;
+        if element_type.kind.family() != family {
+            return Err(err(
+                "element.type_family_mismatch",
+                format!(
+                    "a {family} cannot use a {} type",
+                    element_type.kind.family()
+                ),
+            ));
+        }
+        Ok(element_type)
+    }
+
+    fn check_span(
+        &self,
+        prefix: &str,
+        base_level: LevelId,
+        top_level: Option<LevelId>,
+        unconnected_height: Option<Quantity<Length>>,
+    ) -> Result<f64, String> {
+        let base = self.require_level("element.base_level_not_found", base_level)?;
+        match (top_level, unconnected_height) {
+            (Some(_), Some(_)) => Err(err(
+                &format!("{prefix}.height_ambiguous"),
+                "exactly one of top_level and unconnected_height must be set, not both",
+            )),
+            (None, None) => Err(err(
+                &format!("{prefix}.height_missing"),
+                "exactly one of top_level and unconnected_height must be set",
+            )),
+            (Some(top_id), None) => {
+                let top = self.require_level("element.top_level_not_found", top_id)?;
+                let height = top.elevation.value() - base.elevation.value();
+                if height <= 0.0 {
+                    return Err(err(
+                        &format!("{prefix}.top_not_above_base"),
+                        format!(
+                            "top level elevation {} must be above base {}",
+                            top.elevation.value(),
+                            base.elevation.value()
+                        ),
+                    ));
+                }
+                Ok(height)
+            }
+            (None, Some(height)) => {
+                check_positive(&format!("{prefix}.height_invalid"), "height", height)?;
+                Ok(height.value())
+            }
+        }
+    }
+
+    fn validate_element_kind(
+        &self,
+        _element_id: ElementId,
+        kind: &ElementKind,
+    ) -> Result<(), String> {
+        match kind {
+            ElementKind::Generic => Ok(()),
+            ElementKind::Wall {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+            } => {
+                self.require_type("wall.type_not_found", *type_id, "wall")?;
+                let length = start.distance_to(end);
+                if length < 0.01 {
+                    return Err(err(
+                        "wall.too_short",
+                        format!("wall length must be >= 0.01 m, got {length}"),
+                    ));
+                }
+                self.check_span("wall", *base_level, *top_level, *unconnected_height)?;
+                Ok(())
+            }
+            ElementKind::Floor {
+                type_id,
+                level,
+                boundary,
+            } => {
+                self.require_type("floor.type_not_found", *type_id, "floor")?;
+                self.require_level("floor.level_not_found", *level)?;
+                if boundary.len() < 3 {
+                    return Err(err(
+                        "floor.boundary_too_few_points",
+                        format!("floor boundary needs >= 3 points, got {}", boundary.len()),
+                    ));
+                }
+                for i in 0..boundary.len() {
+                    let a = &boundary[i];
+                    let b = &boundary[(i + 1) % boundary.len()];
+                    if a == b {
+                        return Err(err(
+                            "floor.boundary_duplicate_point",
+                            format!(
+                                "boundary points {i} and {} are identical",
+                                (i + 1) % boundary.len()
+                            ),
+                        ));
+                    }
+                }
+                // Simple polygon: non-adjacent edges must not intersect.
+                let n = boundary.len();
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        let adjacent = j == i + 1 || (i == 0 && j == n - 1);
+                        if adjacent {
+                            continue;
+                        }
+                        if segments_intersect(
+                            &boundary[i],
+                            &boundary[(i + 1) % n],
+                            &boundary[j],
+                            &boundary[(j + 1) % n],
+                        ) {
+                            return Err(err(
+                                "floor.boundary_self_intersecting",
+                                format!("boundary edges {i} and {j} intersect"),
+                            ));
+                        }
+                    }
+                }
+                let area = polygon_signed_area(boundary).abs();
+                if area <= 1e-6 {
+                    return Err(err(
+                        "floor.area_too_small",
+                        format!("floor area must be > 1e-6 m2, got {area}"),
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Column {
+                type_id,
+                base_level,
+                top_level,
+                unconnected_height,
+                rotation,
+                ..
+            } => {
+                self.require_type("column.type_not_found", *type_id, "column")?;
+                if !rotation.is_finite() {
+                    return Err(err("column.rotation_not_finite", "rotation must be finite"));
+                }
+                self.check_span("column", *base_level, *top_level, *unconnected_height)?;
+                Ok(())
+            }
+            ElementKind::Beam {
+                type_id,
+                level,
+                start,
+                end,
+                ..
+            } => {
+                self.require_type("beam.type_not_found", *type_id, "beam")?;
+                self.require_level("beam.level_not_found", *level)?;
+                let length = start.distance_to(end);
+                if length < 0.01 {
+                    return Err(err(
+                        "beam.too_short",
+                        format!("beam length must be >= 0.01 m, got {length}"),
+                    ));
+                }
+                Ok(())
+            }
+            ElementKind::Door {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            } => {
+                let element_type = self.require_type("door.type_not_found", *type_id, "door")?;
+                let (width, height) = match element_type.kind {
+                    TypeKind::Door { width, height } => (width.value(), height.value()),
+                    _ => unreachable!("family checked above"),
+                };
+                self.check_opening("door", *host_wall, *offset_along_wall, width, 0.0, height)
+            }
+            ElementKind::Window {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            } => {
+                let element_type =
+                    self.require_type("window.type_not_found", *type_id, "window")?;
+                let (width, height, sill) = match element_type.kind {
+                    TypeKind::Window {
+                        width,
+                        height,
+                        sill_height,
+                    } => (width.value(), height.value(), sill_height.value()),
+                    _ => unreachable!("family checked above"),
+                };
+                self.check_opening(
+                    "window",
+                    *host_wall,
+                    *offset_along_wall,
+                    width,
+                    sill,
+                    sill + height,
+                )
+            }
+        }
+    }
+
+    fn check_opening(
+        &self,
+        prefix: &str,
+        host_wall: ElementId,
+        offset: Quantity<Length>,
+        width: f64,
+        _bottom: f64,
+        top: f64,
+    ) -> Result<(), String> {
+        let host = self
+            .elements()
+            .iter()
+            .find(|e| e.id() == host_wall)
+            .ok_or_else(|| {
+                err(
+                    &format!("{prefix}.host_not_found"),
+                    format!("host wall {:?} does not exist", host_wall.value()),
+                )
+            })?;
+        if !matches!(host.kind(), ElementKind::Wall { .. }) {
+            return Err(err(
+                &format!("{prefix}.host_not_wall"),
+                "host element is not a wall",
+            ));
+        }
+        if !offset.is_finite() || offset.value() < 0.0 {
+            return Err(err(
+                &format!("{prefix}.offset_invalid"),
+                format!(
+                    "offset along wall must be finite and >= 0 m, got {}",
+                    offset.value()
+                ),
+            ));
+        }
+        let wall_length = self.wall_length(host_wall).unwrap_or(0.0);
+        if offset.value() + width > wall_length {
+            return Err(err(
+                &format!("{prefix}.exceeds_wall_length"),
+                format!(
+                    "offset {} + width {width} exceeds wall length {wall_length}",
+                    offset.value()
+                ),
+            ));
+        }
+        let wall_height = self.wall_height(host_wall).unwrap_or(0.0);
+        if top > wall_height {
+            return Err(err(
+                &format!("{prefix}.exceeds_wall_height"),
+                format!("opening top {top} exceeds wall height {wall_height}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_openings(&self) -> Result<(), String> {
+        // Openings on the same host wall must not overlap (1D intervals).
+        let mut by_host: BTreeMap<Uuid, Vec<(f64, f64)>> = BTreeMap::new();
+        for element in self.elements() {
+            let (host, offset) = match element.kind() {
+                ElementKind::Door {
+                    host_wall,
+                    offset_along_wall,
+                    ..
+                }
+                | ElementKind::Window {
+                    host_wall,
+                    offset_along_wall,
+                    ..
+                } => (*host_wall, offset_along_wall.value()),
+                _ => continue,
+            };
+            let width = match element
+                .kind()
+                .type_id()
+                .and_then(|t| self.type_by_id(t))
+                .map(|t| &t.kind)
+            {
+                Some(TypeKind::Door { width, .. }) | Some(TypeKind::Window { width, .. }) => {
+                    width.value()
+                }
+                _ => continue, // already reported by validate_element_kind
+            };
+            by_host
+                .entry(host.value())
+                .or_default()
+                .push((offset, offset + width));
+        }
+        for (host, mut intervals) in by_host {
+            intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for pair in intervals.windows(2) {
+                if pair[1].0 < pair[0].1 {
+                    return Err(err(
+                        "opening.overlap",
+                        format!(
+                            "openings on wall {host} overlap: [{}, {}) and [{}, {})",
+                            pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

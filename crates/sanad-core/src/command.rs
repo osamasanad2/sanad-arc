@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bim::{
+    ElementKind, ElementType, Grid, GridAxis, Level, Material, MaterialCategory, ParameterValue,
+    Parameters, TypeKind,
+};
 use crate::model::{Element, ElementId, Project};
+use crate::units::{Length, Quantity};
 
 /// Outcome of validating a command before any mutation occurs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,10 +40,79 @@ pub enum Command {
         id: ElementId,
         name: String,
     },
-    /// Remove an existing element by stable id.
+    /// Remove an existing element by stable id. Refuses if the element is
+    /// a wall hosting doors/windows (no silent cascade).
     RemoveElement {
         id: ElementId,
     },
+    /// Create a level datum (SA-015 BIM model v1).
+    CreateLevel {
+        id: crate::bim::LevelId,
+        name: String,
+        elevation: Quantity<Length>,
+    },
+    /// Create a straight grid line datum.
+    CreateGrid {
+        id: crate::bim::GridId,
+        name: String,
+        axis: GridAxis,
+    },
+    /// Create a material definition (properties user-supplied only).
+    CreateMaterial {
+        id: crate::bim::MaterialId,
+        name: String,
+        category: MaterialCategory,
+        density_kg_m3: Option<f64>,
+    },
+    /// Create an element type (family type).
+    CreateType {
+        id: crate::bim::TypeId,
+        name: String,
+        kind: TypeKind,
+        parameters: Parameters,
+    },
+    /// Add a typed BIM element (wall/floor/column/beam/door/window, or
+    /// generic). One command keeps the bus and AI tool schema small;
+    /// validation matches on `kind`.
+    AddBimElement {
+        id: ElementId,
+        name: String,
+        kind: ElementKind,
+        parameters: Parameters,
+    },
+    /// Set (`Some`) or clear (`None`) an instance parameter override.
+    SetParameter {
+        element_id: ElementId,
+        key: String,
+        value: Option<ParameterValue>,
+    },
+    /// Delete an element; same hosted-opening guard as `RemoveElement`.
+    DeleteElement {
+        id: ElementId,
+    },
+}
+
+fn invalid(message: String) -> ValidationResult {
+    ValidationResult::Invalid(message)
+}
+
+/// True if `id` is a wall hosting at least one door/window.
+fn hosts_openings(project: &Project, id: ElementId) -> bool {
+    project
+        .elements()
+        .iter()
+        .any(|e| e.kind().host_wall() == Some(id))
+}
+
+/// Validate a candidate mutation against the shared project invariants
+/// without touching the real project.
+fn validate_candidate(project: &Project, mutate: impl FnOnce(&mut Project)) -> ValidationResult {
+    let mut candidate = project.clone();
+    mutate(&mut candidate);
+    match candidate.validate() {
+        Ok(()) => ValidationResult::Ok,
+        Err(message) => invalid(message),
+    }
 }
 
 impl Command {
@@ -82,10 +156,19 @@ impl Command {
                 // Replaying the same AddElement (same id + same name) is idempotent.
                 // Reusing an existing UUID with different data is rejected.
                 if let Some(existing) = project.elements().iter().find(|e| e.id() == *id) {
-                    if existing.name() == name {
+                    if existing.name() == name
+                        && *existing.kind() == ElementKind::Generic
+                        && existing.parameters().is_empty()
+                    {
                         return ValidationResult::Ok;
                     }
                     return ValidationResult::Invalid("element id already exists".into());
+                }
+                if project.id_exists(id.value()) {
+                    return invalid(format!(
+                        "id.duplicate: id {} is already used in this project",
+                        id.value()
+                    ));
                 }
                 ValidationResult::Ok
             }
@@ -113,7 +196,7 @@ impl Command {
                 }
                 ValidationResult::Ok
             }
-            Command::RemoveElement { id } => {
+            Command::RemoveElement { id } | Command::DeleteElement { id } => {
                 if id.is_nil() {
                     return ValidationResult::Invalid("element id must not be nil".into());
                 }
@@ -123,7 +206,158 @@ impl Command {
                 if !project.elements().iter().any(|e| e.id() == *id) {
                     return ValidationResult::Invalid("element not found".into());
                 }
+                if hosts_openings(project, *id) {
+                    return invalid(
+                        "element.hosts_openings: wall hosts doors/windows; delete them first"
+                            .into(),
+                    );
+                }
                 ValidationResult::Ok
+            }
+            Command::CreateLevel {
+                id,
+                name,
+                elevation,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let level = Level {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    elevation: *elevation,
+                };
+                if let Some(existing) = project.levels().iter().find(|l| l.id == *id) {
+                    return if *existing == level {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: level id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_level(level))
+            }
+            Command::CreateGrid { id, name, axis } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let grid = Grid {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    axis: *axis,
+                };
+                if let Some(existing) = project.grids().iter().find(|g| g.id == *id) {
+                    return if *existing == grid {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: grid id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_grid(grid))
+            }
+            Command::CreateMaterial {
+                id,
+                name,
+                category,
+                density_kg_m3,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let material = Material {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    category: *category,
+                    density_kg_m3: *density_kg_m3,
+                };
+                if let Some(existing) = project.materials().iter().find(|m| m.id == *id) {
+                    return if *existing == material {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: material id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_material(material))
+            }
+            Command::CreateType {
+                id,
+                name,
+                kind,
+                parameters,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let element_type = ElementType {
+                    id: *id,
+                    name: name.trim().to_string(),
+                    kind: kind.clone(),
+                    parameters: parameters.clone(),
+                };
+                if let Some(existing) = project.types().iter().find(|t| t.id == *id) {
+                    return if *existing == element_type {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: type id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_type(element_type))
+            }
+            Command::AddBimElement {
+                id,
+                name,
+                kind,
+                parameters,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let element = Element::with_kind(
+                    *id,
+                    name.trim().to_string(),
+                    kind.clone(),
+                    parameters.clone(),
+                );
+                if let Some(existing) = project.elements().iter().find(|e| e.id() == *id) {
+                    return if *existing == element {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: element id {} already exists with different data",
+                            id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_element(element))
+            }
+            Command::SetParameter {
+                element_id,
+                key,
+                value,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if !project.elements().iter().any(|e| e.id() == *element_id) {
+                    return invalid("element.not_found: element not found".into());
+                }
+                let key = key.trim().to_string();
+                let value = value.clone();
+                let element_id = *element_id;
+                validate_candidate(project, |c| {
+                    c.set_element_parameter(element_id, key, value);
+                })
             }
         }
     }
@@ -166,10 +400,95 @@ impl CommandBus {
                 debug_assert!(renamed);
                 ValidationResult::Ok
             }
-            Command::RemoveElement { id } => {
-                // Validation guaranteed the element exists.
+            Command::RemoveElement { id } | Command::DeleteElement { id } => {
+                // Validation guaranteed the element exists and hosts nothing.
                 let removed = project.remove_element(*id);
                 debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::CreateLevel {
+                id,
+                name,
+                elevation,
+            } => {
+                if !project.levels().iter().any(|l| l.id == *id) {
+                    project.add_level(Level {
+                        id: *id,
+                        name: name.trim().to_string(),
+                        elevation: *elevation,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::CreateGrid { id, name, axis } => {
+                if !project.grids().iter().any(|g| g.id == *id) {
+                    project.add_grid(Grid {
+                        id: *id,
+                        name: name.trim().to_string(),
+                        axis: *axis,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::CreateMaterial {
+                id,
+                name,
+                category,
+                density_kg_m3,
+            } => {
+                if !project.materials().iter().any(|m| m.id == *id) {
+                    project.add_material(Material {
+                        id: *id,
+                        name: name.trim().to_string(),
+                        category: *category,
+                        density_kg_m3: *density_kg_m3,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::CreateType {
+                id,
+                name,
+                kind,
+                parameters,
+            } => {
+                if !project.types().iter().any(|t| t.id == *id) {
+                    project.add_type(ElementType {
+                        id: *id,
+                        name: name.trim().to_string(),
+                        kind: kind.clone(),
+                        parameters: parameters.clone(),
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::AddBimElement {
+                id,
+                name,
+                kind,
+                parameters,
+            } => {
+                if !project.elements().iter().any(|e| e.id() == *id) {
+                    project.add_element(Element::with_kind(
+                        *id,
+                        name.trim().to_string(),
+                        kind.clone(),
+                        parameters.clone(),
+                    ));
+                }
+                ValidationResult::Ok
+            }
+            Command::SetParameter {
+                element_id,
+                key,
+                value,
+            } => {
+                let applied = project.set_element_parameter(
+                    *element_id,
+                    key.trim().to_string(),
+                    value.clone(),
+                );
+                debug_assert!(applied);
                 ValidationResult::Ok
             }
         }

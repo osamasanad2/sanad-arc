@@ -2,12 +2,33 @@ import { useEffect, useRef, useState } from 'react';
 import init, { SanadSession } from './wasm/sanad_wasm.js';
 import { SANAD_WASM_BASE64 } from './wasm/sanad_wasm_base64';
 
-type ElementState = { id: string; name: string };
+type ElementState = {
+  id: string;
+  name: string;
+  kind: { kind: string };
+  parameters: Record<string, unknown>;
+};
+type LevelState = { id: string; name: string; elevation: number };
+type TypeState = { id: string; name: string; kind: { family: string } };
 type ProjectState = {
   initialized: boolean;
   id: string | null;
   name: string;
   elements: ElementState[];
+  levels: LevelState[];
+  grids: { id: string; name: string }[];
+  materials: { id: string; name: string }[];
+  types: TypeState[];
+};
+
+const KIND_LABELS: Record<string, string> = {
+  generic: 'عنصر عام',
+  wall: 'جدار',
+  floor: 'بلاطة',
+  column: 'عمود',
+  beam: 'كمرة',
+  door: 'باب',
+  window: 'نافذة',
 };
 type CoreResponse = {
   contract_version: number;
@@ -181,6 +202,30 @@ export default function App(): JSX.Element {
                     </button>
                   </div>
                 </form>
+                {(state.levels.length > 0 || state.types.length > 0) && (
+                  <div className="mt-6 grid grid-cols-2 gap-4 text-sm">
+                    <div>
+                      <h3 className="mb-2 font-medium">المستويات ({state.levels.length})</h3>
+                      <ul className="space-y-1 text-slate-600">
+                        {state.levels.map((level) => (
+                          <li key={level.id}>
+                            {level.name} · {level.elevation} م
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <h3 className="mb-2 font-medium">الأنواع ({state.types.length})</h3>
+                      <ul className="space-y-1 text-slate-600">
+                        {state.types.map((type) => (
+                          <li key={type.id}>
+                            {type.name} · {KIND_LABELS[type.kind.family] ?? type.kind.family}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
                 <h3 className="mb-2 mt-6 text-sm font-medium">
                   العناصر ({state.elements.length})
                 </h3>
@@ -230,6 +275,9 @@ export default function App(): JSX.Element {
                             حذف
                           </button>
                         </form>
+                        <span className="mt-1 block text-xs text-slate-500">
+                          {KIND_LABELS[el.kind.kind] ?? el.kind.kind}
+                        </span>
                         <span className="mt-1 block font-mono text-xs text-slate-400" dir="ltr">
                           {el.id}
                         </span>
