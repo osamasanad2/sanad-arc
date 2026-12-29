@@ -328,6 +328,9 @@ export default function App(): JSX.Element {
   // Circle/arc are segmented approximations (core stores straight
   // segments + polygon boundaries); the hint says so honestly.
   const [sketchMode, setSketchMode] = useState<SketchMode>('line');
+  // SA-066: sketch bar anchors directly under the active ribbon tool
+  const ribbonWrapRef = useRef<HTMLDivElement | null>(null);
+  const [sketchAnchorX, setSketchAnchorX] = useState<number | null>(null);
   const [sketchWallIds, setSketchWallIds] = useState<string[]>([]);
   // First click of rectangle/circle; clicks collected for arc.
   const [sketchAnchor, setSketchAnchor] = useState<Point | null>(null);
@@ -396,6 +399,21 @@ export default function App(): JSX.Element {
   const [savedLocally, setSavedLocally] = useState(false);
   // Shell state
   const [activeTab, setActiveTab] = useState<TabId>('architecture');
+  useEffect(() => {
+    const measure = () => {
+      const wrap = ribbonWrapRef.current;
+      const btn = wrap?.querySelector<HTMLElement>(`[data-ribbon-action="tool:${tool}"]`);
+      if (!wrap || !btn) { setSketchAnchorX(null); return; }
+      const wr = wrap.getBoundingClientRect(); const br = btn.getBoundingClientRect();
+      const cx = br.left + br.width / 2 - wr.left;
+      setSketchAnchorX(wr.width > 560 ? Math.max(280, Math.min(wr.width - 280, cx)) : wr.width / 2);
+    };
+    measure();
+    const raf = requestAnimationFrame(measure);
+    window.addEventListener('resize', measure);
+    window.addEventListener('scroll', measure, true);
+    return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', measure); window.removeEventListener('scroll', measure, true); };
+  }, [tool, activeTab]);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -3220,7 +3238,7 @@ export default function App(): JSX.Element {
       </header>
 
       {/* Ribbon */}
-      <div className="relative shrink-0">
+      <div className="relative shrink-0" ref={ribbonWrapRef}>
         <Ribbon s={s} activeTab={activeTab} hasProject={hasProject} activeTool={tool}
           viewMode={viewMode} visibility={visibility}
           canUndo={Boolean(response?.can_undo)} canRedo={Boolean(response?.can_redo)}
@@ -3249,6 +3267,41 @@ export default function App(): JSX.Element {
             })}
           </div>
         )}
+          {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
+            <div style={{ left: sketchAnchorX ?? '50%' }} className="absolute top-full z-40 mt-1 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+              <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
+              <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
+              <button type="button" onClick={autoBoundaryFromWalls}
+                className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">Auto boundary</button>
+              {tool === 'roof' && (<>
+                <label className="flex items-center gap-1"><input type="checkbox" checked={definesSlope}
+                  onChange={(e) => setDefinesSlope(e.target.checked)} /> Defines slope</label>
+                <input type="number" min={5} max={60} value={roofSlopeDeg} aria-label="Roof slope degrees"
+                  onChange={(e) => setRoofSlopeDeg(Math.max(5, Math.min(60, Number(e.target.value) || 30)))}
+                  className="w-16 rounded bg-white/15 px-1.5 py-1" />°
+              </>)}
+              <span className="opacity-75">{floorPoints.length} pts{sketchWallIds.length ? ` · ${sketchWallIds.length} linked walls` : ''}</span>
+              <button type="button" disabled={floorPoints.length < 3} onClick={closeFloor}
+                className="rounded-lg bg-emerald-500 px-3 py-1 font-bold disabled:opacity-40">✓ Finish (Enter)</button>
+              <button type="button" onClick={() => setFloorPoints((pts) => pts.slice(0, -1))}
+                className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">⌫ Point (Esc)</button>
+              <button type="button" onClick={() => { setFloorPoints([]); setSketchWallIds([]); }}
+                className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
+            </div>
+          )}
+          {tool === 'wall' && viewMode !== '3d' && (
+            <div style={{ left: sketchAnchorX ?? '50%' }} className="absolute top-full z-40 mt-1 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
+              <span className="font-bold">{lang === 'ar' ? 'رسم جدار' : 'Wall sketch'} · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
+              <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
+              {(sketchAnchor || arcClicks.length > 0 || wallStart) && (
+                <button type="button"
+                  onClick={() => { setSketchAnchor(null); setArcClicks([]); setWallStart(null); }}
+                  className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">
+                  {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+                </button>
+              )}
+            </div>
+          )}
       </div>
 
 
@@ -3773,41 +3826,6 @@ export default function App(): JSX.Element {
           </div>
 
           <div className="relative min-h-0 flex-1" dir="ltr">
-            {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
-              <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
-                <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
-                <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
-                <button type="button" onClick={autoBoundaryFromWalls}
-                  className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">Auto boundary</button>
-                {tool === 'roof' && (<>
-                  <label className="flex items-center gap-1"><input type="checkbox" checked={definesSlope}
-                    onChange={(e) => setDefinesSlope(e.target.checked)} /> Defines slope</label>
-                  <input type="number" min={5} max={60} value={roofSlopeDeg} aria-label="Roof slope degrees"
-                    onChange={(e) => setRoofSlopeDeg(Math.max(5, Math.min(60, Number(e.target.value) || 30)))}
-                    className="w-16 rounded bg-white/15 px-1.5 py-1" />°
-                </>)}
-                <span className="opacity-75">{floorPoints.length} pts{sketchWallIds.length ? ` · ${sketchWallIds.length} linked walls` : ''}</span>
-                <button type="button" disabled={floorPoints.length < 3} onClick={closeFloor}
-                  className="rounded-lg bg-emerald-500 px-3 py-1 font-bold disabled:opacity-40">✓ Finish (Enter)</button>
-                <button type="button" onClick={() => setFloorPoints((pts) => pts.slice(0, -1))}
-                  className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">⌫ Point (Esc)</button>
-                <button type="button" onClick={() => { setFloorPoints([]); setSketchWallIds([]); }}
-                  className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
-              </div>
-            )}
-            {tool === 'wall' && viewMode !== '3d' && (
-              <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
-                <span className="font-bold">{lang === 'ar' ? 'رسم جدار' : 'Wall sketch'} · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
-                <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
-                {(sketchAnchor || arcClicks.length > 0 || wallStart) && (
-                  <button type="button"
-                    onClick={() => { setSketchAnchor(null); setArcClicks([]); setWallStart(null); }}
-                    className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">
-                    {lang === 'ar' ? 'إلغاء' : 'Cancel'}
-                  </button>
-                )}
-              </div>
-            )}
             <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
               echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
               onCommand={runCommandLine} />
