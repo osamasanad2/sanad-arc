@@ -203,6 +203,7 @@ export default function App(): JSX.Element {
     { azimuth: number; polar: number; nonce: number } | null>(null);
   const [homeNonce, setHomeNonce] = useState(0);
   const [projection, setProjection] = useState<'perspective' | 'orthographic'>('perspective');
+  const [cameraModeRequest, setCameraModeRequest] = useState<{ mode: 'orbit' | 'walk' | 'fly'; nonce: number } | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   // SA-020 responsive shell: below 1100px the side panels become overlay
   // drawers (closed by default) so the canvas always keeps the space.
@@ -671,6 +672,12 @@ export default function App(): JSX.Element {
       return;
     }
     switch (action) {
+      case 'camera:orbit': case 'camera:walk': case 'camera:fly':
+        if (state?.initialized) {
+          open3d();
+          setCameraModeRequest({ mode: action.slice(7) as 'orbit' | 'walk' | 'fly', nonce: Date.now() });
+        } else setHint(s.needProject);
+        break;
       case 'render:now': case 'render:export':
         if (state?.initialized) { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }
         else setHint(s.needProject);
@@ -1289,18 +1296,6 @@ export default function App(): JSX.Element {
     setView({ scale, ox: px - before.x * scale, oy: py + before.y * scale });
   }
 
-  const gridLines = useMemo(() => {
-    const min = toPlan(0, 1200);
-    const max = toPlan(2000, 0);
-    const lines: { p1: Point; p2: Point; major: boolean }[] = [];
-    for (let x = Math.floor(min.x); x <= Math.ceil(max.x); x++) {
-      lines.push({ p1: { x, y: min.y }, p2: { x, y: max.y }, major: x % 5 === 0 });
-    }
-    for (let y = Math.floor(min.y); y <= Math.ceil(max.y); y++) {
-      lines.push({ p1: { x: min.x, y }, p2: { x: max.x, y }, major: y % 5 === 0 });
-    }
-    return lines;
-  }, [toPlan]);
 
   const wallThickness = (el: ElementState): number => {
     if (el.kind.kind !== 'wall') return 0.2;
@@ -1709,7 +1704,7 @@ export default function App(): JSX.Element {
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings}
-                  renderRequest={renderRequest} projectName={state?.name} projection={projection} />
+                  renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest} />
               </Suspense>
             )}
 
@@ -1719,17 +1714,32 @@ export default function App(): JSX.Element {
                   onClick={onPlanClick} onPointerDown={onMouseDown} onPointerMove={onMouseMove}
                   onPointerUp={onMouseUp} onPointerCancel={onMouseUp}
                   onMouseLeave={() => setCursor(null)} onWheel={onWheel}>
-                  {gridLines.map((l, i) => {
-                    const a = toScreen(l.p1);
-                    const b = toScreen(l.p2);
-                    return (
-                      <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
-                        stroke={l.major ? '#cbd5e1' : '#eef2f7'} strokeWidth={1} />
-                    );
-                  })}
-                  <line {...lineProps(toScreen({ x: -1000, y: 0 }), toScreen({ x: 1000, y: 0 }))} stroke="#94a3b8" strokeDasharray="6 4" />
-                  <line {...lineProps(toScreen({ x: 0, y: -1000 }), toScreen({ x: 0, y: 1000 }))} stroke="#94a3b8" strokeDasharray="6 4" />
-
+                  {/* Infinite screen-space grid (SA-031): SVG patterns
+                      anchored to world origin via view offset, so the
+                      grid extends beyond the viewport at any pan/zoom,
+                      like Rhino/Revit. Minor 1 m, major 5 m. */}
+                  <defs>
+                    <pattern id="sa-grid-minor" width={view.scale} height={view.scale}
+                      patternUnits="userSpaceOnUse"
+                      patternTransform={`translate(${view.ox % view.scale} ${view.oy % view.scale})`}>
+                      <path d={`M ${view.scale} 0 L 0 0 0 ${view.scale}`} fill="none"
+                        stroke={dark ? '#1e293b' : '#e8eef5'} strokeWidth={1} />
+                    </pattern>
+                    <pattern id="sa-grid-major" width={view.scale * 5} height={view.scale * 5}
+                      patternUnits="userSpaceOnUse"
+                      patternTransform={`translate(${view.ox % (view.scale * 5)} ${view.oy % (view.scale * 5)})`}>
+                      <path d={`M ${view.scale * 5} 0 L 0 0 0 ${view.scale * 5}`} fill="none"
+                        stroke={dark ? '#334155' : '#c3d0de'} strokeWidth={1.1} />
+                    </pattern>
+                  </defs>
+                  <rect x={-10000} y={-10000} width={30000} height={30000} fill="url(#sa-grid-minor)" />
+                  <rect x={-10000} y={-10000} width={30000} height={30000} fill="url(#sa-grid-major)" />
+                  {/* World axes through origin, infinite */}
+                  <line x1={-10000} y1={view.oy} x2={20000} y2={view.oy}
+                    stroke="#fb4d6d" strokeWidth={1.4} opacity={0.75} />
+                  <line x1={view.ox} y1={-10000} x2={view.ox} y2={20000}
+                    stroke="#22c55e" strokeWidth={1.4} opacity={0.75} />
+                  <circle cx={view.ox} cy={view.oy} r={3.5} fill="#0ea5e9" />
                   {visibility.grids && (state?.grids ?? []).map((g) => {
                     const a = g.axis.axis === 'vertical'
                       ? toScreen({ x: g.axis.x, y: -1000 }) : toScreen({ x: -1000, y: g.axis.y });

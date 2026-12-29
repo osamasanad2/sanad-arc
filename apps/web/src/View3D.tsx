@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
@@ -120,6 +120,9 @@ const SKY = {
 type PlinthRole = 'plinth' | 'plinthTop' | 'plinthEdge' | 'grid';
 
 export interface OrientRequest { azimuth: number; polar: number; nonce: number }
+export type CameraMode = 'orbit' | 'walk' | 'fly';
+interface SavedView { name: string; pos: [number, number, number]; target: [number, number, number] }
+interface PathPoint { pos: [number, number, number]; target: [number, number, number] }
 
 export default function View3D({
   state,
@@ -135,6 +138,7 @@ export default function View3D({
   renderRequest,
   projectName,
   projection = 'perspective',
+  cameraModeRequest,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -151,6 +155,8 @@ export default function View3D({
   projectName?: string;
   /** SA-027 ViewCube ortho/perspective toggle. */
   projection?: 'perspective' | 'orthographic';
+  /** SA-031 ribbon Camera group: Orbit / Walk / Fly. */
+  cameraModeRequest?: { mode: CameraMode; nonce: number } | null;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -166,6 +172,82 @@ export default function View3D({
   orientationRef.current = onOrientation;
   const lastAnglesRef = useRef<{ azimuth: number; polar: number } | null>(null);
   const homeRef = useRef<(() => void) | null>(null);
+  // SA-031 camera navigation: Orbit / Walk / Fly, WASD + mouse look,
+  // touch joysticks, eye height, speed, saved views, walkthrough path.
+  const [camMode, setCamMode] = useState<CameraMode>('orbit');
+  const [camSpeed, setCamSpeed] = useState(4);
+  const [eyeHeight, setEyeHeight] = useState(1.7);
+  const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
+    try { return JSON.parse(window.localStorage.getItem('sanad-arc-saved-views') ?? '[]'); }
+    catch { return []; }
+  });
+  const [recording, setRecording] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [pathCount, setPathCount] = useState(0);
+  const camRef = useRef({ mode: 'orbit' as CameraMode, speed: 4, eye: 1.7,
+    keys: new Set<string>(), joyMove: { x: 0, y: 0 }, joyLook: { x: 0, y: 0 },
+    yaw: 0, pitch: 0, recording: false, playing: false,
+    path: [] as PathPoint[], playT: 0, lastRecord: 0, lastTime: 0 });
+  camRef.current.speed = camSpeed;
+  camRef.current.eye = eyeHeight;
+  camRef.current.recording = recording;
+  const enterMode = (mode: CameraMode) => {
+    const cam = cameraRef.current; const controls = controlsRef.current;
+    camRef.current.mode = mode;
+    setCamMode(mode);
+    if (controls) controls.enabled = mode === 'orbit';
+    if (cam && mode !== 'orbit') {
+      const dir = new THREE.Vector3();
+      cam.getWorldDirection(dir);
+      camRef.current.yaw = Math.atan2(-dir.x, -dir.z);
+      camRef.current.pitch = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+      if (mode === 'walk') cam.position.y = eyeHeight;
+    }
+    if (cam && controls && mode === 'orbit') {
+      const dir = new THREE.Vector3();
+      cam.getWorldDirection(dir);
+      controls.target.copy(cam.position).add(dir.multiplyScalar(8));
+    }
+  };
+  const camModeReqRef = useRef(0);
+  useEffect(() => {
+    if (!cameraModeRequest || cameraModeRequest.nonce === camModeReqRef.current) return;
+    camModeReqRef.current = cameraModeRequest.nonce;
+    enterMode(cameraModeRequest.mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraModeRequest]);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (camRef.current.mode === 'orbit') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      camRef.current.keys.add(e.key.toLowerCase());
+    };
+    const up = (e: KeyboardEvent) => camRef.current.keys.delete(e.key.toLowerCase());
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); };
+  }, []);
+  const saveView = () => {
+    const cam = cameraRef.current; const controls = controlsRef.current;
+    if (!cam || !controls) return;
+    const view: SavedView = {
+      name: `View ${savedViews.length + 1}`,
+      pos: [cam.position.x, cam.position.y, cam.position.z],
+      target: [controls.target.x, controls.target.y, controls.target.z],
+    };
+    const next = [...savedViews, view];
+    setSavedViews(next);
+    window.localStorage.setItem('sanad-arc-saved-views', JSON.stringify(next));
+  };
+  const restoreView = (v: SavedView) => {
+    const cam = cameraRef.current; const controls = controlsRef.current;
+    if (!cam || !controls) return;
+    enterMode('orbit');
+    cam.position.set(...v.pos);
+    controls.target.set(...v.target);
+  };
+
   // Theme-driven scene pieces (sky gradient, fog, plinth, lights).
   const skyMatRef = useRef<THREE.ShaderMaterial | null>(null);
   const plinthRef = useRef<THREE.Group | null>(null);
@@ -196,7 +278,7 @@ export default function View3D({
 
     const scene = new THREE.Scene();
     const palette0 = palette();
-    scene.fog = new THREE.Fog(palette0.horizon, 70, 240);
+    scene.fog = new THREE.Fog(palette0.horizon, 90, 420);
     sceneRef.current = scene;
 
     // Studio backdrop dome: three-stop vertical gradient with a soft
@@ -321,7 +403,60 @@ export default function View3D({
     let frame = 0;
     const animate = () => {
       frame = requestAnimationFrame(animate);
-      controls.update();
+      const now = performance.now();
+      const dt = Math.min(0.05, (now - (camRef.current.lastTime || now)) / 1000);
+      camRef.current.lastTime = now;
+      const nav = camRef.current;
+      const activeNavCam = cameraRef.current ?? camera;
+      if (nav.playing && nav.path.length > 1) {
+        nav.playT += dt / Math.max(2, nav.path.length * 0.7);
+        if (nav.playT >= 1) { nav.playT = 1; nav.playing = false; setPlaying(false); }
+        const seg = Math.min(nav.path.length - 2, Math.floor(nav.playT * (nav.path.length - 1)));
+        const f = nav.playT * (nav.path.length - 1) - seg;
+        const a = nav.path[seg]; const b = nav.path[seg + 1];
+        activeNavCam.position.set(
+          a.pos[0] + (b.pos[0] - a.pos[0]) * f,
+          a.pos[1] + (b.pos[1] - a.pos[1]) * f,
+          a.pos[2] + (b.pos[2] - a.pos[2]) * f);
+        activeNavCam.lookAt(
+          a.target[0] + (b.target[0] - a.target[0]) * f,
+          a.target[1] + (b.target[1] - a.target[1]) * f,
+          a.target[2] + (b.target[2] - a.target[2]) * f);
+      } else if (nav.mode !== 'orbit') {
+        nav.yaw -= nav.joyLook.x * dt * 1.8;
+        nav.pitch = Math.max(-1.45, Math.min(1.45, nav.pitch - nav.joyLook.y * dt * 1.4));
+        const fwd = new THREE.Vector3(
+          -Math.sin(nav.yaw) * Math.cos(nav.pitch), Math.sin(nav.pitch),
+          -Math.cos(nav.yaw) * Math.cos(nav.pitch));
+        const flat = new THREE.Vector3(-Math.sin(nav.yaw), 0, -Math.cos(nav.yaw));
+        const rightV = new THREE.Vector3(Math.cos(nav.yaw), 0, -Math.sin(nav.yaw));
+        const move = new THREE.Vector3();
+        const k = nav.keys;
+        if (k.has('w') || k.has('arrowup')) move.add(nav.mode === 'fly' ? fwd : flat);
+        if (k.has('s') || k.has('arrowdown')) move.sub(nav.mode === 'fly' ? fwd : flat);
+        if (k.has('d') || k.has('arrowright')) move.add(rightV);
+        if (k.has('a') || k.has('arrowleft')) move.sub(rightV);
+        if (nav.mode === 'fly' && (k.has('e') || k.has(' '))) move.y += 1;
+        if (nav.mode === 'fly' && k.has('q')) move.y -= 1;
+        move.addScaledVector(flat, -nav.joyMove.y).addScaledVector(rightV, nav.joyMove.x);
+        if (move.lengthSq() > 0) {
+          move.normalize().multiplyScalar(nav.speed * (k.has('shift') ? 2.6 : 1) * dt);
+          activeNavCam.position.add(move);
+        }
+        if (nav.mode === 'walk') activeNavCam.position.y = nav.eye;
+        activeNavCam.lookAt(activeNavCam.position.clone().add(fwd));
+        controls.target.copy(activeNavCam.position).add(fwd.clone().multiplyScalar(8));
+      } else {
+        controls.update();
+      }
+      if (nav.recording && now - nav.lastRecord > 450) {
+        nav.lastRecord = now;
+        nav.path.push({
+          pos: [activeNavCam.position.x, activeNavCam.position.y, activeNavCam.position.z],
+          target: [controls.target.x, controls.target.y, controls.target.z],
+        });
+        setPathCount(nav.path.length);
+      }
       const activeCam = cameraRef.current ?? camera;
       const offset = activeCam.position.clone().sub(controls.target);
       const spherical = new THREE.Spherical().setFromVector3(offset);
@@ -354,14 +489,28 @@ export default function View3D({
       while (node && !node.userData.elementId) node = node.parent;
       selectRef.current((node?.userData.elementId as string | undefined) ?? null);
     };
+    let lookAt: { x: number; y: number } | null = null;
+    const onLookDown = (e: PointerEvent) => { lookAt = { x: e.clientX, y: e.clientY }; };
+    const onLookMove = (e: PointerEvent) => {
+      if (!lookAt || camRef.current.mode === 'orbit' || e.pointerType === 'touch') return;
+      if (e.buttons === 0) return;
+      camRef.current.yaw -= (e.clientX - lookAt.x) * 0.0042;
+      camRef.current.pitch = Math.max(-1.45, Math.min(1.45,
+        camRef.current.pitch - (e.clientY - lookAt.y) * 0.0042));
+      lookAt = { x: e.clientX, y: e.clientY };
+    };
     renderer.domElement.addEventListener('pointerdown', onDown);
     renderer.domElement.addEventListener('pointerup', onUp);
+    renderer.domElement.addEventListener('pointerdown', onLookDown);
+    renderer.domElement.addEventListener('pointermove', onLookMove);
 
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
       renderer.domElement.removeEventListener('pointerup', onUp);
+      renderer.domElement.removeEventListener('pointerdown', onLookDown);
+      renderer.domElement.removeEventListener('pointermove', onLookMove);
       controls.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
@@ -567,11 +716,61 @@ export default function View3D({
     homeRef.current?.();
   }, [homeNonce]);
 
+  const joyPad = (which: 'joyMove' | 'joyLook', label: string, side: string) => (
+    <div aria-label={label}
+      className={`absolute bottom-20 ${side} z-10 flex h-24 w-24 touch-none items-center justify-center rounded-full border border-cyan-300/40 bg-[#061423]/55 text-[10px] font-bold text-cyan-100 backdrop-blur`}
+      onPointerDown={(e) => { (e.target as Element).setPointerCapture(e.pointerId); }}
+      onPointerMove={(e) => {
+        if (e.buttons === 0) return;
+        const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+        camRef.current[which] = {
+          x: Math.max(-1, Math.min(1, ((e.clientX - r.left) / r.width) * 2 - 1)),
+          y: Math.max(-1, Math.min(1, ((e.clientY - r.top) / r.height) * 2 - 1)),
+        };
+      }}
+      onPointerUp={() => { camRef.current[which] = { x: 0, y: 0 }; }}
+      onPointerCancel={() => { camRef.current[which] = { x: 0, y: 0 }; }}>
+      {label}
+    </div>
+  );
   return (
     <div className="relative h-full min-h-[240px] w-full" dir="ltr">
       <div ref={mountRef} className="absolute inset-0" />
       <div className="sa-hint-pill pointer-events-none absolute bottom-3 left-3">
-        {hint}
+        {camMode === 'orbit' ? hint : `${camMode === 'walk' ? 'Walk' : 'Fly'} · WASD move · drag look · Q/E down/up · Shift fast`}
+      </div>
+      {camMode !== 'orbit' && joyPad('joyMove', 'MOVE', 'left-4')}
+      {camMode !== 'orbit' && joyPad('joyLook', 'LOOK', 'right-4')}
+      <div className="absolute bottom-3 left-1/2 z-10 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-cyan-300/30 bg-[#061423]/85 px-2.5 py-1.5 text-[11px] text-cyan-50 shadow-xl backdrop-blur">
+        {(['orbit', 'walk', 'fly'] as CameraMode[]).map((m) => (
+          <button key={m} type="button" aria-pressed={camMode === m}
+            className={`rounded-full px-3 py-1 font-semibold capitalize ${camMode === m ? 'bg-cyan-500 text-white' : 'bg-white/10 hover:bg-white/20'}`}
+            onClick={() => enterMode(m)}>{m}</button>
+        ))}
+        <label className="flex items-center gap-1">Speed
+          <input type="range" min={0.5} max={20} step={0.5} value={camSpeed}
+            onChange={(e) => setCamSpeed(Number(e.target.value))} className="w-16" />
+          {camSpeed.toFixed(1)} m/s</label>
+        <label className="flex items-center gap-1">Eye
+          <input type="range" min={0.4} max={3} step={0.1} value={eyeHeight}
+            onChange={(e) => setEyeHeight(Number(e.target.value))} className="w-14" />
+          {eyeHeight.toFixed(1)} m</label>
+        <button type="button" className="rounded-full bg-white/10 px-2.5 py-1 font-semibold hover:bg-white/20"
+          onClick={saveView}>Save view</button>
+        {savedViews.map((v) => (
+          <button key={v.name} type="button" className="rounded-full bg-cyan-500/25 px-2.5 py-1 hover:bg-cyan-500/40"
+            onClick={() => restoreView(v)}>{v.name}</button>
+        ))}
+        <button type="button" aria-pressed={recording}
+          className={`rounded-full px-2.5 py-1 font-semibold ${recording ? 'bg-red-500 text-white' : 'bg-white/10 hover:bg-white/20'}`}
+          onClick={() => {
+            if (!recording) { camRef.current.path = []; setPathCount(0); }
+            setRecording(!recording);
+          }}>{recording ? 'Stop ●' : 'Record path'}</button>
+        <button type="button" disabled={pathCount < 2 || playing}
+          className="rounded-full bg-white/10 px-2.5 py-1 font-semibold enabled:hover:bg-white/20 disabled:opacity-40"
+          onClick={() => { camRef.current.playT = 0; camRef.current.playing = true; setPlaying(true); }}>
+          {playing ? 'Playing…' : `Play path (${pathCount})`}</button>
       </div>
     </div>
   );
@@ -742,6 +941,57 @@ function buildPlinth(
   blob.position.set(cx, topY - thickness - Math.max(0.3, thickness * 0.9), cz);
   blob.raycast = () => undefined;
   group.add(blob);
+
+  // SA-031 infinite ground grid (owner: huge like Rhino/Revit, fading
+  // to the horizon). Shader grid on a 1600 m plane: minor 1 m, major
+  // 5 m, colored world axes, radial fade + scene fog. The compact
+  // presentation plinth stays under the model above it.
+  const gridMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      minorColor: { value: new THREE.Color(palette.grid) },
+      majorColor: { value: new THREE.Color(palette.grid).multiplyScalar(dark ? 1.7 : 0.78) },
+      center: { value: new THREE.Vector2(cx, cz) },
+    },
+    vertexShader: `
+      varying vec2 vXZ;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vXZ = wp.xz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }`,
+    fragmentShader: `
+      uniform vec3 minorColor;
+      uniform vec3 majorColor;
+      uniform vec2 center;
+      varying vec2 vXZ;
+      float gridLine(vec2 p, float scale) {
+        vec2 q = p / scale;
+        vec2 g = abs(fract(q - 0.5) - 0.5) / fwidth(q);
+        return 1.0 - min(min(g.x, g.y), 1.0);
+      }
+      void main() {
+        float d = length(vXZ - center);
+        float fade = exp(-d * 0.012) * smoothstep(420.0, 160.0, d);
+        float minor = gridLine(vXZ, 1.0) * 0.34;
+        float major = gridLine(vXZ, 5.0) * 0.62;
+        vec3 col = mix(minorColor, majorColor, step(minor, major));
+        float alpha = max(minor, major) * fade;
+        // World axes: X red (z=0), plan-Y green (x=0)
+        float ax = 1.0 - min(abs(vXZ.y) / fwidth(vXZ.y), 1.0);
+        float ay = 1.0 - min(abs(vXZ.x) / fwidth(vXZ.x), 1.0);
+        if (ax > alpha) { col = vec3(0.98, 0.30, 0.43); alpha = ax * fade; }
+        if (ay > alpha) { col = vec3(0.13, 0.77, 0.37); alpha = ay * fade; }
+        if (alpha < 0.003) discard;
+        gl_FragColor = vec4(col, alpha);
+      }`,
+  });
+  const infiniteGrid = new THREE.Mesh(new THREE.PlaneGeometry(1600, 1600), gridMat);
+  infiniteGrid.rotation.x = -Math.PI / 2;
+  infiniteGrid.position.set(cx, topY - thickness - 0.02, cz);
+  infiniteGrid.raycast = () => undefined;
+  group.add(infiniteGrid);
 
   return mats;
 }

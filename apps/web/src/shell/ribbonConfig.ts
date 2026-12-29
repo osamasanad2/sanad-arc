@@ -138,6 +138,10 @@ export const RIBBON: RibbonTab[] = [
       live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
       live('themeTool', 'settings', 'create:theme'),
     ] },
+    { id: 'camera', tools: [
+      live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
+      live('cameraFly', 'view3d', 'camera:fly'),
+    ] },
     { id: 'render', tools: [
       live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
       live('exportImageTool', 'export', 'render:export'),
