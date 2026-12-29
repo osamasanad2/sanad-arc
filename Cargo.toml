@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sanad-core", "crates/sanad-wasm"]
+members = ["crates/sanad-core", "crates/sanad-ifc", "crates/sanad-wasm"]
 resolver = "2"
 
 [profile.release]
