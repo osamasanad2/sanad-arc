@@ -5,7 +5,9 @@
 
 use serde::Serialize;
 
-use crate::bim::{polygon_signed_area, ElementKind, Point2, RoofShape, StairShape, TypeKind};
+use crate::bim::{
+    polygon_signed_area, ElementKind, Point2, RailingStyle, RoofShape, StairShape, TypeKind,
+};
 use crate::model::{ElementId, Project};
 
 /// Target maximum riser height for the geometric subdivision (m).
@@ -31,7 +33,16 @@ pub struct StairSteps {
 /// Deterministic subdivision: enough risers that none exceeds the
 /// target; treads = risers - 1 (the top landing is the upper floor).
 pub fn stair_steps(total_rise: f64, run: f64) -> StairSteps {
-    let riser_count = ((total_rise / TARGET_MAX_RISER_M).ceil() as u32).max(2);
+    stair_steps_desired(total_rise, run, TARGET_MAX_RISER_M)
+}
+/// SA-055: riser count from level difference / desired riser height.
+pub fn stair_steps_desired(total_rise: f64, run: f64, desired_riser: f64) -> StairSteps {
+    let target = if desired_riser > 0.05 {
+        desired_riser
+    } else {
+        TARGET_MAX_RISER_M
+    };
+    let riser_count = ((total_rise / target).ceil() as u32).max(2);
     let tread_count = riser_count - 1;
     StairSteps {
         riser_count,
@@ -89,6 +100,22 @@ pub struct StairComputed {
     /// Railing placeholder geometry: posts (base->top pairs flattened
     /// as segments) and handrails on both sides, world coordinates.
     pub railing_segments: Vec<[Point3; 2]>,
+    // SA-055 professional derived data (comfort labelled not code).
+    pub desired_riser_height_m: f64,
+    pub design_tread_depth_m: f64,
+    pub comfort_2r_plus_t_m: f64,
+    pub landing_depth_m: f64,
+    pub nosing_m: f64,
+    pub railing_left: bool,
+    pub railing_right: bool,
+    pub railing_style: RailingStyle,
+    pub railing_height_m: f64,
+    pub stringer: bool,
+    pub stringer_segments: Vec<[Point3; 2]>,
+    /// Open infill only: balusters / posts / cable mid-rails.
+    pub baluster_segments: Vec<[Point3; 2]>,
+    /// Glass panels (quad corners) when style=glass; open otherwise.
+    pub railing_panels: Vec<[Point3; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -295,8 +322,39 @@ impl Project {
             else {
                 continue;
             };
-            let width = match self.type_by_id(*type_id).map(|t| &t.kind) {
-                Some(TypeKind::Stair { width, .. }) => width.value(),
+            let (
+                width,
+                desired_riser,
+                design_tread,
+                rail_l,
+                rail_r,
+                rail_style,
+                rail_h,
+                stringer,
+                nosing,
+            ) = match self.type_by_id(*type_id).map(|t| &t.kind) {
+                Some(TypeKind::Stair {
+                    width,
+                    desired_riser_height,
+                    tread_depth,
+                    railing_left,
+                    railing_right,
+                    railing_style,
+                    railing_height,
+                    stringer,
+                    nosing,
+                    ..
+                }) => (
+                    width.value(),
+                    desired_riser_height.value(),
+                    tread_depth.value(),
+                    *railing_left,
+                    *railing_right,
+                    *railing_style,
+                    railing_height.value(),
+                    *stringer,
+                    nosing.value(),
+                ),
                 _ => continue,
             };
             let Some(rise) = self.span_height(*base_level, *top_level, *unconnected_height) else {
@@ -305,7 +363,7 @@ impl Project {
             let base_z = self.level(*base_level).map_or(0.0, |l| l.elevation.value());
             let run = start.distance_to(end);
             let path = stair_path_length(*shape, run, width);
-            let steps = stair_steps(rise, path);
+            let steps = stair_steps_desired(rise, path, desired_riser);
             let treads = stair_treads(
                 *shape,
                 (start.x.value(), start.y.value()),
@@ -324,6 +382,9 @@ impl Project {
             // Railing placeholders along both tread edges: posts
             // every ~4 treads plus handrail segments between them.
             let mut segments = Vec::new();
+            let mut balusters = Vec::new();
+            let mut panels = Vec::new();
+            let mut stringers = Vec::new();
             let flight_len = if *shape == StairShape::Scissor {
                 steps.tread_count as usize
             } else {
@@ -331,6 +392,9 @@ impl Project {
             };
             for flight in treads.chunks(flight_len.max(1)) {
                 for side in [-1.0, 1.0] {
+                    if (side < 0.0 && !rail_l) || (side > 0.0 && !rail_r) {
+                        continue;
+                    }
                     let mut prev_top: Option<Point3> = None;
                     let mut i = 0;
                     loop {
@@ -346,18 +410,97 @@ impl Project {
                             z: tread.z_top_m,
                         };
                         let top = Point3 {
-                            z: tread.z_top_m + RAILING_HEIGHT_M,
+                            z: tread.z_top_m + rail_h,
                             ..base
                         };
                         segments.push([base, top]);
                         if let Some(prev) = prev_top {
                             segments.push([prev, top]);
+                            match rail_style {
+                                RailingStyle::Cable => {
+                                    for f in [0.33, 0.66] {
+                                        let a = Point3 {
+                                            x: prev.x,
+                                            y: prev.y,
+                                            z: prev.z - rail_h * (1.0 - f),
+                                        };
+                                        let b = Point3 {
+                                            x: top.x,
+                                            y: top.y,
+                                            z: top.z - rail_h * (1.0 - f),
+                                        };
+                                        balusters.push([a, b]);
+                                    }
+                                }
+                                RailingStyle::Glass => {
+                                    panels.push([
+                                        Point3 {
+                                            z: prev.z - rail_h + 0.05,
+                                            ..prev
+                                        },
+                                        Point3 {
+                                            z: top.z - rail_h + 0.05,
+                                            ..top
+                                        },
+                                        Point3 {
+                                            z: top.z - 0.05,
+                                            ..top
+                                        },
+                                        Point3 {
+                                            z: prev.z - 0.05,
+                                            ..prev
+                                        },
+                                    ]);
+                                }
+                                _ => {}
+                            }
                         }
                         prev_top = Some(top);
                         if i >= flight.len() - 1 {
                             break;
                         }
                         i = (i + 4).min(flight.len() - 1);
+                    }
+                }
+            }
+            if stringer {
+                for side in [-1.0, 1.0] {
+                    let mut prev: Option<Point3> = None;
+                    for tread in &treads {
+                        let offset = side * (tread.width_m / 2.0 - 0.02);
+                        let (nx, ny) = (-tread.angle_rad.sin(), tread.angle_rad.cos());
+                        let pt = Point3 {
+                            x: tread.x + nx * offset,
+                            y: tread.y + ny * offset,
+                            z: tread.z_top_m - 0.18,
+                        };
+                        if let Some(pr) = prev {
+                            stringers.push([pr, pt]);
+                        }
+                        prev = Some(pt);
+                    }
+                }
+            }
+            if matches!(rail_style, RailingStyle::Balusters) {
+                for tread in &treads {
+                    for side in [-1.0, 1.0] {
+                        if (side < 0.0 && !rail_l) || (side > 0.0 && !rail_r) {
+                            continue;
+                        }
+                        let offset = side * (tread.width_m / 2.0 - 0.03);
+                        let (nx, ny) = (-tread.angle_rad.sin(), tread.angle_rad.cos());
+                        let base = Point3 {
+                            x: tread.x + nx * offset,
+                            y: tread.y + ny * offset,
+                            z: tread.z_top_m,
+                        };
+                        balusters.push([
+                            base,
+                            Point3 {
+                                z: tread.z_top_m + rail_h,
+                                ..base
+                            },
+                        ]);
                     }
                 }
             }
@@ -374,6 +517,19 @@ impl Project {
                 shape: *shape,
                 treads,
                 railing_segments: segments,
+                desired_riser_height_m: desired_riser,
+                design_tread_depth_m: design_tread,
+                comfort_2r_plus_t_m: 2.0 * steps.riser_height + steps.tread_depth,
+                landing_depth_m: width,
+                nosing_m: nosing,
+                railing_left: rail_l,
+                railing_right: rail_r,
+                railing_style: rail_style,
+                railing_height_m: rail_h,
+                stringer,
+                stringer_segments: stringers,
+                baluster_segments: balusters,
+                railing_panels: panels,
             });
         }
         out

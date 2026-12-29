@@ -56,6 +56,15 @@ fn setup() -> CommandHistory {
             TypeKind::Stair {
                 width: q(1.0),
                 material_id: None,
+                desired_riser_height: q(0.175),
+                tread_depth: q(0.30),
+                railing_left: true,
+                railing_right: true,
+                railing_style: Default::default(),
+                railing_height: q(0.9),
+                stringer: true,
+                nosing: q(0.025),
+                tread_material_id: None,
             },
         ),
         (
@@ -380,4 +389,40 @@ fn stair_shapes_all_seven_derive_treads() {
             assert!(c.treads.iter().any(|t| t.width_m > 1.4), "winder fans");
         }
     }
+}
+
+#[test]
+fn professional_stair_open_railing_and_comfort() {
+    // SA-055: desired riser drives count; balusters open (no solid),
+    // stringer present, comfort 2R+T derived.
+    let s = sanad_core::circulation::stair_steps_desired(3.0, 5.1, 0.15);
+    assert_eq!(s.riser_count, 20);
+    let mut h = setup();
+    assert_eq!(
+        add(
+            &mut h,
+            200,
+            "Stair",
+            ElementKind::Stair {
+                type_id: TypeId::new(uuid(STAIR_T)),
+                start: pt(0.0, 0.0),
+                end: pt(5.1, 0.0),
+                base_level: LevelId::new(uuid(L0)),
+                top_level: Some(LevelId::new(uuid(L1))),
+                unconnected_height: None,
+                shape: StairShape::Straight
+            }
+        ),
+        ValidationResult::Ok
+    );
+    let c = &h.project().stairs_computed()[0];
+    assert_eq!(c.riser_count, 18);
+    assert!(!c.baluster_segments.is_empty(), "open balusters");
+    assert!(!c.stringer_segments.is_empty());
+    assert!(
+        c.railing_panels.is_empty(),
+        "baluster style has no solid panels"
+    );
+    assert!((c.comfort_2r_plus_t_m - (2.0 * 3.0 / 18.0 + 0.3)).abs() < 1e-9);
+    assert_eq!(c.landing_depth_m, 1.0);
 }

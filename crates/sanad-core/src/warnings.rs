@@ -323,6 +323,40 @@ impl Project {
                 }
             }
         }
+        // SA-055 stair comfort/headroom guidance (NOT a code check).
+        for c in self.stairs_computed() {
+            let Some(element) = self.elements().iter().find(|e| e.id() == c.element_id) else {
+                continue;
+            };
+            if c.riser_height_m > 0.19 || c.riser_height_m < 0.12 {
+                warn("stair.riser_comfort", "warning", element, format!(
+                    "Riser {:.0} mm is outside the comfortable 120-190 mm guide (guidance only, not a code check).", c.riser_height_m * 1000.0));
+            }
+            if c.tread_depth_m < 0.25 {
+                warn("stair.tread_comfort", "warning", element, format!(
+                    "Tread {:.0} mm is shallow vs the 250 mm comfort guide; lengthen the run (guidance only, not a code check).", c.tread_depth_m * 1000.0));
+            }
+            if !(0.60..=0.66).contains(&c.comfort_2r_plus_t_m) {
+                warn("stair.comfort_2rt", "info", element, format!(
+                    "2R+T = {:.0} mm, outside the 600-660 mm comfort guide (guidance only, not a code check).", c.comfort_2r_plus_t_m * 1000.0));
+            }
+            // Headroom: floor slab above covering a tread.
+            let mut min_clear = f64::INFINITY;
+            for tread in &c.treads {
+                for (fz, poly) in &floors {
+                    if *fz > tread.z_top_m + 0.1 {
+                        let pt = Point2::new(tread.x, tread.y).unwrap_or(poly[0]);
+                        if point_in_polygon(pt, poly) {
+                            min_clear = min_clear.min(fz - tread.z_top_m);
+                        }
+                    }
+                }
+            }
+            if min_clear.is_finite() && min_clear < 2.0 {
+                warn("stair.headroom", "warning", element, format!(
+                    "Headroom under the floor above is about {min_clear:.2} m (< 2.00 m guide; guidance only, not a code check)."));
+            }
+        }
         // Clashes surface as warnings too (same core detector).
         for clash in crate::clash::detect_clashes(self, 0.001).clashes {
             if let Some(element) = self

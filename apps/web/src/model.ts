@@ -89,7 +89,11 @@ export type TypeKind =
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
   | { family: 'door'; width: number; height: number; material_id: string | null }
   | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
-  | { family: 'stair'; width: number; material_id: string | null }
+  | { family: 'stair'; width: number; material_id: string | null;
+      desired_riser_height?: number; tread_depth?: number;
+      railing_left?: boolean; railing_right?: boolean;
+      railing_style?: RailingStyle; railing_height?: number;
+      stringer?: boolean; nosing?: number; tread_material_id?: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
   | { family: 'component'; component: string; width: number; depth: number;
@@ -124,11 +128,18 @@ export type RoomComputedState = {
 export type RoomTagState = { id: string; room_id: string; position: Point; level: string };
 /** SA-030 core-derived circulation values (UI renders, never computes). */
 export type Point3 = { x: number; y: number; z: number };
+export type RailingStyle = 'balusters' | 'posts' | 'glass' | 'cable';
 export type StairComputedState = {
   element_id: string; total_rise_m: number; run_m: number; width_m: number;
   riser_count: number; riser_height_m: number; tread_count: number;
   tread_depth_m: number; volume_m3: number; railing_segments: [Point3, Point3][];
   shape?: StairShape; treads?: StairTreadState[];
+  desired_riser_height_m?: number; design_tread_depth_m?: number;
+  comfort_2r_plus_t_m?: number; landing_depth_m?: number; nosing_m?: number;
+  railing_left?: boolean; railing_right?: boolean; railing_style?: RailingStyle;
+  railing_height_m?: number; stringer?: boolean;
+  stringer_segments?: [Point3, Point3][]; baluster_segments?: [Point3, Point3][];
+  railing_panels?: [Point3, Point3, Point3, Point3][];
 };
 export type RoofComputedState = {
   element_id: string; shape: 'flat' | 'gable' | 'hip'; pitch_rad: number;

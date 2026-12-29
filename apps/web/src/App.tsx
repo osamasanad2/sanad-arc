@@ -282,7 +282,7 @@ export default function App(): JSX.Element {
   const rtl = isRtl(lang);
   const [response, setResponse] = useState<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [tool, setTool] = useState<Tool>('wall');
+  const [tool, setTool] = useState<Tool>('select'); // SA-055 Select is the default tool
   const [stairShape, setStairShape] = useState<StairShape>('straight');
   const [view, setView] = useState<PlanView>({ scale: 40, ox: 80, oy: 420 });
   const [cursor, setCursor] = useState<Point | null>(null);
@@ -1651,20 +1651,50 @@ export default function App(): JSX.Element {
   }, [state?.initialized, activateTool, deleteSelected, open3d, dispatchAction, dispatch,
     saveNow, newProject, exportFile, s, t]);
 
+  // SA-055 global command finish/cancel (AutoCAD/Revit): Enter or
+  // double-click finishes the current command in every drawing tool
+  // and returns to Select (highlighted); Esc cancels the current
+  // segment/step first, then returns to Select.
+  const finishCommand = useCallback(() => {
+    if (floorPoints.length >= 3) { closeFloor(); }
+    else if (tool === 'discipline' && disciplinePoints.length >= 3) {
+      if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
+    }
+    setWallStart(null); setFloorPoints([]); setDimPicks([]);
+    setGridStart(null); setSepStart(null); setMirrorAxis(null);
+    setTrimTarget(null); setDisciplinePoints([]);
+    activateTool('select');
+    setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
+  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang]);
+  const cancelStep = useCallback(() => {
+    if (floorPoints.length) { setFloorPoints((pts) => pts.slice(0, -1)); return; }
+    if (disciplinePoints.length) { setDisciplinePoints((pts) => pts.slice(0, -1)); return; }
+    if (wallStart || gridStart || sepStart || dimPicks.length || mirrorAxis || trimTarget) {
+      setWallStart(null); setGridStart(null); setSepStart(null);
+      setDimPicks([]); setMirrorAxis(null); setTrimTarget(null);
+      setHint(lang === 'ar' ? 'أُلغيت الخطوة — Esc مجددًا للتحديد' : 'Step cancelled — Esc again for Select');
+      return;
+    }
+    setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null);
+    setSelectionBox(null); setDrag(null); setSelectedTagId(null);
+    setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
+    activateTool('select');
+  }, [floorPoints, disciplinePoints, wallStart, gridStart, sepStart, dimPicks,
+    mirrorAxis, trimTarget, activateTool, lang]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       // SA-054: sketch Enter/Escape win even if command bar has focus
       // (root cause: Enter was swallowed by the input guard).
-      if (e.type === 'keydown' && floorPoints.length > 0 && e.key === 'Enter') {
-        e.preventDefault(); closeFloor(); return;
+      const inProgress = floorPoints.length > 0 || disciplinePoints.length > 0
+        || wallStart || gridStart || sepStart || dimPicks.length > 0 || tool !== 'select';
+      if (e.type === 'keydown' && inProgress && e.key === 'Enter'
+        && target.tagName !== 'TEXTAREA') {
+        e.preventDefault(); finishCommand(); return;
       }
-      if (e.type === 'keydown' && floorPoints.length > 0 && e.key === 'Escape') {
-        e.preventDefault();
-        // Escape removes only the last point/segment, not whole sketch.
-        setFloorPoints((pts) => pts.slice(0, -1));
-        setHint('Last sketch point removed — Escape again removes more, Enter finishes.');
-        return;
+      if (e.type === 'keydown' && e.key === 'Escape') {
+        e.preventDefault(); cancelStep(); return;
       }
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
       if (e.code === 'Space') spaceRef.current = e.type === 'keydown';
@@ -1704,15 +1734,7 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 'p') {
         e.preventDefault(); window.print(); return;
       }
-      if (e.key === 'Escape') {
-        setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null); setMirrorAxis(null); setTrimTarget(null); setSelectionBox(null);
-        setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null); setDisciplinePoints([]);
-        setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
-      } else if (e.key === 'Enter' && tool === 'discipline' && disciplinePoints.length >= 3) {
-        e.preventDefault();
-        if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
-      } else if (e.key === 'Enter' && floorPoints.length >= 3) {
-        e.preventDefault(); closeFloor();
+      if (false) {
       } else if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         dispatch({ contract_version: 1, op: e.shiftKey ? 'redo' : 'undo' });
@@ -1740,7 +1762,7 @@ export default function App(): JSX.Element {
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
     newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection,
-    tool, disciplinePoints, placeDiscipline]);
+    tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     const cat = categoryOf(el);
@@ -2285,7 +2307,27 @@ export default function App(): JSX.Element {
       });
       if (res?.status === 'ok') setWallStart(null);
     } else if (tool === 'stair' || tool === 'ramp') {
-      if (!wallStart) { setWallStart(p); return; }
+      if (!wallStart) {
+        // SA-055 smart placement: near a wall, the stair edge snaps
+        // flush to the wall face (centre offset = width/2 + half wall).
+        if (tool === 'stair') {
+          const near = nearestWall(raw);
+          const st = chosenType('stair');
+          const wdt = st && st.kind.family === 'stair' ? st.kind.width : 1;
+          if (near && near.d < 0.9 && near.wall.kind.kind === 'wall') {
+            const wk = near.wall.kind;
+            const wl = dist(wk.start, wk.end) || 1;
+            const ux = (wk.end.x - wk.start.x) / wl, uy = (wk.end.y - wk.start.y) / wl;
+            const proj = { x: wk.start.x + ux * near.offset, y: wk.start.y + uy * near.offset };
+            const side = Math.sign((raw.x - proj.x) * -uy + (raw.y - proj.y) * ux) || 1;
+            const off = wdt / 2 + 0.1;
+            setWallStart({ x: proj.x - uy * side * off, y: proj.y + ux * side * off });
+            setHint(lang === 'ar' ? 'سلم محاذٍ للجدار — انقر نهاية القلبة' : 'Stair snapped flush to wall — click the run end');
+            return;
+          }
+        }
+        setWallStart(p); return;
+      }
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(),
         name: tool === 'stair' ? 'Stair' : 'Ramp',
@@ -3013,11 +3055,71 @@ export default function App(): JSX.Element {
 
       {/* SA-042 Modify options: floating panel under the Modify strip
           (AutoCAD/Revit style), EN/AR, works in 2D and 3D. */}
-      {tool === 'stair' && hasProject && (
-        <div className="relative z-20 mx-2 mt-1.5 shrink-0 overflow-x-auto rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 shadow-xl backdrop-blur">
+      {tool === 'stair' && hasProject && (() => {
+        // SA-055 properties BEFORE drawing (Revit-style): base/top
+        // level, width, desired riser, tread, open railing style.
+        const st = chosenType('stair');
+        const tk = st?.kind.family === 'stair' ? st.kind : null;
+        const base = levelById(baseLevelId ?? defaults?.l0?.id ?? '');
+        const top = levelById(topLevelId ?? defaults?.l1?.id ?? '');
+        const rise = base && top ? top.elevation - base.elevation : 0;
+        const desired = tk?.desired_riser_height ?? 0.175;
+        const risers = rise > 0 ? Math.max(2, Math.ceil(rise / desired)) : 0;
+        const upd = (patch: Record<string, unknown>) => {
+          if (st && tk) execute({ type: 'UpdateTypeKind', id: st.id, kind: { ...tk, ...patch } });
+        };
+        const num = (label: string, value: number, key: string, step = '0.01') => (
+          <label className="flex items-center gap-1 text-[12px]">{label}
+            <input type="number" step={step} dir="ltr" defaultValue={value} key={`${key}-${value}`}
+              className="w-16 rounded border border-slate-300 px-1 py-0.5"
+              onBlur={(e) => { const v = Number(e.target.value); if (v > 0) upd({ [key]: v }); }} />
+          </label>
+        );
+        return (
+        <div className="relative z-20 mx-2 mt-1.5 shrink-0 overflow-x-auto rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 shadow-xl backdrop-blur" dir={rtl ? 'rtl' : 'ltr'}>
           <StairShapePicker value={stairShape} rtl={rtl} onChange={setStairShape} />
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-slate-700">
+            <label className="flex items-center gap-1 text-[12px] font-semibold">{s.baseLevel}
+              <select value={base?.id ?? ''} onChange={(e) => setBaseLevelId(e.target.value)}
+                className="rounded border border-slate-300 px-1 py-0.5">
+                {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select></label>
+            <label className="flex items-center gap-1 text-[12px] font-semibold">{s.topLevel}
+              <select value={top?.id ?? ''} onChange={(e) => setTopLevelId(e.target.value)}
+                className="rounded border border-slate-300 px-1 py-0.5">
+                {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select></label>
+            {tk && num(lang === 'ar' ? 'العرض' : 'Width', tk.width, 'width')}
+            {tk && num(lang === 'ar' ? 'القائمة' : 'Riser', desired, 'desired_riser_height', '0.005')}
+            {tk && num(lang === 'ar' ? 'النائمة' : 'Tread', tk.tread_depth ?? 0.3, 'tread_depth', '0.01')}
+            {tk && num(lang === 'ar' ? 'الأنف' : 'Nosing', tk.nosing ?? 0.025, 'nosing', '0.005')}
+            {tk && (
+              <label className="flex items-center gap-1 text-[12px]">{lang === 'ar' ? 'الدرابزين' : 'Railing'}
+                <select value={tk.railing_style ?? 'balusters'}
+                  onChange={(e) => upd({ railing_style: e.target.value })}
+                  className="rounded border border-slate-300 px-1 py-0.5">
+                  <option value="balusters">{lang === 'ar' ? 'قوائم مفتوحة' : 'Open balusters'}</option>
+                  <option value="posts">{lang === 'ar' ? 'أعمدة' : 'Posts'}</option>
+                  <option value="glass">{lang === 'ar' ? 'زجاج' : 'Glass'}</option>
+                  <option value="cable">{lang === 'ar' ? 'كابلات' : 'Cable'}</option>
+                </select></label>
+            )}
+            {tk && (['railing_left', 'railing_right', 'stringer'] as const).map((key) => (
+              <label key={key} className="flex items-center gap-1 text-[12px]">
+                <input type="checkbox" checked={tk[key] ?? true}
+                  onChange={(e) => upd({ [key]: e.target.checked })} />
+                {key === 'stringer' ? (lang === 'ar' ? 'عارضة جانبية' : 'Stringer')
+                  : key === 'railing_left' ? (lang === 'ar' ? 'يسار' : 'Left') : (lang === 'ar' ? 'يمين' : 'Right')}
+              </label>
+            ))}
+            <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[12px] font-semibold text-sky-900">
+              {rise > 0 ? `${base?.name} → ${top?.name}: ${uLen(rise)} · ${risers}R × ${uLen(rise / risers)}`
+                : (lang === 'ar' ? 'اختر دورين مختلفين' : 'Pick two different levels')}
+            </span>
+          </div>
         </div>
-      )}
+        );
+      })()}
       {modifyPanel && hasProject && (
         <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
           role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
@@ -3472,9 +3574,11 @@ export default function App(): JSX.Element {
               <>
                 <svg ref={svgRef} className="h-full w-full cursor-crosshair touch-none bg-white"
                   onClick={onPlanClick}
-                  onDoubleClick={(e) => {
+                  onDoubleClick={(e) =>
+                  {
+                    // SA-055: double-click finishes any drawing command.
+                    if (tool !== 'select' && tool !== 'move') { finishCommand(); return; }
                     // SA-044: double-click an element in plan = rename.
-                    if (tool !== 'select' && tool !== 'move') return;
                     const { px, py } = eventPoint(e);
                     const hit = hitTest(toPlan(px, py));
                     if (hit) startRename(hit.id, e.clientX, e.clientY);
@@ -3487,6 +3591,7 @@ export default function App(): JSX.Element {
                       grid extends beyond the viewport at any pan/zoom,
                       like Rhino/Revit. Minor 1 m, major 5 m. */}
                   <defs>
+                    <marker id="sa-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L8,3 L0,6 z" fill="#7c2d12" /></marker>
                     <pattern id="sa-grid-minor" width={view.scale} height={view.scale}
                       patternUnits="userSpaceOnUse"
                       patternTransform={`translate(${view.ox % view.scale} ${view.oy % view.scale})`}>
@@ -3634,7 +3739,24 @@ export default function App(): JSX.Element {
                           )}
                           {treads}
                           <line x1={a0.x} y1={a0.y} x2={a1.x} y2={a1.y}
-                            stroke={color} strokeWidth={1.4} />
+                            stroke={color} strokeWidth={1.4} markerEnd="url(#sa-arrow)" />
+                          {k.kind === 'stair' && (() => {
+                            // SA-055 plan symbol: UP label + zigzag break line.
+                            const bx = a0.x + (a1.x - a0.x) * 0.62, by = a0.y + (a1.y - a0.y) * 0.62;
+                            const px = -(a1.y - a0.y), py = a1.x - a0.x;
+                            const pl = Math.hypot(px, py) || 1;
+                            const hw = width * view.scale / 2;
+                            const zx = px / pl, zy = py / pl;
+                            const pts = [0, 0.35, 0.5, 0.65, 1].map((f, i) =>
+                              `${bx + zx * hw * (f * 2 - 1) + (i === 2 ? (a1.x - a0.x) / len * 8 : 0)},${by + zy * hw * (f * 2 - 1) + (i === 2 ? (a1.y - a0.y) / len * 8 : 0)}`).join(' ');
+                            return (<>
+                              <polyline points={pts} fill="none" stroke={color} strokeWidth={1.2} />
+                              <text x={a0.x + (a1.x - a0.x) * 0.3} y={a0.y + (a1.y - a0.y) * 0.3 - 4}
+                                textAnchor="middle" fontSize={11} fontWeight={700} fill={color}>UP ↑</text>
+                              <text x={a0.x + (a1.x - a0.x) * 0.82} y={a0.y + (a1.y - a0.y) * 0.82 - 4}
+                                textAnchor="middle" fontSize={10} fill={color}>DN</text>
+                            </>);
+                          })()}
                           <circle cx={a1.x} cy={a1.y} r={3.5} fill={color} />
                           <text x={(a0.x + a1.x) / 2} y={(a0.y + a1.y) / 2 - 6}
                             textAnchor="middle" fontSize={11} fill={color}>
