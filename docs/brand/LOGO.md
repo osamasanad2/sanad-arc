@@ -1,36 +1,29 @@
-# Sanad Arc — Logo & Brand Mark (SA-027)
+# Sanad Arc — Logo & Brand Mark (SA-031)
 
 ![Logo preview](preview.png)
 
-## Mark: geometric isometric S
+## Mark: owner-supplied geometric isometric S
 
-Owner-directed (2026-12-29): a clear, transparent icon; geometric and
-angular, not curved; like a faceted 3D block letter **S**.
+The logo is the **exact artwork the owner supplied** (2026-12-29): a clear,
+transparent, geometric (not curved) faceted 3D block letter **S** — blue/cyan
+outer faces, orange inner faces.
 
-- **Construction:** one orthogonal/diagonal S outline (12 polygon points)
-  extruded along an isometric depth vector (+13, −9). Every visible face is
-  a flat polygon — no strokes, no curves, no background tile.
-- **Outer faces** blue/cyan (`#22D3EE` top, `#0EA5E9`/`#0284C7` front,
-  `#0369A1` right, `#0C4A6E` underside); **inner faces** orange
-  (`#F59E0B`/`#FBBF24`/`#F97316`/`#FB923C`) — the counters of the S glow
-  warm against the cool structure, like light inside the model.
-- **Front facets:** clipped diagonal triangles in lighter/darker blues give
-  the cut-gem, engineered feel without gradients doing the work (one subtle
-  front gradient only).
-- Transparent background: identical mark on light, dark, and any theme.
-  Legible from 16 px favicon to large print (see preview size row).
-- Original geometry constructed for Sanad Arc; no third-party assets.
+Processing applied to the owner's image only:
 
-Supersedes the SA-024 "Arc Node" mark (kept in `concepts/` history).
+- Cropped tightly to the S, excluding all surrounding app UI.
+- Black background removed to transparency (connected-background flood with
+  edge feathering and fringe un-multiplication, facets preserved).
+- Trimmed to the mark and square-padded (4% clearspace).
+- Embedded as a 256 px palette-quantized base64 PNG in
+  `apps/web/src/shell/LogoMark.tsx` and as a data-URI image in
+  `apps/web/public/favicon.svg`, because the coordinator snapshot push is
+  UTF-8 text only. The same embedded image backs
+  `logo-transparent.svg` / `logo-light.svg` / `logo-dark.svg`.
+- Identical on light, dark, and every theme (transparent background);
+  legible at 16 px (see preview size row).
 
-## Assets
-
-| Asset | Use |
-| --- | --- |
-| `apps/web/public/favicon.svg` | Browser favicon, transparent, square viewBox |
-| `apps/web/src/shell/LogoMark.tsx` | In-app title-bar mark |
-| `docs/brand/logo-transparent.svg` | Master transparent mark |
-| `docs/brand/logo-light.svg` / `logo-dark.svg` | Same mark, labelled per background |
-| `docs/brand/preview.png` | Preview sheet: light/dark/transparent + sizes |
+Supersedes the SA-027 vector recreation and the SA-024 "Arc Node" mark
+(kept in `concepts/` history). Do not redraw or recolor the owner's artwork;
+replace only with a new owner-supplied file.
 
 Clearspace: 15% of mark width. Minimum size 16 px.
