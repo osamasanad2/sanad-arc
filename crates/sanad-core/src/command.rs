@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, Material, MaterialCategory, ParameterValue,
-    Parameters, TypeKind,
+    Parameters, Point2, TypeId, TypeKind,
 };
 use crate::model::{Element, ElementId, Project};
 use crate::units::{Length, Quantity};
@@ -90,6 +90,39 @@ pub enum Command {
     DeleteElement {
         id: ElementId,
     },
+    /// Replace an element's BIM kind payload (SA-020 move/drag editing:
+    /// translate, endpoint edit, slide a hosted opening). The kind tag
+    /// must stay the same — an element never changes category — and the
+    /// whole candidate project must satisfy the shared invariants, so
+    /// e.g. shortening a wall under its door or sliding a door into
+    /// another opening is rejected with state untouched. An identical
+    /// payload is a valid no-op (history records nothing, redo kept).
+    /// Unknown and `Generic` elements are rejected.
+    UpdateElement {
+        id: ElementId,
+        kind: ElementKind,
+    },
+    /// Change an element's type within its family (SA-020). The new
+    /// type must exist and its family must match the element kind;
+    /// candidate validation also re-checks hosted fit (a wider/taller
+    /// door type can exceed its wall or overlap a neighbour). Changing
+    /// to the current type is a valid no-op.
+    ChangeType {
+        id: ElementId,
+        type_id: TypeId,
+    },
+    /// Copy an element under a new caller-supplied UUID, translated by
+    /// a plan `offset` in metres (SA-020). Wall/floor/column/beam
+    /// geometry shifts by the offset; a hosted door/window stays on its
+    /// host wall and shifts by the offset's component along the wall.
+    /// Name gains a `" copy"` suffix; instance parameters are cloned.
+    /// Replaying the identical copy is an idempotent no-op; reusing
+    /// `new_id` for different data is rejected.
+    CopyElement {
+        source_id: ElementId,
+        new_id: ElementId,
+        offset: Point2,
+    },
 }
 
 fn invalid(message: String) -> ValidationResult {
@@ -113,6 +146,161 @@ fn validate_candidate(project: &Project, mutate: impl FnOnce(&mut Project)) -> V
         Ok(()) => ValidationResult::Ok,
         Err(message) => invalid(message),
     }
+}
+
+/// Resolve an element that SA-020 edit commands may act on: project
+/// initialized, element exists, and it carries a BIM payload (generic
+/// pre-BIM elements have no geometry/type to edit or copy).
+fn editable_element<'a>(
+    project: &'a Project,
+    id: ElementId,
+) -> Result<&'a Element, ValidationResult> {
+    if !project.is_initialized() {
+        return Err(invalid(
+            "project.not_initialized: project not initialized".into(),
+        ));
+    }
+    let element = project
+        .elements()
+        .iter()
+        .find(|e| e.id() == id)
+        .ok_or_else(|| invalid("element.not_found: element not found".into()))?;
+    if matches!(element.kind(), ElementKind::Generic) {
+        return Err(invalid(
+            "element.generic_not_editable: generic elements have no BIM payload to edit".into(),
+        ));
+    }
+    Ok(element)
+}
+
+/// Build the element a `CopyElement` would add. Hosted openings stay on
+/// their host wall: only the offset component along the wall applies.
+fn copied_element(
+    project: &Project,
+    source: &Element,
+    new_id: ElementId,
+    offset: Point2,
+) -> Result<Element, String> {
+    let shift = |p: &Point2| p.translated(offset);
+    let kind = match source.kind() {
+        ElementKind::Generic => {
+            return Err(
+                "element.generic_not_editable: generic elements have no BIM payload to copy".into(),
+            )
+        }
+        ElementKind::Wall {
+            type_id,
+            start,
+            end,
+            base_level,
+            top_level,
+            unconnected_height,
+        } => ElementKind::Wall {
+            type_id: *type_id,
+            start: shift(start)?,
+            end: shift(end)?,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+        },
+        ElementKind::Floor {
+            type_id,
+            level,
+            boundary,
+        } => ElementKind::Floor {
+            type_id: *type_id,
+            level: *level,
+            boundary: boundary.iter().map(shift).collect::<Result<_, _>>()?,
+        },
+        ElementKind::Column {
+            type_id,
+            base_level,
+            top_level,
+            unconnected_height,
+            position,
+            rotation,
+        } => ElementKind::Column {
+            type_id: *type_id,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+            position: shift(position)?,
+            rotation: *rotation,
+        },
+        ElementKind::Beam {
+            type_id,
+            level,
+            start,
+            end,
+            elevation_offset,
+        } => ElementKind::Beam {
+            type_id: *type_id,
+            level: *level,
+            start: shift(start)?,
+            end: shift(end)?,
+            elevation_offset: *elevation_offset,
+        },
+        ElementKind::Door {
+            type_id,
+            host_wall,
+            offset_along_wall,
+        }
+        | ElementKind::Window {
+            type_id,
+            host_wall,
+            offset_along_wall,
+        } => {
+            let host = project
+                .elements()
+                .iter()
+                .find(|e| e.id() == *host_wall)
+                .ok_or_else(|| {
+                    format!(
+                        "{}.host_not_found: host wall {:?} does not exist",
+                        source.kind().tag(),
+                        host_wall.value()
+                    )
+                })?;
+            let (start, end) = match host.kind() {
+                ElementKind::Wall { start, end, .. } => (*start, *end),
+                _ => {
+                    return Err(format!(
+                        "{}.host_not_wall: host element is not a wall",
+                        source.kind().tag()
+                    ))
+                }
+            };
+            let length = start.distance_to(&end);
+            let along = if length > 0.0 {
+                (offset.x.value() * (end.x.value() - start.x.value())
+                    + offset.y.value() * (end.y.value() - start.y.value()))
+                    / length
+            } else {
+                0.0
+            };
+            let new_offset = Quantity::try_new(offset_along_wall.value() + along)
+                .map_err(|e| format!("copy.offset_invalid: {e}"))?;
+            if matches!(source.kind(), ElementKind::Door { .. }) {
+                ElementKind::Door {
+                    type_id: *type_id,
+                    host_wall: *host_wall,
+                    offset_along_wall: new_offset,
+                }
+            } else {
+                ElementKind::Window {
+                    type_id: *type_id,
+                    host_wall: *host_wall,
+                    offset_along_wall: new_offset,
+                }
+            }
+        }
+    };
+    Ok(Element::with_kind(
+        new_id,
+        format!("{} copy", source.name()),
+        kind,
+        source.parameters().clone(),
+    ))
 }
 
 impl Command {
@@ -359,6 +547,77 @@ impl Command {
                     c.set_element_parameter(element_id, key, value);
                 })
             }
+            Command::UpdateElement { id, kind } => {
+                let existing = match editable_element(project, *id) {
+                    Ok(element) => element,
+                    Err(result) => return result,
+                };
+                if matches!(kind, ElementKind::Generic) {
+                    return invalid(
+                        "element.generic_not_editable: update payload must be a BIM kind, not generic"
+                            .into(),
+                    );
+                }
+                if existing.kind().tag() != kind.tag() {
+                    return invalid(format!(
+                        "element.kind_mismatch: a {} element cannot become a {}",
+                        existing.kind().tag(),
+                        kind.tag()
+                    ));
+                }
+                let kind = kind.clone();
+                let id = *id;
+                validate_candidate(project, |c| {
+                    c.replace_element_kind(id, kind);
+                })
+            }
+            Command::ChangeType { id, type_id } => {
+                let existing = match editable_element(project, *id) {
+                    Ok(element) => element,
+                    Err(result) => return result,
+                };
+                // Editable implies non-generic, so with_type_id succeeds;
+                // candidate validation checks existence + family + fit.
+                let kind = existing
+                    .kind()
+                    .with_type_id(*type_id)
+                    .expect("non-generic kind has a type");
+                let id = *id;
+                validate_candidate(project, |c| {
+                    c.replace_element_kind(id, kind);
+                })
+            }
+            Command::CopyElement {
+                source_id,
+                new_id,
+                offset,
+            } => {
+                let source = match editable_element(project, *source_id) {
+                    Ok(element) => element,
+                    Err(result) => return result,
+                };
+                if new_id.is_nil() {
+                    return invalid("id.nil: copy id must not be nil".into());
+                }
+                if !offset.x.is_finite() || !offset.y.is_finite() {
+                    return invalid("copy.offset_invalid: offset must be finite".into());
+                }
+                let copy = match copied_element(project, source, *new_id, *offset) {
+                    Ok(copy) => copy,
+                    Err(message) => return invalid(message),
+                };
+                if let Some(existing) = project.elements().iter().find(|e| e.id() == *new_id) {
+                    return if *existing == copy {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(format!(
+                            "id.duplicate: element id {} already exists with different data",
+                            new_id.value()
+                        ))
+                    };
+                }
+                validate_candidate(project, |c| c.add_element(copy))
+            }
         }
     }
 }
@@ -489,6 +748,43 @@ impl CommandBus {
                     value.clone(),
                 );
                 debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::UpdateElement { id, kind } => {
+                let applied = project.replace_element_kind(*id, kind.clone());
+                debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::ChangeType { id, type_id } => {
+                let kind = project
+                    .elements()
+                    .iter()
+                    .find(|e| e.id() == *id)
+                    .and_then(|e| e.kind().with_type_id(*type_id))
+                    .expect("validation guaranteed an editable element");
+                let applied = project.replace_element_kind(*id, kind);
+                debug_assert!(applied);
+                ValidationResult::Ok
+            }
+            Command::CopyElement {
+                source_id,
+                new_id,
+                offset,
+            } => {
+                // Idempotent replay: validation guaranteed an existing
+                // element with new_id is exactly this copy.
+                if project.elements().iter().any(|e| e.id() == *new_id) {
+                    return ValidationResult::Ok;
+                }
+                let source = project
+                    .elements()
+                    .iter()
+                    .find(|e| e.id() == *source_id)
+                    .expect("validation guaranteed the source exists")
+                    .clone();
+                let copy = copied_element(project, &source, *new_id, *offset)
+                    .expect("validation guaranteed the copy builds");
+                project.add_element(copy);
                 ValidationResult::Ok
             }
         }

@@ -6,7 +6,7 @@
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
 //!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|
-//!              "AddBimElement"|"SetParameter"|"DeleteElement", ... } }`
+//!              "AddBimElement"|"SetParameter"|"DeleteElement"|"UpdateElement"|"ChangeType"|"CopyElement", ... } }`
 //! BIM payloads (`kind`, `axis`, `parameters`) use the core serde shapes
 //! directly: lengths are bare SI metre numbers, ids are UUID strings.
 //! Response: `{ "contract_version": 1, "status": "ok"|"invalid"|"malformed"|
@@ -16,7 +16,7 @@
 
 use sanad_core::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
-    MaterialId, ParameterValue, Parameters, TypeId, TypeKind,
+    MaterialId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
@@ -100,6 +100,20 @@ enum CommandDto {
     DeleteElement {
         id: Uuid,
     },
+    // Additive within contract v1 (SA-020 move/copy/change-type editing).
+    UpdateElement {
+        id: Uuid,
+        kind: ElementKind,
+    },
+    ChangeType {
+        id: Uuid,
+        type_id: Uuid,
+    },
+    CopyElement {
+        source_id: Uuid,
+        new_id: Uuid,
+        offset: Point2,
+    },
 }
 
 impl From<CommandDto> for Command {
@@ -181,6 +195,23 @@ impl From<CommandDto> for Command {
             },
             CommandDto::DeleteElement { id } => Command::DeleteElement {
                 id: ElementId::new(id),
+            },
+            CommandDto::UpdateElement { id, kind } => Command::UpdateElement {
+                id: ElementId::new(id),
+                kind,
+            },
+            CommandDto::ChangeType { id, type_id } => Command::ChangeType {
+                id: ElementId::new(id),
+                type_id: TypeId::new(type_id),
+            },
+            CommandDto::CopyElement {
+                source_id,
+                new_id,
+                offset,
+            } => Command::CopyElement {
+                source_id: ElementId::new(source_id),
+                new_id: ElementId::new(new_id),
+                offset,
             },
         }
     }
@@ -516,6 +547,109 @@ mod tests {
             "{r}"
         );
         assert_eq!(r["revision"].as_u64().unwrap(), revision);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn update_change_type_copy_contract_flow() {
+        let mut s = SessionCore::new();
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let l0 = "22222222-2222-4222-8222-222222222222";
+        let l1 = "33333333-3333-4333-8333-333333333333";
+        let wall_type = "44444444-4444-4444-8444-444444444444";
+        let wall_type_300 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let door_type = "55555555-5555-4555-8555-555555555555";
+        let wall = "66666666-6666-4666-8666-666666666666";
+        let door = "77777777-7777-4777-8777-777777777777";
+        let wall_copy = "99999999-9999-4999-8999-999999999999";
+
+        for command in [
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l0}","name":"L0","elevation":0}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l1}","name":"L1","elevation":3}}"#),
+            format!(
+                r#"{{"type":"CreateType","id":"{wall_type}","name":"Wall 200","kind":{{"family":"wall","thickness":0.2,"material_id":null}}}}"#
+            ),
+            format!(
+                r#"{{"type":"CreateType","id":"{wall_type_300}","name":"Wall 300","kind":{{"family":"wall","thickness":0.3,"material_id":null}}}}"#
+            ),
+            format!(
+                r#"{{"type":"CreateType","id":"{door_type}","name":"Door","kind":{{"family":"door","width":1.0,"height":2.1}}}}"#
+            ),
+            format!(
+                r#"{{"type":"AddBimElement","id":"{wall}","name":"Wall A","kind":{{"kind":"wall","type_id":"{wall_type}","start":{{"x":0,"y":0}},"end":{{"x":5,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#
+            ),
+            format!(
+                r#"{{"type":"AddBimElement","id":"{door}","name":"Door A","kind":{{"kind":"door","type_id":"{door_type}","host_wall":"{wall}","offset_along_wall":1.0}}}}"#
+            ),
+        ] {
+            let r = exec(&mut s, command);
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+
+        // SA-020: slide the door via UpdateElement.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"UpdateElement","id":"{door}","kind":{{"kind":"door","type_id":"{door_type}","host_wall":"{wall}","offset_along_wall":2.0}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"][1]["kind"]["offset_along_wall"], 2.0);
+        let revision = r["revision"].as_u64().unwrap();
+
+        // Sliding past the wall end is invalid; revision/state untouched.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"UpdateElement","id":"{door}","kind":{{"kind":"door","type_id":"{door_type}","host_wall":"{wall}","offset_along_wall":4.5}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "invalid");
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("door.exceeds_wall_length"));
+        assert_eq!(r["revision"].as_u64().unwrap(), revision);
+        assert_eq!(r["state"]["elements"][1]["kind"]["offset_along_wall"], 2.0);
+
+        // ChangeType within family ok; wrong family invalid.
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"ChangeType","id":"{wall}","type_id":"{wall_type_300}"}}"#),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"][0]["kind"]["type_id"], wall_type_300);
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"ChangeType","id":"{wall}","type_id":"{door_type}"}}"#),
+        );
+        assert_eq!(r["status"], "invalid");
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("element.type_family_mismatch"));
+
+        // CopyElement translates the wall under the caller UUID.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CopyElement","source_id":"{wall}","new_id":"{wall_copy}","offset":{{"x":0,"y":4}}}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 3);
+        assert_eq!(r["state"]["elements"][2]["id"], wall_copy);
+        assert_eq!(r["state"]["elements"][2]["name"], "Wall A copy");
+        assert_eq!(r["state"]["elements"][2]["kind"]["start"]["y"], 4.0);
+
+        // Undo removes the copy.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"undo"}"#));
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
     }
 

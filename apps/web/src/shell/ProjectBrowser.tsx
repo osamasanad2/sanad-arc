@@ -108,14 +108,14 @@ export default function ProjectBrowser(p: Props): JSX.Element {
               {families.map(({ family, types }) => (
                 <Node key={family} label={p.t.kinds[family]} defaultOpen={types.length > 0}>
                   {types.map((ty) => <Leaf key={ty.id} label={ty.name} disabled
-                    title={p.s.changeTypePlanned} />)}
+                    title={plannedTitle('M4')} />)}
                 </Node>
               ))}
             </Node>
             <Node label={p.s.materials} defaultOpen={false}>
               {p.state.materials.filter((m) => match(m.name)).map((m) => (
                 <Leaf key={m.id} label={`${m.name} · ${m.category}`} disabled
-                  title={p.s.changeTypePlanned} />
+                  title={plannedTitle('M4')} />
               ))}
             </Node>
             <Node label={p.s.levelsGrids}>
@@ -124,7 +124,7 @@ export default function ProjectBrowser(p: Props): JSX.Element {
                   onDoubleClick={() => p.onOpenPlan(l.id)} onClick={() => p.onOpenPlan(l.id)} />
               ))}
               {p.state.grids.map((g) => (
-                <Leaf key={g.id} disabled title={p.s.changeTypePlanned}
+                <Leaf key={g.id} disabled title={plannedTitle('M4')}
                   label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${fmt(g.axis.x)}` : `y=${fmt(g.axis.y)}`} m`} />
               ))}
             </Node>

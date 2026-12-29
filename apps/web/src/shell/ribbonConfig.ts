@@ -33,8 +33,8 @@ const modifyPanel: RibbonPanel = {
   id: 'modify',
   tools: [
     live('select', 'select', 'tool:select', 'SE'),
-    planned('move', 'move', 'M4 (UpdateElement)'),
-    planned('copy', 'copy', 'M4'),
+    live('move', 'move', 'tool:move', 'MV'),
+    live('copy', 'copy', 'tool:copy', 'CO'),
     planned('rotate', 'rotate', 'M4'),
     planned('mirror', 'mirror', 'M4'),
     live('delete', 'delete', 'delete', 'DE'),

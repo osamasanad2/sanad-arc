@@ -85,7 +85,8 @@ export type CoreResponse = {
   can_undo: boolean;
   can_redo: boolean;
 };
-export type Tool = 'select' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan';
+export type Tool =
+  | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

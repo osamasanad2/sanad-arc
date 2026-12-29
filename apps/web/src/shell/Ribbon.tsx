@@ -56,7 +56,7 @@ export function RibbonButton({ tool, p, small }: {
       aria-label={p.s.tools[tool.id]}
       aria-pressed={active || undefined}
       onClick={() => tool.action && p.onAction(tool.action)}
-      className={`flex flex-col items-center justify-start gap-0.5 rounded px-1.5 py-1 text-center leading-tight transition-colors ${
+      className={`flex shrink-0 flex-col items-center justify-start gap-0.5 rounded px-1.5 py-1 text-center leading-tight transition-colors ${
         small ? 'w-14' : 'w-[68px]'
       } ${active ? 'bg-sky-100 text-sky-900 ring-1 ring-sky-400' : 'text-slate-700 hover:bg-slate-100'} ${
         disabled ? 'cursor-not-allowed opacity-40 hover:bg-transparent' : ''
@@ -81,7 +81,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
             role="tab"
             aria-selected={t.id === p.activeTab}
             onClick={() => p.onTab(t.id)}
-            className={`whitespace-nowrap rounded-t px-3 py-1.5 text-[13px] ${
+            className={`shrink-0 whitespace-nowrap rounded-t px-3 py-1.5 text-[13px] ${
               t.id === 'file'
                 ? 'bg-sky-700 font-semibold text-white hover:bg-sky-800'
                 : t.id === p.activeTab

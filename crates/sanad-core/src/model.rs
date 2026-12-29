@@ -107,6 +107,10 @@ impl Element {
         &self.parameters
     }
 
+    pub(crate) fn set_kind(&mut self, kind: ElementKind) {
+        self.kind = kind;
+    }
+
     pub(crate) fn set_parameter(&mut self, key: String, value: Option<ParameterValue>) {
         match value {
             Some(value) => {
@@ -249,6 +253,18 @@ impl Project {
 
     pub(crate) fn add_type(&mut self, element_type: ElementType) {
         self.types.push(element_type);
+    }
+
+    /// Replace one element's BIM kind payload (SA-020 move/edit); returns
+    /// false if no such element. Callers validate the candidate first.
+    pub(crate) fn replace_element_kind(&mut self, id: ElementId, kind: ElementKind) -> bool {
+        match self.elements.iter_mut().find(|e| e.id == id) {
+            Some(element) => {
+                element.set_kind(kind);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn set_element_parameter(
