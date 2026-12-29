@@ -24,6 +24,21 @@ pub enum Command {
         project_id: Uuid,
         name: String,
     },
+    /// Rename the initialized project. The stored name is trimmed;
+    /// renaming to the current name is a valid no-op.
+    RenameProject {
+        name: String,
+    },
+    /// Rename an existing element by stable id. The stored name is
+    /// trimmed; renaming to the current name is a valid no-op.
+    RenameElement {
+        id: ElementId,
+        name: String,
+    },
+    /// Remove an existing element by stable id.
+    RemoveElement {
+        id: ElementId,
+    },
 }
 
 impl Command {
@@ -74,6 +89,42 @@ impl Command {
                 }
                 ValidationResult::Ok
             }
+            Command::RenameProject { name } => {
+                if !project.is_initialized() {
+                    return ValidationResult::Invalid("project not initialized".into());
+                }
+                if name.trim().is_empty() {
+                    return ValidationResult::Invalid("project name must not be empty".into());
+                }
+                ValidationResult::Ok
+            }
+            Command::RenameElement { id, name } => {
+                if id.is_nil() {
+                    return ValidationResult::Invalid("element id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return ValidationResult::Invalid("project not initialized".into());
+                }
+                if name.trim().is_empty() {
+                    return ValidationResult::Invalid("element name must not be empty".into());
+                }
+                if !project.elements().iter().any(|e| e.id() == *id) {
+                    return ValidationResult::Invalid("element not found".into());
+                }
+                ValidationResult::Ok
+            }
+            Command::RemoveElement { id } => {
+                if id.is_nil() {
+                    return ValidationResult::Invalid("element id must not be nil".into());
+                }
+                if !project.is_initialized() {
+                    return ValidationResult::Invalid("project not initialized".into());
+                }
+                if !project.elements().iter().any(|e| e.id() == *id) {
+                    return ValidationResult::Invalid("element not found".into());
+                }
+                ValidationResult::Ok
+            }
         }
     }
 }
@@ -103,6 +154,22 @@ impl CommandBus {
                     return ValidationResult::Ok;
                 }
                 project.add_element(Element::new(*id, name.clone()));
+                ValidationResult::Ok
+            }
+            Command::RenameProject { name } => {
+                project.rename(name.trim().to_string());
+                ValidationResult::Ok
+            }
+            Command::RenameElement { id, name } => {
+                // Validation guaranteed the element exists.
+                let renamed = project.rename_element(*id, name.trim().to_string());
+                debug_assert!(renamed);
+                ValidationResult::Ok
+            }
+            Command::RemoveElement { id } => {
+                // Validation guaranteed the element exists.
+                let removed = project.remove_element(*id);
+                debug_assert!(removed);
                 ValidationResult::Ok
             }
         }

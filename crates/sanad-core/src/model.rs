@@ -181,4 +181,32 @@ impl Project {
         self.name = name;
         self.initialized = true;
     }
+
+    /// Rename the project. `pub(crate)`: only the command bus mutates.
+    pub(crate) fn rename(&mut self, name: String) {
+        self.name = name;
+    }
+
+    /// Rename one element by id; returns false if no such element.
+    pub(crate) fn rename_element(&mut self, id: ElementId, name: String) -> bool {
+        match self.elements.iter_mut().find(|e| e.id == id) {
+            Some(element) => {
+                element.name = name;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remove one element by id, preserving the order of the rest;
+    /// returns false if no such element.
+    pub(crate) fn remove_element(&mut self, id: ElementId) -> bool {
+        match self.elements.iter().position(|e| e.id == id) {
+            Some(index) => {
+                self.elements.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
