@@ -119,6 +119,21 @@ impl CommandHistory {
             .collect()
     }
 
+    /// Replace the project with an already-validated one (SA-018 local
+    /// save / file import) and reset history: undo must not cross a load.
+    /// Callers obtain `project` through core deserialization, which runs
+    /// `Project::validate` — never construct it unchecked.
+    pub fn load(&mut self, project: Project) {
+        self.project = project;
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// Reset to the uninitialized empty project, clearing history.
+    pub fn clear(&mut self) {
+        self.load(Project::empty());
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
