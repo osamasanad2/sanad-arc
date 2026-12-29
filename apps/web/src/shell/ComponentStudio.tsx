@@ -20,12 +20,51 @@ export type StudioPart = {
   rotation: [number, number, number]; // degrees XYZ
   color: string; role: string;
   profile?: [number, number][]; // prism footprint / lathe profile, normalised
+  // SA-071 authoring ease.
+  material?: string; // per-part material name (finish), beyond role/colour
+  groupId?: string; // linked block instances / nested component group
+  nestedKey?: string; // source component key when nested
+  mirrorOf?: string; // live symmetry counterpart part id
+  formula?: { field: 'sizeX' | 'sizeY' | 'sizeZ' | 'centerX' | 'centerY' | 'centerZ'; expr: string };
+};
+export type StudioParam = { name: string; value: number; formula?: string };
+export type RefPlane = { id: string; name: string; axis: 'x' | 'y'; offset: number };
+export type StudioType = { name: string; width: number; depth: number; height: number };
+export type StudioAuthoring = {
+  params: StudioParam[]; planes: RefPlane[]; types: StudioType[];
+  adaptive: [number, number][];
 };
 export type CustomComponentDef = {
   key: string; name: string; category: string;
   width: number; depth: number; height: number;
   parts: StudioPart[];
+  authoring?: StudioAuthoring;
 };
+/** Safe arithmetic formula: numbers, + - * / ( ), parameter names only. */
+export function evalFormula(expr: string, vars: Record<string, number>): number | null {
+  if (!/^[0-9a-zA-Z_+\-*/().\s]+$/.test(expr)) return null;
+  let ok = true;
+  const js = expr.replace(/[a-zA-Z_][a-zA-Z0-9_]*/g, (n) => {
+    if (!(n in vars)) { ok = false; return '0'; }
+    return `(${vars[n]})`;
+  });
+  if (!ok) return null;
+  try {
+    const v = Function(`"use strict";return (${js})`)() as number;
+    return Number.isFinite(v) ? v : null;
+  } catch { return null; }
+}
+export function resolveParams(params: StudioParam[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (let pass = 0; pass < params.length + 1; pass++)
+    for (const p of params) {
+      if (p.name in out) continue;
+      const v = p.formula ? evalFormula(p.formula, out) : p.value;
+      if (v !== null) out[p.name] = v;
+    }
+  for (const p of params) if (!(p.name in out)) out[p.name] = p.value;
+  return out;
+}
 
 export const CUSTOM_LIBRARY_KEY = 'sanad-arc-custom-components';
 export function loadCustomLibrary(): CustomComponentDef[] {
@@ -53,17 +92,26 @@ export function studioDefinitionJson(def: CustomComponentDef): string {
       ...(p.rotation.some((r) => r !== 0)
         ? { rotation: p.rotation.map((r) => r * Math.PI / 180) } : {}),
       ...(p.profile?.length ? { profile: p.profile } : {}),
+      ...(p.material ? { material: p.material } : {}),
+      ...(p.groupId ? { groupId: p.groupId } : {}),
+      ...(p.nestedKey ? { nestedKey: p.nestedKey } : {}),
+      ...(p.formula ? { formula: p.formula } : {}),
     })),
+    // Authoring metadata rides along; core parser ignores unknown fields,
+    // geometry above stays the core-validated source of truth.
+    ...(def.authoring ? { authoring: def.authoring } : {}),
   });
 }
 /** Rebuild an editable def from a project type's studio_definition. */
 export function defFromStudioJson(key: string, name: string,
   w: number, d: number, h: number, json: string): CustomComponentDef | null {
   try {
-    const v = JSON.parse(json) as { category?: string; parts?: Record<string, unknown>[] };
+    const v = JSON.parse(json) as { category?: string; parts?: Record<string, unknown>[];
+      authoring?: StudioAuthoring };
     if (!v.parts?.length) return null;
     return {
       key, name, category: v.category ?? 'Custom', width: w, depth: d, height: h,
+      authoring: v.authoring,
       parts: v.parts.map((p, i) => {
         const c = p.center as number[]; const s = p.size as number[];
         const r = (p.rotation as number[] | undefined) ?? [0, 0, 0];
@@ -75,6 +123,10 @@ export function defFromStudioJson(key: string, name: string,
           rotation: [r[0] * 180 / Math.PI, r[1] * 180 / Math.PI, r[2] * 180 / Math.PI],
           color: (p.color as string) ?? '#8a94a6', role: (p.role as string) ?? 'fabric',
           profile: p.profile as [number, number][] | undefined,
+          material: p.material as string | undefined,
+          groupId: p.groupId as string | undefined,
+          nestedKey: p.nestedKey as string | undefined,
+          formula: p.formula as StudioPart['formula'],
         };
       }),
     };
@@ -197,16 +249,50 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
   const orbitRef = useRef<{ x: number; y: number; partId: string | null;
     orig: StudioPart | null } | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const dragRef = useRef<{ id: string; mode: 'move' | 'resize' | 'point';
+  const dragRef = useRef<{ id: string; mode: 'move' | 'resize' | 'point' | 'moveX' | 'moveY' | 'rotate';
     pointIndex?: number; start: [number, number];
     orig: StudioPart } | null>(null);
   const selected = parts.find((p) => p.id === selectedId) ?? null;
   const b = useMemo(() => boundsOf(parts.length ? parts : [part('x', 'box', [0, 0, 0.5], [1, 1, 1], 'fabric')]), [parts]);
   const span = Math.max(b.width, b.depth, 2) * 1.35 / zoom2d;
+  // SA-071 authoring ease state.
+  const [params, setParams] = useState<StudioParam[]>(initial?.authoring?.params ?? [
+    { name: 'Width', value: 2.05 }, { name: 'Depth', value: 0.95 },
+    { name: 'Height', value: 0.95 }, { name: 'HalfWidth', value: 1.025, formula: 'Width/2' },
+  ]);
+  const [planes, setPlanes] = useState<RefPlane[]>(initial?.authoring?.planes ?? [
+    { id: 'rp-cx', name: 'Centre X', axis: 'x', offset: 0 },
+    { id: 'rp-cy', name: 'Centre Y', axis: 'y', offset: 0 },
+  ]);
+  const [types, setTypes] = useState<StudioType[]>(initial?.authoring?.types ?? []);
+  const [adaptive, setAdaptive] = useState<[number, number][]>(initial?.authoring?.adaptive ?? []);
+  const [symmetry, setSymmetry] = useState(false);
+  const [history, setHistory] = useState<{ label: string; parts: StudioPart[] }[]>([]);
+  const [redoStack, setRedoStack] = useState<{ label: string; parts: StudioPart[] }[]>([]);
+  const [nestedKey, setNestedKey] = useState('');
+  const paramValues = useMemo(() => resolveParams(params), [params]);
+  const record = (label: string) => {
+    setHistory((h) => [...h.slice(-29), { label, parts: JSON.parse(JSON.stringify(parts)) as StudioPart[] }]);
+    setRedoStack([]);
+  };
+  const undoStudio = () => {
+    const last = history[history.length - 1]; if (!last) return;
+    setRedoStack((r) => [...r, { label: last.label, parts }]);
+    setHistory(history.slice(0, -1)); setParts(last.parts); setSelectedId(null);
+  };
+  const redoStudio = () => {
+    const last = redoStack[redoStack.length - 1]; if (!last) return;
+    setHistory((h) => [...h, { label: last.label, parts }]);
+    setRedoStack(redoStack.slice(0, -1)); setParts(last.parts); setSelectedId(null);
+  };
   const snapPoint = (raw: [number, number]): [number, number] => {
     // Object snap first: part centres/corners and sketch points.
     const cand: [number, number, string][] = [];
     for (const pt of sketch) cand.push([pt[0], pt[1], 'endpoint']);
+    for (const pl of planes)
+      cand.push(pl.axis === 'x' ? [pl.offset, raw[1], `ref ${pl.name}`]
+        : [raw[0], pl.offset, `ref ${pl.name}`]);
+    for (const pt of adaptive) cand.push([pt[0], pt[1], 'adaptive']);
     for (const part of parts) {
       cand.push([part.center[0], part.center[1], 'center']);
       for (const sx of [-0.5, 0.5]) for (const sy of [-0.5, 0.5])
@@ -236,7 +322,25 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
     return snapPoint([x, y]);
   };
   const update = (id: string, patch: Partial<StudioPart>) =>
-    setParts((ps) => ps.map((p) => (p.id === id ? { ...p, ...patch } : p)));
+    setParts((ps) => {
+      const src = ps.find((p) => p.id === id);
+      return ps.map((p) => {
+        if (p.id === id) return { ...p, ...patch };
+        // Linked block instances: edit one, all update (size/material/colour).
+        if (src?.groupId && p.groupId === src.groupId && !src.nestedKey) {
+          const { center: _c, name: _n, id: _i, mirrorOf: _m, ...rest } = patch;
+          return { ...p, ...rest };
+        }
+        // Live symmetry counterpart mirrors centre/size.
+        if (symmetry && src && (p.mirrorOf === id || src.mirrorOf === p.id)) {
+          const c = patch.center ?? src.center;
+          return { ...p, size: patch.size ?? p.size, role: patch.role ?? p.role,
+            color: patch.color ?? p.color, material: patch.material ?? p.material,
+            center: [-c[0], c[1], c[2]] as [number, number, number] };
+        }
+        return p;
+      });
+    });
   const addPart = (p: StudioPart) => { setParts((ps) => [...ps, p]); setSelectedId(p.id); };
 
   const finishSketch = (pts: [number, number][]) => {
@@ -314,6 +418,8 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
       if (e.key === 'Enter' && (tool === 'polygon' || tool === 'spline') && sketch.length >= 2) finishSketch(sketch);
       if (e.key === 'Escape') { if (sketch.length) setSketch(sketch.slice(0, -1)); else setTool('select'); }
       if (e.key === 'F8') { e.preventDefault(); setOrtho((v) => !v); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undoStudio(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redoStudio(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -341,6 +447,7 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
     setParts((ps) => [...ps, ...out]); setSelectedId(out[0].id);
   };
   const modifier = (kind: 'mirrorX' | 'mirrorY' | 'array' | 'taper' | 'twist' | 'bend') => {
+    record(`Modifier ${kind}`);
     if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
     if (kind === 'mirrorX' || kind === 'mirrorY') {
       const m = { ...selected, id: uid(), name: `${selected.name} mirror`,
@@ -378,6 +485,7 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
   // sub-object modes + extrude/inset/bevel/subdivide on the part.
   const [subMode, setSubMode] = useState<'vertex' | 'edge' | 'face'>('face');
   const meshOp = (op: 'extrude' | 'inset' | 'bevel' | 'subdivide') => {
+    record(`Mesh ${op}`);
     if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
     if (op === 'extrude') {
       const grow = Math.max(0.05, selected.size[2] * 0.4);
@@ -407,6 +515,96 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
       setSelectedId(quads[0].id);
     }
   };
+  // SA-071 authoring operations.
+  const scaleParts = (tw: number, td: number, th: number, label: string) => {
+    if (!parts.length || tw <= 0 || td <= 0 || th <= 0) return;
+    record(label);
+    const bb = boundsOf(parts);
+    const cx = (bb.minX + bb.maxX) / 2, cy = (bb.minY + bb.maxY) / 2;
+    const kx = tw / bb.width, ky = td / bb.depth, kz = th / bb.height;
+    setParts((ps) => ps.map((p) => ({ ...p,
+      center: [cx + (p.center[0] - cx) * kx, cy + (p.center[1] - cy) * ky,
+        p.center[2] * kz] as [number, number, number],
+      size: [p.size[0] * kx, p.size[1] * ky, p.size[2] * kz] as [number, number, number] })));
+  };
+  const applyParams = () => {
+    record('Apply parameters');
+    // Part formula bindings first, then overall W/D/H parameters scale.
+    setParts((ps) => ps.map((p) => {
+      if (!p.formula) return p;
+      const v = evalFormula(p.formula.expr, paramValues);
+      if (v === null) return p;
+      const size = [...p.size] as [number, number, number];
+      const center = [...p.center] as [number, number, number];
+      const f = p.formula.field;
+      if (f.startsWith('size')) size['XYZ'.indexOf(f[4])] = Math.max(0.001, v);
+      else center['XYZ'.indexOf(f[6])] = v;
+      return { ...p, size, center };
+    }));
+    const { Width, Depth, Height } = paramValues;
+    if (Width && Depth && Height) {
+      // Deferred so formula-bound sizes land before the overall scale.
+      setTimeout(() => scaleParts(Width, Depth, Height, 'Parametric W/D/H'), 0);
+    }
+    setMsg(L('Parameters applied.', 'طُبقت البارامترات.'));
+  };
+  const insertNested = () => {
+    const src = loadCustomLibrary().find((d) => d.key === nestedKey);
+    if (!src) { setMsg(L('Pick a library component to nest.', 'اختر مكونًا من المكتبة للتداخل.')); return; }
+    record(`Nest ${src.name}`);
+    const gid = uid();
+    const inserted = src.parts.map((p) => ({ ...p, id: uid(), groupId: gid,
+      nestedKey: src.key, name: `${src.name} · ${p.name}`,
+      center: [p.center[0] + b.width / 2 + src.width / 2, p.center[1], p.center[2]] as [number, number, number] }));
+    setParts((ps) => [...ps, ...inserted]);
+    setSelectedId(inserted[0]?.id ?? null);
+  };
+  const linkedCopies = () => {
+    if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
+    record('Linked instances');
+    const gid = selected.groupId ?? uid();
+    const copies = Array.from({ length: Math.max(1, arrayCount - 1) }, (_, i) => ({
+      ...selected, id: uid(), groupId: gid, name: `${selected.name} inst ${i + 2}`,
+      center: [selected.center[0] + arraySpacing * (i + 1), selected.center[1],
+        selected.center[2]] as [number, number, number] }));
+    setParts((ps) => [...ps.map((p) => p.id === selected.id ? { ...p, groupId: gid } : p), ...copies]);
+    setMsg(L('Linked instances: editing one updates all.', 'نسخ مرتبطة: تعديل واحدة يحدّث الكل.'));
+  };
+  const polarArray = () => {
+    if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
+    record('Polar array');
+    const r = Math.hypot(selected.center[0], selected.center[1]) || arraySpacing;
+    const a0 = Math.atan2(selected.center[1], selected.center[0]);
+    const copies = Array.from({ length: Math.max(1, arrayCount - 1) }, (_, i) => {
+      const a = a0 + (i + 1) * 2 * Math.PI / Math.max(2, arrayCount);
+      return { ...selected, id: uid(), name: `${selected.name} polar ${i + 2}`,
+        center: [r * Math.cos(a), r * Math.sin(a), selected.center[2]] as [number, number, number],
+        rotation: [selected.rotation[0], selected.rotation[1],
+          selected.rotation[2] + (i + 1) * 360 / Math.max(2, arrayCount)] as [number, number, number] };
+    });
+    setParts((ps) => [...ps, ...copies]);
+  };
+  const symmetryPair = () => {
+    if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
+    record('Symmetry pair');
+    const m = { ...selected, id: uid(), name: `${selected.name} sym`, mirrorOf: selected.id,
+      center: [-selected.center[0], selected.center[1], selected.center[2]] as [number, number, number] };
+    setParts((ps) => [...ps.map((p) => p.id === selected.id ? { ...p, mirrorOf: m.id } : p), m]);
+    setSymmetry(true);
+  };
+  const stretchAdaptive = () => {
+    if (adaptive.length < 2) { setMsg(L('Add at least 2 adaptive points.', 'أضف نقطتين تكيفيتين على الأقل.')); return; }
+    const [p0, p1] = [adaptive[0], adaptive[adaptive.length - 1]];
+    const dist = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    if (dist < 0.01) return;
+    record('Adaptive stretch');
+    const bb = boundsOf(parts);
+    const kx = dist / bb.width;
+    setParts((ps) => ps.map((p) => ({ ...p,
+      center: [p0[0] + (p.center[0] - bb.minX) * kx, p.center[1], p.center[2]] as [number, number, number],
+      size: [p.size[0] * kx, p.size[1], p.size[2]] as [number, number, number] })));
+  };
+  const authoring = (): StudioAuthoring => ({ params, planes, types, adaptive });
   const save = (place: boolean) => {
     if (!parts.length) { setMsg(L('Add at least one part.', 'أضف جزءًا واحدًا على الأقل.')); return; }
     if (!name.trim()) { setMsg(L('Name the component.', 'سمِّ المكون.')); return; }
@@ -415,6 +613,7 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
     const def: CustomComponentDef = {
       key: initial?.key ?? `custom:${slugify(name)}`, name: name.trim(), category,
       width: bb.width, depth: bb.depth, height: bb.height,
+      authoring: authoring(),
       parts: parts.map((p) => ({ ...p,
         center: [p.center[0] - cx, p.center[1] - cy, p.center[2]] })),
     };
@@ -428,6 +627,7 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
     const def: CustomComponentDef = {
       key: initial?.key ?? `custom:${slugify(name)}`, name: name.trim() || 'Component',
       category, width: bb.width, depth: bb.depth, height: bb.height, parts,
+      authoring: authoring(),
     };
     downloadSanad('component', def.name, await encodeSanad('component', def));
   };
@@ -442,6 +642,8 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
   };
   const loadExample = (def: CustomComponentDef) => {
     setName(def.name); setCategory(def.category); setParts(def.parts);
+    if (def.authoring) { setParams(def.authoring.params); setPlanes(def.authoring.planes);
+      setTypes(def.authoring.types); setAdaptive(def.authoring.adaptive); }
     setSelectedId(null); setSketch([]);
   };
   const num = (label: string, value: number, onChange: (v: number) => void, step = 0.05) => (
@@ -624,6 +826,117 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
                       'وجه: ابثق/أدخل/اشطف/قسّم الجزء المحدد.')}
             </p>
           </section>
+          <section className="space-y-2 rounded-xl border border-violet-300 p-2 dark:border-violet-800">
+            <h3 className="text-xs font-bold uppercase opacity-70">
+              {L('Authoring ease', 'سهولة الإنشاء')}</h3>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Parameters & formulas', 'البارامترات والمعادلات')}</div>
+              {params.map((p, i) => (
+                <div key={i} className="mb-1 flex items-center gap-1 text-xs">
+                  <input value={p.name} aria-label="param name"
+                    onChange={(e) => setParams(params.map((q, j) => j === i ? { ...q, name: e.target.value.replace(/[^a-zA-Z0-9_]/g, '') } : q))}
+                    className="w-20 rounded border px-1 py-1 dark:bg-slate-800" />
+                  <input type="number" step={0.05} value={p.value} aria-label="param value"
+                    onChange={(e) => setParams(params.map((q, j) => j === i ? { ...q, value: Number(e.target.value) } : q))}
+                    className="w-16 rounded border px-1 py-1 dark:bg-slate-800" />
+                  <input value={p.formula ?? ''} placeholder="= Width/2" aria-label="param formula"
+                    onChange={(e) => setParams(params.map((q, j) => j === i ? { ...q, formula: e.target.value.replace(/^=/, '') || undefined } : q))}
+                    className="min-w-0 flex-1 rounded border px-1 py-1 dark:bg-slate-800" />
+                  <span className="w-12 text-end font-mono">{paramValues[p.name]?.toFixed(2)}</span>
+                </div>
+              ))}
+              <div className="flex gap-1.5">
+                <button type="button" className={btn}
+                  onClick={() => setParams([...params, { name: `P${params.length + 1}`, value: 0.5 }])}>＋ {L('Param', 'بارامتر')}</button>
+                <button type="button" className={`${btnOn} flex-1`} onClick={applyParams}>
+                  {L('Apply parameters', 'تطبيق البارامترات')}</button>
+              </div>
+              <p className="mt-1 text-[11px] opacity-60">
+                {L('Width/Depth/Height scale the component; formulas may reference earlier parameters. Bind a part dimension in Part properties.',
+                  'العرض/العمق/الارتفاع يقيس المكون؛ المعادلات تشير لبارامترات سابقة. اربط بُعد جزء من خصائصه.')}</p>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Reference planes', 'المستويات المرجعية')}</div>
+              {planes.map((pl, i) => (
+                <div key={pl.id} className="mb-1 flex items-center gap-1 text-xs">
+                  <span className="w-16 truncate">{pl.name}</span>
+                  <select value={pl.axis} aria-label="plane axis"
+                    onChange={(e) => setPlanes(planes.map((q, j) => j === i ? { ...q, axis: e.target.value as 'x' | 'y' } : q))}
+                    className="rounded border px-1 py-1 dark:bg-slate-800">
+                    <option value="x">X</option><option value="y">Y</option></select>
+                  <input type="number" step={0.05} value={pl.offset} aria-label="plane offset"
+                    onChange={(e) => setPlanes(planes.map((q, j) => j === i ? { ...q, offset: Number(e.target.value) } : q))}
+                    className="w-16 rounded border px-1 py-1 dark:bg-slate-800" />
+                  <button type="button" className={btn} title={L('Snap selected centre to plane', 'محاذاة مركز المحدد للمستوى')}
+                    onClick={() => selected && update(selected.id, { center: pl.axis === 'x'
+                      ? [pl.offset, selected.center[1], selected.center[2]]
+                      : [selected.center[0], pl.offset, selected.center[2]] })}>⌖</button>
+                  <button type="button" className={btn}
+                    onClick={() => setPlanes(planes.filter((_, j) => j !== i))}>✕</button>
+                </div>
+              ))}
+              <button type="button" className={btn}
+                onClick={() => setPlanes([...planes, { id: uid(), name: `Ref ${planes.length + 1}`, axis: 'x', offset: 0.5 }])}>
+                ＋ {L('Plane', 'مستوى')}</button>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Type catalog', 'كتالوج الأنواع')}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {types.map((t, i) => (
+                  <button key={i} type="button" className={btn}
+                    title={`${t.width}×${t.depth}×${t.height} m`}
+                    onClick={() => scaleParts(t.width, t.depth, t.height, `Type ${t.name}`)}>
+                    {t.name}</button>
+                ))}
+                <button type="button" className={btn}
+                  onClick={() => setTypes([...types, { name: `${name} ${Math.round(b.width * 1000)}`,
+                    width: Number(b.width.toFixed(3)), depth: Number(b.depth.toFixed(3)),
+                    height: Number(b.height.toFixed(3)) }])}>
+                  ＋ {L('Save size as type', 'حفظ المقاس كنوع')}</button>
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Nested component', 'مكون متداخل')}</div>
+              <div className="flex gap-1.5">
+                <select value={nestedKey} onChange={(e) => setNestedKey(e.target.value)}
+                  className="min-w-0 flex-1 rounded border px-1.5 py-1.5 text-sm dark:bg-slate-800">
+                  <option value="">{L('Library component…', 'مكون من المكتبة…')}</option>
+                  {loadCustomLibrary().map((d) => <option key={d.key} value={d.key}>{d.name}</option>)}
+                </select>
+                <button type="button" className={btn} onClick={insertNested}>{L('Nest', 'تداخل')}</button>
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Adaptive points', 'النقاط التكيفية')} ({adaptive.length})</div>
+              <div className="flex flex-wrap gap-1.5">
+                <button type="button" className={btn}
+                  onClick={() => setAdaptive([...adaptive, cursor ?? [coordX, coordY]])}>
+                  ＋ {L('Point at cursor', 'نقطة عند المؤشر')}</button>
+                <button type="button" className={btn} onClick={stretchAdaptive}>
+                  {L('Stretch between points', 'تمديد بين النقاط')}</button>
+                <button type="button" className={btn} onClick={() => setAdaptive([])}>
+                  {L('Clear', 'مسح')}</button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button type="button" className={btn} onClick={linkedCopies}>
+                {L('Linked instances', 'نسخ مرتبطة')}</button>
+              <button type="button" className={btn} onClick={polarArray}>
+                {L('Polar array', 'مصفوفة قطبية')}</button>
+              <button type="button" className={symmetry ? btnOn : btn} onClick={symmetryPair}>
+                {L('Symmetry pair', 'زوج تناظر')}</button>
+            </div>
+            <div>
+              <div className="mb-1 text-xs font-bold">{L('Modifier stack history', 'سجل المعدّلات')}</div>
+              <div className="flex gap-1.5">
+                <button type="button" className={btn} disabled={!history.length} onClick={undoStudio}>↩ Undo</button>
+                <button type="button" className={btn} disabled={!redoStack.length} onClick={redoStudio}>↪ Redo</button>
+              </div>
+              <ol className="mt-1 max-h-24 space-y-0.5 overflow-auto text-[11px] opacity-70">
+                {history.map((h, i) => <li key={i}>{i + 1}. {h.label}</li>)}
+              </ol>
+            </div>
+          </section>
           <section>
             <h3 className="mb-1.5 text-xs font-bold uppercase opacity-60">{L('Parts', 'الأجزاء')}</h3>
             <ul className="max-h-44 space-y-1 overflow-auto">
@@ -705,9 +1018,14 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
               const drag = dragRef.current; if (!drag) return;
               const [x, y] = toWorld(e);
               const dx = x - drag.start[0], dy = y - drag.start[1];
-              if (drag.mode === 'move') {
-                update(drag.id, { center: [drag.orig.center[0] + dx,
-                  drag.orig.center[1] + dy, drag.orig.center[2]] });
+              if (drag.mode === 'move' || drag.mode === 'moveX' || drag.mode === 'moveY') {
+                update(drag.id, { center: [
+                  drag.orig.center[0] + (drag.mode === 'moveY' ? 0 : dx),
+                  drag.orig.center[1] + (drag.mode === 'moveX' ? 0 : dy),
+                  drag.orig.center[2]] });
+              } else if (drag.mode === 'rotate') {
+                const a = Math.atan2(y - drag.orig.center[1], x - drag.orig.center[0]) * 180 / Math.PI;
+                update(drag.id, { rotation: [drag.orig.rotation[0], drag.orig.rotation[1], a] });
               } else if (drag.mode === 'resize') {
                 update(drag.id, { size: [Math.max(0.02, drag.orig.size[0] + dx * 2),
                   Math.max(0.02, drag.orig.size[1] - dy * 2), drag.orig.size[2]] });
@@ -721,6 +1039,17 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
             onPointerUp={() => { dragRef.current = null; }}>
             <line x1={-span / 2} y1={0} x2={span / 2} y2={0} stroke="#f87171" strokeWidth={span / 400} />
             <line x1={0} y1={-span / 2} x2={0} y2={span / 2} stroke="#4ade80" strokeWidth={span / 400} />
+            {planes.map((pl) => pl.axis === 'x'
+              ? <g key={pl.id}><line x1={pl.offset} y1={-span / 2} x2={pl.offset} y2={span / 2}
+                  stroke="#a78bfa" strokeDasharray={`${span / 60} ${span / 90}`} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                <text x={pl.offset + span / 80} y={-span / 2 + span / 24} fontSize={span / 46} fill="#a78bfa">{pl.name}</text></g>
+              : <g key={pl.id}><line x1={-span / 2} y1={-pl.offset} x2={span / 2} y2={-pl.offset}
+                  stroke="#a78bfa" strokeDasharray={`${span / 60} ${span / 90}`} strokeWidth={1} vectorEffect="non-scaling-stroke" />
+                <text x={-span / 2 + span / 80} y={-pl.offset - span / 90} fontSize={span / 46} fill="#a78bfa">{pl.name}</text></g>)}
+            {adaptive.map(([x, y], i) => (
+              <g key={i}><circle cx={x} cy={-y} r={span / 65} fill="none" stroke="#f59e0b" strokeWidth={2} vectorEffect="non-scaling-stroke" />
+                <text x={x + span / 70} y={-y - span / 70} fontSize={span / 42} fill="#f59e0b" fontWeight="bold">A{i + 1}</text></g>
+            ))}
             {parts.map((p) => {
               const sel = p.id === selectedId;
               const common = {
@@ -756,6 +1085,29 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
                   onPointerDown={(e) => { e.stopPropagation();
                     dragRef.current = { id: selected.id, mode: 'resize',
                       start: toWorld(e), orig: selected }; }} />
+                {/* SA-071 transform gizmo: X/Y arrows + rotate ring. */}
+                <g strokeWidth={2.5} vectorEffect="non-scaling-stroke">
+                  <line x1={selected.center[0]} y1={-selected.center[1]}
+                    x2={selected.center[0] + span / 7} y2={-selected.center[1]} stroke="#ef4444" />
+                  <polygon fill="#ef4444" stroke="none" style={{ cursor: 'ew-resize' }}
+                    points={`${selected.center[0] + span / 7},${-selected.center[1]} ${selected.center[0] + span / 7 - span / 45},${-selected.center[1] - span / 90} ${selected.center[0] + span / 7 - span / 45},${-selected.center[1] + span / 90}`}
+                    onPointerDown={(e) => { e.stopPropagation();
+                      dragRef.current = { id: selected.id, mode: 'moveX', start: toWorld(e), orig: selected }; }} />
+                  <line x1={selected.center[0]} y1={-selected.center[1]}
+                    x2={selected.center[0]} y2={-(selected.center[1] + span / 7)} stroke="#22c55e" />
+                  <polygon fill="#22c55e" stroke="none" style={{ cursor: 'ns-resize' }}
+                    points={`${selected.center[0]},${-(selected.center[1] + span / 7)} ${selected.center[0] - span / 90},${-(selected.center[1] + span / 7) + span / 45} ${selected.center[0] + span / 90},${-(selected.center[1] + span / 7) + span / 45}`}
+                    onPointerDown={(e) => { e.stopPropagation();
+                      dragRef.current = { id: selected.id, mode: 'moveY', start: toWorld(e), orig: selected }; }} />
+                  <circle cx={selected.center[0]} cy={-selected.center[1]} r={span / 9}
+                    fill="none" stroke="#38bdf8" strokeDasharray="5 4" style={{ cursor: 'grab' }}
+                    onPointerDown={(e) => { e.stopPropagation();
+                      dragRef.current = { id: selected.id, mode: 'rotate', start: toWorld(e), orig: selected }; }} />
+                  <text x={selected.center[0] + span / 7 + span / 90} y={-selected.center[1]}
+                    fontSize={span / 40} fill="#ef4444" stroke="none" fontWeight="bold">X</text>
+                  <text x={selected.center[0] + span / 90} y={-(selected.center[1] + span / 7)}
+                    fontSize={span / 40} fill="#22c55e" stroke="none" fontWeight="bold">Y</text>
+                </g>
                 {selected.shape === 'prism' && selected.profile?.map(([px, py], i) => (
                   <circle key={i} cx={selected.center[0] + px * selected.size[0]}
                     cy={-(selected.center[1] + py * selected.size[1])} r={span / 70}
@@ -876,6 +1228,36 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
                   onChange={(e) => update(selected.id, { color: e.target.value })}
                   className="h-8 w-14 cursor-pointer rounded border" />
               </label>
+              <label className="flex items-center justify-between gap-2 text-xs">
+                {L('Material (per part)', 'الخامة (لكل جزء)')}
+                <input value={selected.material ?? ''} placeholder="e.g. Oak veneer"
+                  onChange={(e) => update(selected.id, { material: e.target.value || undefined })}
+                  className="w-32 rounded border px-1.5 py-1 dark:bg-slate-800" />
+              </label>
+              <div className="rounded-xl border border-violet-300 p-2 dark:border-violet-800">
+                <div className="mb-1 text-xs font-bold">{L('Parametric binding', 'الربط البارامتري')}</div>
+                <div className="flex gap-1">
+                  <select value={selected.formula?.field ?? 'sizeX'} aria-label="formula field"
+                    onChange={(e) => update(selected.id, { formula: {
+                      field: e.target.value as NonNullable<StudioPart['formula']>['field'],
+                      expr: selected.formula?.expr ?? 'Width/2' } })}
+                    className="rounded border px-1 py-1 text-xs dark:bg-slate-800">
+                    {['sizeX', 'sizeY', 'sizeZ', 'centerX', 'centerY', 'centerZ']
+                      .map((f) => <option key={f}>{f}</option>)}
+                  </select>
+                  <input value={selected.formula?.expr ?? ''} placeholder="Width/2"
+                    aria-label="formula expression"
+                    onChange={(e) => update(selected.id, { formula: e.target.value
+                      ? { field: selected.formula?.field ?? 'sizeX', expr: e.target.value }
+                      : undefined })}
+                    className="min-w-0 flex-1 rounded border px-1.5 py-1 text-xs dark:bg-slate-800" />
+                </div>
+                <p className="mt-1 text-[11px] opacity-60">
+                  {L('Evaluated on Apply parameters.', 'يُحسب عند تطبيق البارامترات.')}
+                  {selected.groupId ? ` · ${L('linked instance', 'نسخة مرتبطة')}` : ''}
+                  {selected.nestedKey ? ` · ${L('nested', 'متداخل')}: ${selected.nestedKey}` : ''}
+                </p>
+              </div>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 <button type="button" className={btn} onClick={() => addPart({
                   ...selected, id: uid(), name: `${selected.name} copy`,
