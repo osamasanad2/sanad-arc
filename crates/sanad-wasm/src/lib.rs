@@ -22,14 +22,14 @@ use sanad_core::bim::{
     MaterialId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
-use sanad_core::command::{Command, ValidationResult};
+use sanad_core::command::{Command, CopyToLevelItem, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
 use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff};
-use sanad_core::units::{Length, Quantity};
+use sanad_core::units::{Angle, Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
@@ -183,6 +183,55 @@ enum CommandDto {
         id: Uuid,
         position: Point2,
     },
+    // Additive within contract v1 (SA-032 copy floor + Modify).
+    CopyElementsToLevel {
+        source_level: Uuid,
+        target_level: Uuid,
+        copies: Vec<CopyToLevelDto>,
+    },
+    RotateElements {
+        ids: Vec<Uuid>,
+        pivot: Point2,
+        angle: Quantity<Angle>,
+    },
+    MirrorElements {
+        ids: Vec<Uuid>,
+        axis_point: Point2,
+        axis_angle: Quantity<Angle>,
+    },
+    ArrayElement {
+        source_id: Uuid,
+        new_ids: Vec<Uuid>,
+        rows: u32,
+        columns: u32,
+        row_spacing: Quantity<Length>,
+        column_spacing: Quantity<Length>,
+    },
+    OffsetElement {
+        source_id: Uuid,
+        new_id: Uuid,
+        distance: Quantity<Length>,
+    },
+    TrimExtendElement {
+        id: Uuid,
+        boundary_start: Point2,
+        boundary_end: Point2,
+    },
+    AlignElements {
+        ids: Vec<Uuid>,
+        vertical: bool,
+        reference: Quantity<Length>,
+    },
+    UpdateTypeKind {
+        id: Uuid,
+        kind: TypeKind,
+    },
+}
+
+#[derive(Deserialize)]
+struct CopyToLevelDto {
+    source_id: Uuid,
+    new_id: Uuid,
 }
 
 impl From<CommandDto> for Command {
@@ -332,6 +381,81 @@ impl From<CommandDto> for Command {
             CommandDto::UpdateRoomTag { id, position } => Command::UpdateRoomTag {
                 id: RoomTagId::new(id),
                 position,
+            },
+            CommandDto::CopyElementsToLevel {
+                source_level,
+                target_level,
+                copies,
+            } => Command::CopyElementsToLevel {
+                source_level: LevelId::new(source_level),
+                target_level: LevelId::new(target_level),
+                copies: copies
+                    .into_iter()
+                    .map(|c| CopyToLevelItem {
+                        source_id: ElementId::new(c.source_id),
+                        new_id: ElementId::new(c.new_id),
+                    })
+                    .collect(),
+            },
+            CommandDto::RotateElements { ids, pivot, angle } => Command::RotateElements {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                pivot,
+                angle,
+            },
+            CommandDto::MirrorElements {
+                ids,
+                axis_point,
+                axis_angle,
+            } => Command::MirrorElements {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                axis_point,
+                axis_angle,
+            },
+            CommandDto::ArrayElement {
+                source_id,
+                new_ids,
+                rows,
+                columns,
+                row_spacing,
+                column_spacing,
+            } => Command::ArrayElement {
+                source_id: ElementId::new(source_id),
+                new_ids: new_ids.into_iter().map(ElementId::new).collect(),
+                rows,
+                columns,
+                row_spacing,
+                column_spacing,
+            },
+            CommandDto::OffsetElement {
+                source_id,
+                new_id,
+                distance,
+            } => Command::OffsetElement {
+                source_id: ElementId::new(source_id),
+                new_id: ElementId::new(new_id),
+                distance,
+            },
+            CommandDto::TrimExtendElement {
+                id,
+                boundary_start,
+                boundary_end,
+            } => Command::TrimExtendElement {
+                id: ElementId::new(id),
+                boundary_start,
+                boundary_end,
+            },
+            CommandDto::AlignElements {
+                ids,
+                vertical,
+                reference,
+            } => Command::AlignElements {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                vertical,
+                reference,
+            },
+            CommandDto::UpdateTypeKind { id, kind } => Command::UpdateTypeKind {
+                id: TypeId::new(id),
+                kind,
             },
         }
     }

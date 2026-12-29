@@ -348,6 +348,20 @@ impl Project {
         self.types.push(element_type);
     }
 
+    pub(crate) fn replace_type_kind(
+        &mut self,
+        id: crate::bim::TypeId,
+        kind: crate::bim::TypeKind,
+    ) -> bool {
+        match self.types.iter_mut().find(|t| t.id == id) {
+            Some(element_type) => {
+                element_type.kind = kind;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Replace one element's BIM kind payload (SA-020 move/edit); returns
     /// false if no such element. Callers validate the candidate first.
     pub(crate) fn replace_element_kind(&mut self, id: ElementId, kind: ElementKind) -> bool {

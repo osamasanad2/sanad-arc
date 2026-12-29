@@ -1,20 +1,30 @@
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::annotation::{AlignedDimension, DimensionId, RefPoint};
 use crate::bim::{
-    ElementKind, ElementType, Grid, GridAxis, Level, Material, MaterialCategory, ParameterValue,
-    Parameters, Point2, TypeId, TypeKind,
+    ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
+    ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
-use crate::units::{Length, Quantity};
+use crate::units::{Angle, Length, Quantity};
 
 /// Outcome of validating a command before any mutation occurs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationResult {
     Ok,
     Invalid(String),
+}
+
+/// One source→new identity pair in a `CopyElementsToLevel` batch
+/// (SA-032). Caller supplies every new UUID (deterministic replay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyToLevelItem {
+    pub source_id: ElementId,
+    pub new_id: ElementId,
 }
 
 /// Typed command boundary shared by UI and AI callers.
@@ -178,6 +188,76 @@ pub enum Command {
     UpdateRoomTag {
         id: RoomTagId,
         position: Point2,
+    },
+    /// Copy a batch of elements from one level to another (SA-032
+    /// copy-floor): typical-floor duplication in ONE command, so
+    /// history/SEVC record it as a single batch. Every source must
+    /// belong to `source_level` (hosted openings via their host wall,
+    /// which must itself be in the batch and is remapped to the copied
+    /// wall). Span tops shift by the level delta: a matching level at
+    /// the shifted elevation becomes the new top, otherwise the height
+    /// is preserved as `unconnected_height`. Names/parameters clone;
+    /// room numbers gain a `-<target level>` suffix (uniqueness).
+    /// Replaying the identical batch is an idempotent no-op.
+    CopyElementsToLevel {
+        source_level: LevelId,
+        target_level: LevelId,
+        copies: Vec<CopyToLevelItem>,
+    },
+    /// Rotate elements about a pivot by `angle` radians (SA-032
+    /// Modify). Hosted openings ride along only when their host wall
+    /// is in the same batch. One command = one history/SEVC batch.
+    RotateElements {
+        ids: Vec<ElementId>,
+        pivot: Point2,
+        angle: Quantity<Angle>,
+    },
+    /// Mirror elements across the axis line through `axis_point` at
+    /// `axis_angle` radians (SA-032 Modify).
+    MirrorElements {
+        ids: Vec<ElementId>,
+        axis_point: Point2,
+        axis_angle: Quantity<Angle>,
+    },
+    /// Rectangular array copy (SA-032 Modify): `rows`×`columns` grid
+    /// at the given spacings; caller supplies one new UUID per copy
+    /// (row-major, origin excluded, so (rows*columns-1) ids).
+    ArrayElement {
+        source_id: ElementId,
+        new_ids: Vec<ElementId>,
+        rows: u32,
+        columns: u32,
+        row_spacing: Quantity<Length>,
+        column_spacing: Quantity<Length>,
+    },
+    /// Offset copy of a linear element (wall/beam/separator/stair/
+    /// ramp) perpendicular by signed `distance` (SA-032 Modify).
+    OffsetElement {
+        source_id: ElementId,
+        new_id: ElementId,
+        distance: Quantity<Length>,
+    },
+    /// Trim/extend a linear element's nearer endpoint to the infinite
+    /// boundary line (SA-032 Modify).
+    TrimExtendElement {
+        id: ElementId,
+        boundary_start: Point2,
+        boundary_end: Point2,
+    },
+    /// Align elements so their anchor coordinate equals `reference`
+    /// on the chosen axis (SA-032 Modify). `vertical` aligns x
+    /// (elements line up in a column), otherwise y.
+    AlignElements {
+        ids: Vec<ElementId>,
+        vertical: bool,
+        reference: Quantity<Length>,
+    },
+    /// Replace a type's family payload (SA-032 wall thickness edge
+    /// grip). Family must stay the same; candidate validation
+    /// re-checks every instance (hosted fit etc.).
+    UpdateTypeKind {
+        id: TypeId,
+        kind: TypeKind,
     },
 }
 
@@ -431,6 +511,606 @@ fn copied_element(
         kind,
         source.parameters().clone(),
     ))
+}
+
+/// Primary level an element belongs to for copy-floor (SA-032):
+/// base/level field, or the host wall's base for hosted openings.
+fn primary_level(project: &Project, element: &Element) -> Option<LevelId> {
+    match element.kind() {
+        ElementKind::Generic => None,
+        ElementKind::Wall { base_level, .. }
+        | ElementKind::Column { base_level, .. }
+        | ElementKind::Stair { base_level, .. }
+        | ElementKind::Ramp { base_level, .. } => Some(*base_level),
+        ElementKind::Floor { level, .. }
+        | ElementKind::Beam { level, .. }
+        | ElementKind::Room { level, .. }
+        | ElementKind::RoomSeparator { level, .. }
+        | ElementKind::Roof { level, .. }
+        | ElementKind::Ceiling { level, .. } => Some(*level),
+        ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => project
+            .elements()
+            .iter()
+            .find(|e| e.id() == *host_wall)
+            .and_then(|host| match host.kind() {
+                ElementKind::Wall { base_level, .. } => Some(*base_level),
+                _ => None,
+            }),
+    }
+}
+
+/// Shift a span top by the source→target level delta (SA-032): a level
+/// at the shifted elevation becomes the new top; otherwise preserve
+/// the height as unconnected. Unconnected spans keep their height.
+fn remap_span(
+    project: &Project,
+    source: &Level,
+    target: &Level,
+    top_level: Option<LevelId>,
+    unconnected_height: Option<Quantity<Length>>,
+) -> (Option<LevelId>, Option<Quantity<Length>>) {
+    let Some(top_id) = top_level else {
+        return (None, unconnected_height);
+    };
+    let Some(top) = project.level(top_id) else {
+        return (top_level, unconnected_height);
+    };
+    let height = top.elevation.value() - source.elevation.value();
+    let desired = target.elevation.value() + height;
+    match project
+        .levels()
+        .iter()
+        .find(|l| (l.elevation.value() - desired).abs() < 1e-9)
+    {
+        Some(level) => (Some(level.id), None),
+        None => (None, Quantity::try_new(height).ok().or(unconnected_height)),
+    }
+}
+
+/// Build every element a `CopyElementsToLevel` batch would add, or the
+/// first rejection reason. Pure: validation and apply share this.
+fn copied_to_level(
+    project: &Project,
+    source_level: LevelId,
+    target_level: LevelId,
+    copies: &[CopyToLevelItem],
+) -> Result<Vec<Element>, String> {
+    if !project.is_initialized() {
+        return Err("project.not_initialized: project not initialized".into());
+    }
+    if copies.is_empty() {
+        return Err("copy_floor.empty: no elements to copy".into());
+    }
+    if source_level == target_level {
+        return Err("copy_floor.same_level: target level is the source level".into());
+    }
+    let source = project
+        .level(source_level)
+        .ok_or_else(|| "level.not_found: source level not found".to_string())?
+        .clone();
+    let target = project
+        .level(target_level)
+        .ok_or_else(|| "level.not_found: target level not found".to_string())?
+        .clone();
+    let mut seen_sources = HashSet::new();
+    let mut seen_new = HashSet::new();
+    let mut remap: HashMap<ElementId, ElementId> = HashMap::new();
+    for item in copies {
+        if item.new_id.is_nil() {
+            return Err("id.nil: copy id must not be nil".into());
+        }
+        if !seen_sources.insert(item.source_id) {
+            return Err(
+                "copy_floor.duplicate_source: an element appears twice in the batch".into(),
+            );
+        }
+        if !seen_new.insert(item.new_id) {
+            return Err("copy_floor.duplicate_new_id: a new id appears twice in the batch".into());
+        }
+        remap.insert(item.source_id, item.new_id);
+    }
+    let mut out = Vec::with_capacity(copies.len());
+    for item in copies {
+        let element = project
+            .elements()
+            .iter()
+            .find(|e| e.id() == item.source_id)
+            .ok_or_else(|| "element.not_found: element not found".to_string())?;
+        if matches!(element.kind(), ElementKind::Generic) {
+            return Err(
+                "element.generic_not_editable: generic elements have no level to copy from".into(),
+            );
+        }
+        if primary_level(project, element) != Some(source_level) {
+            return Err(format!(
+                "copy_floor.wrong_level: element '{}' does not belong to the source level",
+                element.name()
+            ));
+        }
+        let span = |top: Option<LevelId>, height: Option<Quantity<Length>>| {
+            remap_span(project, &source, &target, top, height)
+        };
+        let kind = match element.kind() {
+            ElementKind::Generic => unreachable!("rejected above"),
+            ElementKind::Wall {
+                type_id,
+                start,
+                end,
+                top_level,
+                unconnected_height,
+                ..
+            } => {
+                let (top_level, unconnected_height) = span(*top_level, *unconnected_height);
+                ElementKind::Wall {
+                    type_id: *type_id,
+                    start: *start,
+                    end: *end,
+                    base_level: target_level,
+                    top_level,
+                    unconnected_height,
+                }
+            }
+            ElementKind::Floor {
+                type_id, boundary, ..
+            } => ElementKind::Floor {
+                type_id: *type_id,
+                level: target_level,
+                boundary: boundary.clone(),
+            },
+            ElementKind::Column {
+                type_id,
+                top_level,
+                unconnected_height,
+                position,
+                rotation,
+                ..
+            } => {
+                let (top_level, unconnected_height) = span(*top_level, *unconnected_height);
+                ElementKind::Column {
+                    type_id: *type_id,
+                    base_level: target_level,
+                    top_level,
+                    unconnected_height,
+                    position: *position,
+                    rotation: *rotation,
+                }
+            }
+            ElementKind::Beam {
+                type_id,
+                start,
+                end,
+                elevation_offset,
+                ..
+            } => ElementKind::Beam {
+                type_id: *type_id,
+                level: target_level,
+                start: *start,
+                end: *end,
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Door {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            }
+            | ElementKind::Window {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            } => {
+                let host = remap.get(host_wall).copied().ok_or_else(|| {
+                    "copy_floor.host_not_in_batch: a hosted door/window needs its host wall in the same copy batch".to_string()
+                })?;
+                if matches!(element.kind(), ElementKind::Door { .. }) {
+                    ElementKind::Door {
+                        type_id: *type_id,
+                        host_wall: host,
+                        offset_along_wall: *offset_along_wall,
+                    }
+                } else {
+                    ElementKind::Window {
+                        type_id: *type_id,
+                        host_wall: host,
+                        offset_along_wall: *offset_along_wall,
+                    }
+                }
+            }
+            ElementKind::Room {
+                location,
+                upper_limit,
+                limit_offset,
+                boundary_location,
+                ..
+            } => {
+                // Preserve ceiling height above the room level.
+                let (upper_limit, limit_offset) = match upper_limit.and_then(|id| project.level(id))
+                {
+                    Some(upper) => {
+                        let height = upper.elevation.value() + limit_offset.value()
+                            - source.elevation.value();
+                        let desired = target.elevation.value() + height;
+                        match project
+                            .levels()
+                            .iter()
+                            .find(|l| (l.elevation.value() - desired).abs() < 1e-9)
+                        {
+                            Some(level) => (Some(level.id), Quantity::try_new(0.0).unwrap()),
+                            None => (None, Quantity::try_new(height).unwrap_or(*limit_offset)),
+                        }
+                    }
+                    None => (None, *limit_offset),
+                };
+                ElementKind::Room {
+                    level: target_level,
+                    location: *location,
+                    upper_limit,
+                    limit_offset,
+                    boundary_location: *boundary_location,
+                }
+            }
+            ElementKind::RoomSeparator { start, end, .. } => ElementKind::RoomSeparator {
+                level: target_level,
+                start: *start,
+                end: *end,
+            },
+            ElementKind::Stair {
+                type_id,
+                start,
+                end,
+                top_level,
+                unconnected_height,
+                ..
+            } => {
+                let (top_level, unconnected_height) = span(*top_level, *unconnected_height);
+                ElementKind::Stair {
+                    type_id: *type_id,
+                    start: *start,
+                    end: *end,
+                    base_level: target_level,
+                    top_level,
+                    unconnected_height,
+                }
+            }
+            ElementKind::Roof {
+                type_id,
+                boundary,
+                shape,
+                pitch,
+                elevation_offset,
+                ..
+            } => ElementKind::Roof {
+                type_id: *type_id,
+                level: target_level,
+                boundary: boundary.clone(),
+                shape: *shape,
+                pitch: *pitch,
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Ramp {
+                type_id,
+                start,
+                end,
+                top_level,
+                unconnected_height,
+                ..
+            } => {
+                let (top_level, unconnected_height) = span(*top_level, *unconnected_height);
+                ElementKind::Ramp {
+                    type_id: *type_id,
+                    start: *start,
+                    end: *end,
+                    base_level: target_level,
+                    top_level,
+                    unconnected_height,
+                }
+            }
+            ElementKind::Ceiling {
+                type_id,
+                boundary,
+                elevation_offset,
+                ..
+            } => ElementKind::Ceiling {
+                type_id: *type_id,
+                level: target_level,
+                boundary: boundary.clone(),
+                elevation_offset: *elevation_offset,
+            },
+        };
+        let mut parameters = element.parameters().clone();
+        if matches!(element.kind(), ElementKind::Room { .. }) {
+            if let Some(ParameterValue::Text(number)) = parameters.get("number").cloned() {
+                if !number.trim().is_empty() {
+                    parameters.insert(
+                        "number".to_string(),
+                        ParameterValue::Text(format!("{}-{}", number.trim(), target.name)),
+                    );
+                }
+            }
+        }
+        out.push(Element::with_kind(
+            item.new_id,
+            element.name().to_string(),
+            kind,
+            parameters,
+        ));
+    }
+    Ok(out)
+}
+
+/// Transform a kind's plan geometry by a point function; column
+/// rotation maps through `rotation_fn`. Hosted openings are returned
+/// unchanged (they ride their host wall when it transforms too).
+fn transform_kind(
+    kind: &ElementKind,
+    point: &dyn Fn(Point2) -> Result<Point2, String>,
+    rotation: &dyn Fn(f64) -> f64,
+) -> Result<ElementKind, String> {
+    let pts = |boundary: &[Point2]| {
+        boundary
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(match kind {
+        ElementKind::Generic => ElementKind::Generic,
+        ElementKind::Wall {
+            type_id,
+            start,
+            end,
+            base_level,
+            top_level,
+            unconnected_height,
+        } => ElementKind::Wall {
+            type_id: *type_id,
+            start: point(*start)?,
+            end: point(*end)?,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+        },
+        ElementKind::Floor {
+            type_id,
+            level,
+            boundary,
+        } => ElementKind::Floor {
+            type_id: *type_id,
+            level: *level,
+            boundary: pts(boundary)?,
+        },
+        ElementKind::Column {
+            type_id,
+            base_level,
+            top_level,
+            unconnected_height,
+            position,
+            rotation: rot,
+        } => ElementKind::Column {
+            type_id: *type_id,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+            position: point(*position)?,
+            rotation: Quantity::try_new(rotation(rot.value()))
+                .map_err(|e| format!("transform.rotation_invalid: {e}"))?,
+        },
+        ElementKind::Beam {
+            type_id,
+            level,
+            start,
+            end,
+            elevation_offset,
+        } => ElementKind::Beam {
+            type_id: *type_id,
+            level: *level,
+            start: point(*start)?,
+            end: point(*end)?,
+            elevation_offset: *elevation_offset,
+        },
+        ElementKind::Door { .. } | ElementKind::Window { .. } => kind.clone(),
+        ElementKind::Room {
+            level,
+            location,
+            upper_limit,
+            limit_offset,
+            boundary_location,
+        } => ElementKind::Room {
+            level: *level,
+            location: point(*location)?,
+            upper_limit: *upper_limit,
+            limit_offset: *limit_offset,
+            boundary_location: *boundary_location,
+        },
+        ElementKind::RoomSeparator { level, start, end } => ElementKind::RoomSeparator {
+            level: *level,
+            start: point(*start)?,
+            end: point(*end)?,
+        },
+        ElementKind::Stair {
+            type_id,
+            start,
+            end,
+            base_level,
+            top_level,
+            unconnected_height,
+        } => ElementKind::Stair {
+            type_id: *type_id,
+            start: point(*start)?,
+            end: point(*end)?,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+        },
+        ElementKind::Roof {
+            type_id,
+            level,
+            boundary,
+            shape,
+            pitch,
+            elevation_offset,
+        } => ElementKind::Roof {
+            type_id: *type_id,
+            level: *level,
+            boundary: pts(boundary)?,
+            shape: *shape,
+            pitch: *pitch,
+            elevation_offset: *elevation_offset,
+        },
+        ElementKind::Ramp {
+            type_id,
+            start,
+            end,
+            base_level,
+            top_level,
+            unconnected_height,
+        } => ElementKind::Ramp {
+            type_id: *type_id,
+            start: point(*start)?,
+            end: point(*end)?,
+            base_level: *base_level,
+            top_level: *top_level,
+            unconnected_height: *unconnected_height,
+        },
+        ElementKind::Ceiling {
+            type_id,
+            level,
+            boundary,
+            elevation_offset,
+        } => ElementKind::Ceiling {
+            type_id: *type_id,
+            level: *level,
+            boundary: pts(boundary)?,
+            elevation_offset: *elevation_offset,
+        },
+    })
+}
+
+fn make_point(x: f64, y: f64) -> Result<Point2, String> {
+    Ok(Point2 {
+        x: Quantity::try_new(x).map_err(|e| format!("transform.point_invalid: {e}"))?,
+        y: Quantity::try_new(y).map_err(|e| format!("transform.point_invalid: {e}"))?,
+    })
+}
+
+/// Build (id, new kind) pairs for a batch transform, rejecting empty/
+/// duplicate/unknown/generic ids and hosted openings whose host wall
+/// is not in the batch.
+fn transformed_kinds(
+    project: &Project,
+    ids: &[ElementId],
+    point: &dyn Fn(Point2) -> Result<Point2, String>,
+    rotation: &dyn Fn(f64) -> f64,
+) -> Result<Vec<(ElementId, ElementKind)>, String> {
+    if !project.is_initialized() {
+        return Err("project.not_initialized: project not initialized".into());
+    }
+    if ids.is_empty() {
+        return Err("transform.empty: no elements selected".into());
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(*id) {
+            return Err("transform.duplicate_id: an element appears twice".into());
+        }
+        let element = project
+            .elements()
+            .iter()
+            .find(|e| e.id() == *id)
+            .ok_or_else(|| "element.not_found: element not found".to_string())?;
+        if matches!(element.kind(), ElementKind::Generic) {
+            return Err("element.generic_not_editable: generic elements have no geometry".into());
+        }
+        if let Some(host) = element.kind().host_wall() {
+            if !ids.contains(&host) {
+                return Err("transform.host_required: include the host wall when transforming a hosted door/window".into());
+            }
+        }
+        out.push((*id, transform_kind(element.kind(), point, rotation)?));
+    }
+    Ok(out)
+}
+
+fn validate_transform(
+    project: &Project,
+    built: Result<Vec<(ElementId, ElementKind)>, String>,
+) -> ValidationResult {
+    match built {
+        Err(message) => invalid(message),
+        Ok(pairs) => validate_candidate(project, |c| {
+            for (id, kind) in pairs {
+                c.replace_element_kind(id, kind);
+            }
+        }),
+    }
+}
+
+/// Anchor point used by Align (start/position/location/centroid).
+fn anchor_of(kind: &ElementKind) -> Option<Point2> {
+    let centroid = |boundary: &[Point2]| {
+        let n = boundary.len() as f64;
+        make_point(
+            boundary.iter().map(|p| p.x.value()).sum::<f64>() / n,
+            boundary.iter().map(|p| p.y.value()).sum::<f64>() / n,
+        )
+        .ok()
+    };
+    match kind {
+        ElementKind::Wall { start, .. }
+        | ElementKind::Beam { start, .. }
+        | ElementKind::RoomSeparator { start, .. }
+        | ElementKind::Stair { start, .. }
+        | ElementKind::Ramp { start, .. } => Some(*start),
+        ElementKind::Column { position, .. } => Some(*position),
+        ElementKind::Room { location, .. } => Some(*location),
+        ElementKind::Floor { boundary, .. }
+        | ElementKind::Roof { boundary, .. }
+        | ElementKind::Ceiling { boundary, .. } => centroid(boundary),
+        _ => None,
+    }
+}
+
+/// Trim/extend: move the endpoint nearer the boundary-line
+/// intersection onto that intersection (SA-032 Modify).
+fn trim_extend_kind(
+    project: &Project,
+    id: ElementId,
+    boundary_start: Point2,
+    boundary_end: Point2,
+) -> Result<ElementKind, String> {
+    let element = editable_element(project, id).map_err(|r| match r {
+        ValidationResult::Invalid(message) => message,
+        ValidationResult::Ok => unreachable!(),
+    })?;
+    let (start, end) = match element.kind() {
+        ElementKind::Wall { start, end, .. }
+        | ElementKind::Beam { start, end, .. }
+        | ElementKind::RoomSeparator { start, end, .. }
+        | ElementKind::Stair { start, end, .. }
+        | ElementKind::Ramp { start, end, .. } => (*start, *end),
+        _ => return Err("trim.unsupported: trim/extend supports linear elements only".into()),
+    };
+    let (x1, y1) = (start.x.value(), start.y.value());
+    let (x2, y2) = (end.x.value(), end.y.value());
+    let (x3, y3) = (boundary_start.x.value(), boundary_start.y.value());
+    let (x4, y4) = (boundary_end.x.value(), boundary_end.y.value());
+    let denominator = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+    if denominator.abs() < 1e-12 {
+        return Err("trim.parallel: element is parallel to the boundary".into());
+    }
+    let t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denominator;
+    let intersection = make_point(x1 + t * (x2 - x1), y1 + t * (y2 - y1))?;
+    let move_start = intersection.distance_to(&start) <= intersection.distance_to(&end);
+    transform_kind(
+        element.kind(),
+        &|p: Point2| {
+            if (move_start && p == start) || (!move_start && p == end) {
+                Ok(intersection)
+            } else {
+                Ok(p)
+            }
+        },
+        &|r| r,
+    )
 }
 
 impl Command {
@@ -898,6 +1578,278 @@ impl Command {
                     c.replace_room_tag(tag);
                 })
             }
+            Command::CopyElementsToLevel {
+                source_level,
+                target_level,
+                copies,
+            } => {
+                let built = match copied_to_level(project, *source_level, *target_level, copies) {
+                    Ok(built) => built,
+                    Err(message) => return invalid(message),
+                };
+                // Idempotent replay: every new id already present as
+                // exactly this copy. Partial presence is a duplicate.
+                let present = built
+                    .iter()
+                    .filter(|copy| project.elements().iter().any(|e| e.id() == copy.id()))
+                    .count();
+                if present == built.len() {
+                    let identical = built
+                        .iter()
+                        .all(|copy| project.elements().iter().any(|e| e == copy));
+                    return if identical {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: copy ids already exist with different data".into())
+                    };
+                }
+                if present > 0 {
+                    return invalid(
+                        "id.duplicate: some copy ids already exist; batch not applied".into(),
+                    );
+                }
+                validate_candidate(project, |c| {
+                    for copy in built {
+                        c.add_element(copy);
+                    }
+                })
+            }
+            Command::RotateElements { ids, pivot, angle } => {
+                if !angle.is_finite() || !pivot.x.is_finite() || !pivot.y.is_finite() {
+                    return invalid("transform.invalid: pivot and angle must be finite".into());
+                }
+                let (sin, cos) = angle.value().sin_cos();
+                let (px, py) = (pivot.x.value(), pivot.y.value());
+                validate_transform(
+                    project,
+                    transformed_kinds(
+                        project,
+                        ids,
+                        &|p: Point2| {
+                            let (dx, dy) = (p.x.value() - px, p.y.value() - py);
+                            make_point(px + dx * cos - dy * sin, py + dx * sin + dy * cos)
+                        },
+                        &|r| r + angle.value(),
+                    ),
+                )
+            }
+            Command::MirrorElements {
+                ids,
+                axis_point,
+                axis_angle,
+            } => {
+                if !axis_angle.is_finite() || !axis_point.x.is_finite() || !axis_point.y.is_finite()
+                {
+                    return invalid("transform.invalid: axis must be finite".into());
+                }
+                let (ux, uy) = (axis_angle.value().cos(), axis_angle.value().sin());
+                let (ax, ay) = (axis_point.x.value(), axis_point.y.value());
+                validate_transform(
+                    project,
+                    transformed_kinds(
+                        project,
+                        ids,
+                        &|p: Point2| {
+                            let (dx, dy) = (p.x.value() - ax, p.y.value() - ay);
+                            let along = dx * ux + dy * uy;
+                            make_point(ax + 2.0 * along * ux - dx, ay + 2.0 * along * uy - dy)
+                        },
+                        &|r| 2.0 * axis_angle.value() - r,
+                    ),
+                )
+            }
+            Command::ArrayElement {
+                source_id,
+                new_ids,
+                rows,
+                columns,
+                row_spacing,
+                column_spacing,
+            } => {
+                let source = match editable_element(project, *source_id) {
+                    Ok(element) => element.clone(),
+                    Err(result) => return result,
+                };
+                if *rows == 0 || *columns == 0 || (*rows == 1 && *columns == 1) {
+                    return invalid(
+                        "array.invalid: rows/columns must make at least one copy".into(),
+                    );
+                }
+                if !row_spacing.is_finite() || !column_spacing.is_finite() {
+                    return invalid("array.invalid: spacing must be finite".into());
+                }
+                let expected = (*rows as usize) * (*columns as usize) - 1;
+                if new_ids.len() != expected {
+                    return invalid(format!(
+                        "array.id_count: expected {expected} new ids, got {}",
+                        new_ids.len()
+                    ));
+                }
+                let mut seen = HashSet::new();
+                let mut built = Vec::with_capacity(expected);
+                let mut index = 0;
+                for row in 0..*rows {
+                    for column in 0..*columns {
+                        if row == 0 && column == 0 {
+                            continue;
+                        }
+                        let new_id = new_ids[index];
+                        index += 1;
+                        if new_id.is_nil() || !seen.insert(new_id) {
+                            return invalid(
+                                "id.duplicate: array ids must be unique and non-nil".into(),
+                            );
+                        }
+                        if project.elements().iter().any(|e| e.id() == new_id) {
+                            return invalid("id.duplicate: an array id already exists".into());
+                        }
+                        let offset = match make_point(
+                            column as f64 * column_spacing.value(),
+                            row as f64 * row_spacing.value(),
+                        ) {
+                            Ok(offset) => offset,
+                            Err(message) => return invalid(message),
+                        };
+                        match copied_element(project, &source, new_id, offset) {
+                            Ok(copy) => built.push(copy),
+                            Err(message) => return invalid(message),
+                        }
+                    }
+                }
+                validate_candidate(project, |c| {
+                    for copy in built {
+                        c.add_element(copy);
+                    }
+                })
+            }
+            Command::OffsetElement {
+                source_id,
+                new_id,
+                distance,
+            } => {
+                let source = match editable_element(project, *source_id) {
+                    Ok(element) => element.clone(),
+                    Err(result) => return result,
+                };
+                if new_id.is_nil() || !distance.is_finite() || distance.value() == 0.0 {
+                    return invalid("offset.invalid: distance must be finite and non-zero".into());
+                }
+                let (start, end) = match source.kind() {
+                    ElementKind::Wall { start, end, .. }
+                    | ElementKind::Beam { start, end, .. }
+                    | ElementKind::RoomSeparator { start, end, .. }
+                    | ElementKind::Stair { start, end, .. }
+                    | ElementKind::Ramp { start, end, .. } => (*start, *end),
+                    _ => {
+                        return invalid(
+                            "offset.unsupported: offset copy supports linear elements only".into(),
+                        )
+                    }
+                };
+                let length = start.distance_to(&end);
+                if length <= 0.0 {
+                    return invalid("offset.invalid: element has no length".into());
+                }
+                let offset = match make_point(
+                    -(end.y.value() - start.y.value()) / length * distance.value(),
+                    (end.x.value() - start.x.value()) / length * distance.value(),
+                ) {
+                    Ok(offset) => offset,
+                    Err(message) => return invalid(message),
+                };
+                let copy = match copied_element(project, &source, *new_id, offset) {
+                    Ok(copy) => copy,
+                    Err(message) => return invalid(message),
+                };
+                if let Some(existing) = project.elements().iter().find(|e| e.id() == *new_id) {
+                    return if *existing == copy {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: offset id already exists with different data".into())
+                    };
+                }
+                validate_candidate(project, |c| c.add_element(copy))
+            }
+            Command::TrimExtendElement {
+                id,
+                boundary_start,
+                boundary_end,
+            } => match trim_extend_kind(project, *id, *boundary_start, *boundary_end) {
+                Err(message) => invalid(message),
+                Ok(kind) => {
+                    let id = *id;
+                    validate_candidate(project, |c| {
+                        c.replace_element_kind(id, kind);
+                    })
+                }
+            },
+            Command::AlignElements {
+                ids,
+                vertical,
+                reference,
+            } => {
+                if !reference.is_finite() {
+                    return invalid("transform.invalid: reference must be finite".into());
+                }
+                // Per-element translation: build kinds directly.
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if ids.is_empty() {
+                    return invalid("transform.empty: no elements selected".into());
+                }
+                let mut pairs = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let element = match editable_element(project, *id) {
+                        Ok(element) => element,
+                        Err(result) => return result,
+                    };
+                    if let Some(host) = element.kind().host_wall() {
+                        if !ids.contains(&host) {
+                            return invalid("transform.host_required: include the host wall when aligning a hosted door/window".into());
+                        }
+                        pairs.push((*id, element.kind().clone()));
+                        continue;
+                    }
+                    let Some(anchor) = anchor_of(element.kind()) else {
+                        return invalid("align.unsupported: element has no anchor".into());
+                    };
+                    let delta = if *vertical {
+                        (reference.value() - anchor.x.value(), 0.0)
+                    } else {
+                        (0.0, reference.value() - anchor.y.value())
+                    };
+                    match transform_kind(
+                        element.kind(),
+                        &|p: Point2| make_point(p.x.value() + delta.0, p.y.value() + delta.1),
+                        &|r| r,
+                    ) {
+                        Ok(kind) => pairs.push((*id, kind)),
+                        Err(message) => return invalid(message),
+                    }
+                }
+                validate_candidate(project, |c| {
+                    for (id, kind) in pairs {
+                        c.replace_element_kind(id, kind);
+                    }
+                })
+            }
+            Command::UpdateTypeKind { id, kind } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let Some(existing) = project.types().iter().find(|t| t.id == *id) else {
+                    return invalid("type.not_found: type not found".into());
+                };
+                if existing.kind.family() != kind.family() {
+                    return invalid("type.family_mismatch: a type cannot change family".into());
+                }
+                let kind = kind.clone();
+                let id = *id;
+                validate_candidate(project, |c| {
+                    c.replace_type_kind(id, kind);
+                })
+            }
         }
     }
 }
@@ -1149,6 +2101,178 @@ impl CommandBus {
                     });
                     debug_assert!(applied);
                 }
+                ValidationResult::Ok
+            }
+            Command::CopyElementsToLevel {
+                source_level,
+                target_level,
+                copies,
+            } => {
+                // Idempotent replay adds nothing (validation checked).
+                if copies
+                    .iter()
+                    .all(|item| project.elements().iter().any(|e| e.id() == item.new_id))
+                {
+                    return ValidationResult::Ok;
+                }
+                let built = copied_to_level(project, *source_level, *target_level, copies)
+                    .expect("validation guaranteed the batch builds");
+                for copy in built {
+                    project.add_element(copy);
+                }
+                ValidationResult::Ok
+            }
+            Command::RotateElements { ids, pivot, angle } => {
+                let (sin, cos) = angle.value().sin_cos();
+                let (px, py) = (pivot.x.value(), pivot.y.value());
+                let pairs = transformed_kinds(
+                    project,
+                    ids,
+                    &|p: Point2| {
+                        let (dx, dy) = (p.x.value() - px, p.y.value() - py);
+                        make_point(px + dx * cos - dy * sin, py + dx * sin + dy * cos)
+                    },
+                    &|r| r + angle.value(),
+                )
+                .expect("validation guaranteed the transform builds");
+                for (id, kind) in pairs {
+                    project.replace_element_kind(id, kind);
+                }
+                ValidationResult::Ok
+            }
+            Command::MirrorElements {
+                ids,
+                axis_point,
+                axis_angle,
+            } => {
+                let (ux, uy) = (axis_angle.value().cos(), axis_angle.value().sin());
+                let (ax, ay) = (axis_point.x.value(), axis_point.y.value());
+                let pairs = transformed_kinds(
+                    project,
+                    ids,
+                    &|p: Point2| {
+                        let (dx, dy) = (p.x.value() - ax, p.y.value() - ay);
+                        let along = dx * ux + dy * uy;
+                        make_point(ax + 2.0 * along * ux - dx, ay + 2.0 * along * uy - dy)
+                    },
+                    &|r| 2.0 * axis_angle.value() - r,
+                )
+                .expect("validation guaranteed the transform builds");
+                for (id, kind) in pairs {
+                    project.replace_element_kind(id, kind);
+                }
+                ValidationResult::Ok
+            }
+            Command::ArrayElement {
+                source_id,
+                new_ids,
+                rows,
+                columns,
+                row_spacing,
+                column_spacing,
+            } => {
+                let source = project
+                    .elements()
+                    .iter()
+                    .find(|e| e.id() == *source_id)
+                    .expect("validation guaranteed the source exists")
+                    .clone();
+                let mut index = 0;
+                for row in 0..*rows {
+                    for column in 0..*columns {
+                        if row == 0 && column == 0 {
+                            continue;
+                        }
+                        let offset = make_point(
+                            column as f64 * column_spacing.value(),
+                            row as f64 * row_spacing.value(),
+                        )
+                        .expect("validation guaranteed finite offsets");
+                        let copy = copied_element(project, &source, new_ids[index], offset)
+                            .expect("validation guaranteed the copy builds");
+                        index += 1;
+                        project.add_element(copy);
+                    }
+                }
+                ValidationResult::Ok
+            }
+            Command::OffsetElement {
+                source_id,
+                new_id,
+                distance,
+            } => {
+                if project.elements().iter().any(|e| e.id() == *new_id) {
+                    return ValidationResult::Ok;
+                }
+                let source = project
+                    .elements()
+                    .iter()
+                    .find(|e| e.id() == *source_id)
+                    .expect("validation guaranteed the source exists")
+                    .clone();
+                let (start, end) = match source.kind() {
+                    ElementKind::Wall { start, end, .. }
+                    | ElementKind::Beam { start, end, .. }
+                    | ElementKind::RoomSeparator { start, end, .. }
+                    | ElementKind::Stair { start, end, .. }
+                    | ElementKind::Ramp { start, end, .. } => (*start, *end),
+                    _ => unreachable!("validation guaranteed a linear element"),
+                };
+                let length = start.distance_to(&end);
+                let offset = make_point(
+                    -(end.y.value() - start.y.value()) / length * distance.value(),
+                    (end.x.value() - start.x.value()) / length * distance.value(),
+                )
+                .expect("validation guaranteed a finite offset");
+                let copy = copied_element(project, &source, *new_id, offset)
+                    .expect("validation guaranteed the copy builds");
+                project.add_element(copy);
+                ValidationResult::Ok
+            }
+            Command::TrimExtendElement {
+                id,
+                boundary_start,
+                boundary_end,
+            } => {
+                let kind = trim_extend_kind(project, *id, *boundary_start, *boundary_end)
+                    .expect("validation guaranteed trim builds");
+                project.replace_element_kind(*id, kind);
+                ValidationResult::Ok
+            }
+            Command::AlignElements {
+                ids,
+                vertical,
+                reference,
+            } => {
+                for id in ids {
+                    let element = project
+                        .elements()
+                        .iter()
+                        .find(|e| e.id() == *id)
+                        .expect("validation guaranteed the element exists")
+                        .clone();
+                    if element.kind().host_wall().is_some() {
+                        continue;
+                    }
+                    let anchor =
+                        anchor_of(element.kind()).expect("validation guaranteed an anchor");
+                    let delta = if *vertical {
+                        (reference.value() - anchor.x.value(), 0.0)
+                    } else {
+                        (0.0, reference.value() - anchor.y.value())
+                    };
+                    let kind = transform_kind(
+                        element.kind(),
+                        &|p: Point2| make_point(p.x.value() + delta.0, p.y.value() + delta.1),
+                        &|r| r,
+                    )
+                    .expect("validation guaranteed the transform builds");
+                    project.replace_element_kind(*id, kind);
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateTypeKind { id, kind } => {
+                project.replace_type_kind(*id, kind.clone());
                 ValidationResult::Ok
             }
         }

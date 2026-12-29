@@ -7,7 +7,7 @@ import { shellStrings } from './shell/i18n-shell';
 import Ribbon from './shell/Ribbon';
 import ProjectBrowser from './shell/ProjectBrowser';
 import PropertiesPalette from './shell/PropertiesPalette';
-import { CommandPalette, Dialogs, type DialogKind } from './shell/dialogs';
+import { CommandPalette, Dialogs, type CopyFloorRequest, type DialogKind } from './shell/dialogs';
 import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
@@ -51,6 +51,7 @@ const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
   se: 'select', pa: 'pan', mv: 'move', co: 'copy', di: 'dimension', gr: 'grid',
   rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling',
+  mi: 'mirror', tr: 'trim',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -187,6 +188,22 @@ export default function App(): JSX.Element {
   const [wallStart, setWallStart] = useState<Point | null>(null);
   const [floorPoints, setFloorPoints] = useState<Point[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // SA-032 multi-selection (AutoCAD window/crossing). selectedId is
+  // the primary (last picked) for Properties; selectedIds is the set.
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectionBox, setSelectionBox] = useState<{
+    startPx: number; startPy: number; px: number; py: number; additive: boolean;
+  } | null>(null);
+  const [mirrorAxis, setMirrorAxis] = useState<Point | null>(null);
+  // SA-032 wall thickness edge-grip drag (preview; core on release).
+  const [gripDrag, setGripDrag] = useState<{
+    wallId: string; typeId: string; thickness: number;
+  } | null>(null);
+  const [trimTarget, setTrimTarget] = useState<string | null>(null);
+  const setSelection = useCallback((ids: string[]) => {
+    setSelectedIds(ids);
+    setSelectedId(ids.length ? ids[ids.length - 1] : null);
+  }, []);
   const [selectedDimensionId, setSelectedDimensionId] = useState<string | null>(null);
   // SA-021 dimension placement: two picked references, then line offset.
   const [dimPicks, setDimPicks] = useState<{ ref: RefPointState; point: Point }[]>([]);
@@ -522,10 +539,18 @@ export default function App(): JSX.Element {
       setSelectedDimensionId(null);
       return;
     }
-    if (!selected) return;
-    execute({ type: 'DeleteElement', id: selected.id });
-    setSelectedId(null);
-  }, [selected, selectedDimensionId, selectedTagId, execute]);
+    const ids = selectedIds.length ? selectedIds : (selected ? [selected.id] : []);
+    if (!ids.length) return;
+    // Hosted openings first so walls are deletable in the same batch.
+    const ordered = [...ids].sort((a, b) => {
+      const ka = state?.elements.find((e) => e.id === a)?.kind.kind;
+      const kb = state?.elements.find((e) => e.id === b)?.kind.kind;
+      const rank = (k?: string) => (k === 'door' || k === 'window' ? 0 : 1);
+      return rank(ka) - rank(kb);
+    });
+    for (const id of ordered) execute({ type: 'DeleteElement', id });
+    setSelection([]);
+  }, [selected, selectedIds, selectedDimensionId, selectedTagId, execute, state, setSelection]);
 
   const closeFloor = useCallback(() => {
     // SA-030: floor/roof/ceiling share the polygon tool; roof sits on
@@ -642,6 +667,104 @@ export default function App(): JSX.Element {
     return res;
   }, [dispatch, execute, createDefaults, state?.initialized]);
 
+
+  // SA-032 primary level of an element (mirrors core copy-floor rule).
+  const primaryLevelOf = useCallback((el: ElementState): string | null => {
+    const k = el.kind;
+    if (k.kind === 'wall' || k.kind === 'column' || k.kind === 'stair' || k.kind === 'ramp')
+      return k.base_level;
+    if (k.kind === 'floor' || k.kind === 'beam' || k.kind === 'room'
+        || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling')
+      return k.level;
+    if (k.kind === 'door' || k.kind === 'window') {
+      const host = state?.elements.find((e) => e.id === k.host_wall);
+      return host?.kind.kind === 'wall' ? host.kind.base_level : null;
+    }
+    return null;
+  }, [state]);
+
+  const copyFloor = useCallback((req: CopyFloorRequest) => {
+    if (!state) return null;
+    const sorted = [...state.levels].sort((a, b) => a.elevation - b.elevation);
+    const targetIdx = sorted.findIndex((l) => l.id === req.targetLevelId);
+    const targets = sorted.slice(targetIdx, targetIdx + 1 + req.repeat)
+      .filter((l) => l.id !== req.sourceLevelId);
+    let sources = state.elements.filter(
+      (el) => el.kind.kind !== 'generic' && primaryLevelOf(el) === req.sourceLevelId);
+    if (req.scope === 'selected') {
+      const wanted = new Set(selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []));
+      // Auto-include host walls of selected hosted openings.
+      for (const el of sources) {
+        if (wanted.has(el.id) && (el.kind.kind === 'door' || el.kind.kind === 'window'))
+          wanted.add(el.kind.host_wall);
+      }
+      sources = sources.filter((el) => wanted.has(el.id));
+    }
+    let last: CoreResponse | null = null;
+    for (const target of targets) {
+      last = execute({
+        type: 'CopyElementsToLevel',
+        source_level: req.sourceLevelId,
+        target_level: target.id,
+        copies: sources.map((el) => ({ source_id: el.id, new_id: crypto.randomUUID() })),
+      });
+      if (last?.status !== 'ok') return last;
+    }
+    if (last?.status === 'ok' && targets.length) openPlan(targets[targets.length - 1].id);
+    return last;
+  }, [state, primaryLevelOf, selectedIds, selectedId, execute, openPlan]);
+
+  const selectionCentroid = useCallback((): Point => {
+    const els = (state?.elements ?? []).filter((el) => selectedIds.includes(el.id));
+    const pts = els.flatMap((el) => anchorPoints(el.kind));
+    if (!pts.length) return { x: 0, y: 0 };
+    return {
+      x: pts.reduce((sum, pt) => sum + pt.x, 0) / pts.length,
+      y: pts.reduce((sum, pt) => sum + pt.y, 0) / pts.length,
+    };
+  }, [state, selectedIds]);
+
+  const rotateSelected = useCallback((angleDeg: number) => execute({
+    type: 'RotateElements',
+    ids: selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []),
+    pivot: selectionCentroid(),
+    angle: (angleDeg * Math.PI) / 180,
+  }), [execute, selectedIds, selectedId, selectionCentroid]);
+
+  const arraySelected = useCallback((
+    rows: number, columns: number, rowSpacing: number, columnSpacing: number,
+  ) => {
+    const sourceId = selectedId ?? selectedIds[0];
+    if (!sourceId) return null;
+    const count = Math.max(0, rows * columns - 1);
+    return execute({
+      type: 'ArrayElement', source_id: sourceId,
+      new_ids: Array.from({ length: count }, () => crypto.randomUUID()),
+      rows, columns, row_spacing: rowSpacing, column_spacing: columnSpacing,
+    });
+  }, [execute, selectedId, selectedIds]);
+
+  const offsetSelected = useCallback((distance: number) => {
+    const sourceId = selectedId ?? selectedIds[0];
+    if (!sourceId) return null;
+    return execute({
+      type: 'OffsetElement', source_id: sourceId,
+      new_id: crypto.randomUUID(), distance,
+    });
+  }, [execute, selectedId, selectedIds]);
+
+  const alignSelected = useCallback((vertical: boolean) => {
+    const ids = selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []);
+    const first = state?.elements.find((el) => el.id === ids[0]);
+    if (!first) { setHint(s.needSelection); return null; }
+    const anchor = anchorPoints(first.kind)[0];
+    if (!anchor) { setHint(s.needSelection); return null; }
+    return execute({
+      type: 'AlignElements', ids, vertical,
+      reference: vertical ? anchor.x : anchor.y,
+    });
+  }, [execute, selectedIds, selectedId, state, s]);
+
   const activateTool = useCallback((next: Tool) => {
     setTool(next);
     setWallStart(null);
@@ -649,8 +772,11 @@ export default function App(): JSX.Element {
     setDimPicks([]);
     setGridStart(null);
     setSepStart(null);
+    setMirrorAxis(null);
+    setTrimTarget(null);
     setDrag(null);
-    if (viewMode === '3d') {
+    // SA-032: door/window tools work in 3D (click a wall face).
+    if (viewMode === '3d' && next !== 'door' && next !== 'window') {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
       else if (defaults?.l0) openPlan(defaults.l0.id);
@@ -669,6 +795,15 @@ export default function App(): JSX.Element {
       const what = action.slice(7);
       if (what === 'defaults') createDefaults();
       else setDialog(what as DialogKind);
+      return;
+    }
+    if (action.startsWith('modify:')) {
+      const what = action.slice(7);
+      if (!selectedIds.length && !selectedId) { setHint(s.needSelection); return; }
+      if (what === 'align') {
+        // Default vertical; horizontal via ModifyBar buttons.
+        alignSelected(true);
+      } else setDialog(what as DialogKind);
       return;
     }
     switch (action) {
@@ -723,7 +858,7 @@ export default function App(): JSX.Element {
     }
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
-    activeLevelId, lang]);
+    activeLevelId, lang, selectedIds, selectedId, s]);
 
   // SA-021 command line: real commands only (tools/actions), honest
   // unknown-command echo; future AI entry point, no fake AI.
@@ -739,6 +874,7 @@ export default function App(): JSX.Element {
       RS: 'roomSeparator', SEPARATOR: 'roomSeparator', TG: 'roomTag', TAG: 'roomTag',
       ST: 'stair', STAIR: 'stair', RF: 'roof', ROOF: 'roof',
       RP: 'ramp', RAMP: 'ramp', CE: 'ceiling', CEILING: 'ceiling',
+      MI: 'mirror', MIRROR: 'mirror', TR: 'trim', TRIM: 'trim', EXTEND: 'trim',
     };
     if (toolCommands[cmd]) {
       if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
@@ -764,6 +900,11 @@ export default function App(): JSX.Element {
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
       case 'AI': setAiMode('ask'); break;
+      case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
+      case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
+      case 'OFF': case 'OFFSET': dispatchAction('modify:offset'); break;
+      case 'AL': case 'ALIGN': dispatchAction('modify:align'); break;
+      case 'CF': case 'COPYFLOOR': if (Boolean(state?.initialized)) setDialog('copyFloor'); else setHint(s.needProject); break;
       case 'HELP': case '?': setHint(t.commandHelp); break;
       case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); setSepStart(null); break;
       default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
@@ -783,7 +924,7 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInputRef.current?.click(); return; }
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
       if (e.key === 'Escape') {
-        setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedDimensionId(null);
+        setWallStart(null); setFloorPoints([]); setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null); setMirrorAxis(null); setTrimTarget(null); setSelectionBox(null);
         setDimPicks([]); setGridStart(null); setSepStart(null); setDrag(null); setSelectedTagId(null);
         setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
       } else if (e.key === 'Enter' && floorPoints.length >= 3) {
@@ -839,6 +980,84 @@ export default function App(): JSX.Element {
       if (!best || proj.d < best.d) best = { wall: w, offset, d: proj.d };
     }
     return best;
+  }
+
+
+  // SA-032 AutoCAD window/crossing selection geometry.
+  function elementSegments(el: ElementState): [Point, Point][] {
+    const k = el.kind;
+    const poly = (pts: Point[]): [Point, Point][] =>
+      pts.map((pt, i) => [pt, pts[(i + 1) % pts.length]]);
+    if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'room_separator'
+        || k.kind === 'stair' || k.kind === 'ramp') return [[k.start, k.end]];
+    if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') return poly(k.boundary);
+    if (k.kind === 'door' || k.kind === 'window') {
+      const host = state?.elements.find((e) => e.id === k.host_wall);
+      if (host?.kind.kind !== 'wall') return [];
+      const a = host.kind.start; const b = host.kind.end;
+      const len = dist(a, b) || 1;
+      const ux = (b.x - a.x) / len; const uy = (b.y - a.y) / len;
+      const type = typeById(k.type_id);
+      const width = type && 'width' in type.kind ? type.kind.width : 0.9;
+      return [[
+        { x: a.x + ux * k.offset_along_wall, y: a.y + uy * k.offset_along_wall },
+        { x: a.x + ux * (k.offset_along_wall + width),
+          y: a.y + uy * (k.offset_along_wall + width) },
+      ]];
+    }
+    if (k.kind === 'room') {
+      const computed = (state?.rooms ?? []).find((r) => r.element_id === el.id);
+      return computed?.boundary ? poly(computed.boundary.outer) : [];
+    }
+    return [];
+  }
+  function elementPoints(el: ElementState): Point[] {
+    const k = el.kind;
+    if (k.kind === 'column') {
+      const type = typeById(k.type_id);
+      const hw = type && 'width' in type.kind ? type.kind.width / 2 : 0.15;
+      const hd = type && 'depth' in type.kind ? type.kind.depth / 2 : 0.15;
+      const { x, y } = k.position;
+      return [{ x: x - hw, y: y - hd }, { x: x + hw, y: y - hd },
+        { x: x + hw, y: y + hd }, { x: x - hw, y: y + hd }];
+    }
+    if (k.kind === 'room' && !elementSegments(el).length) return [k.location];
+    return elementSegments(el).flatMap(([a, b]) => [a, b]);
+  }
+  function boxSelect(a: Point, b: Point, crossing: boolean): string[] {
+    const minX = Math.min(a.x, b.x); const maxX = Math.max(a.x, b.x);
+    const minY = Math.min(a.y, b.y); const maxY = Math.max(a.y, b.y);
+    const inside = (pt: Point) =>
+      pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY;
+    const segHitsRect = (p1: Point, p2: Point): boolean => {
+      if (inside(p1) || inside(p2)) return true;
+      // Segment vs rect edges (orientation test).
+      const orient = (o: Point, u: Point, v: Point) =>
+        (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+      const crosses = (p3: Point, p4: Point) => {
+        const d1 = orient(p3, p4, p1); const d2 = orient(p3, p4, p2);
+        const d3 = orient(p1, p2, p3); const d4 = orient(p1, p2, p4);
+        return ((d1 > 0) !== (d2 > 0)) && ((d3 > 0) !== (d4 > 0));
+      };
+      const corners: Point[] = [{ x: minX, y: minY }, { x: maxX, y: minY },
+        { x: maxX, y: maxY }, { x: minX, y: maxY }];
+      return corners.some((c, i) => crosses(c, corners[(i + 1) % 4]));
+    };
+    return (state?.elements ?? []).filter(elementVisible)
+      .filter((el) => el.kind.kind !== 'generic')
+      .filter((el) => {
+        const pts = elementPoints(el);
+        if (!pts.length) return false;
+        if (!crossing) return pts.every(inside);
+        if (pts.some(inside)) return true;
+        if (elementSegments(el).some(([p1, p2]) => segHitsRect(p1, p2))) return true;
+        // Polygon fully covering the box.
+        const k = el.kind;
+        if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling')
+          return pointInPolygon({ x: minX, y: minY }, k.boundary);
+        return false;
+      })
+      .map((el) => el.id);
   }
 
   function hitTest(p: Point): ElementState | null {
@@ -969,19 +1188,63 @@ export default function App(): JSX.Element {
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
+    if (tool === 'mirror') {
+      const p = snap(raw, e.shiftKey);
+      if (!mirrorAxis) { setMirrorAxis(p); return; }
+      const ids = selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []);
+      if (!ids.length) { setHint(s.needSelection); setMirrorAxis(null); return; }
+      execute({
+        type: 'MirrorElements', ids, axis_point: mirrorAxis,
+        axis_angle: Math.atan2(p.y - mirrorAxis.y, p.x - mirrorAxis.x),
+      });
+      setMirrorAxis(null);
+      return;
+    }
+    if (tool === 'trim') {
+      const hit = hitTest(raw);
+      if (!trimTarget) {
+        if (hit) setTrimTarget(hit.id);
+        return;
+      }
+      if (hit && hit.id !== trimTarget) {
+        const segs = elementSegments(hit);
+        if (segs.length) {
+          execute({
+            type: 'TrimExtendElement', id: trimTarget,
+            boundary_start: segs[0][0], boundary_end: segs[0][1],
+          });
+        }
+      } else {
+        // Clicked empty space: boundary line through click, vertical.
+        execute({
+          type: 'TrimExtendElement', id: trimTarget,
+          boundary_start: { x: raw.x, y: raw.y - 1 },
+          boundary_end: { x: raw.x, y: raw.y + 1 },
+        });
+      }
+      setTrimTarget(null);
+      return;
+    }
     if (tool === 'select' || tool === 'move' || tool === 'copy') {
       const tol = Math.max(0.3, 14 / view.scale);
       const tag = tool === 'select'
         ? (state.room_tags ?? []).find((tg) => dist(raw, tg.position) <= tol) : undefined;
       if (tag) {
-        setSelectedTagId(tag.id); setSelectedId(tag.room_id);
+        setSelectedTagId(tag.id); setSelection([tag.room_id]);
         setSelectedDimensionId(null);
         return;
       }
       setSelectedTagId(null);
       const dim = tool === 'select' ? hitDimension(raw) : null;
       setSelectedDimensionId(dim?.id ?? null);
-      setSelectedId(dim ? null : (hitTest(raw)?.id ?? null));
+      const hitId = dim ? null : (hitTest(raw)?.id ?? null);
+      if (e.shiftKey && hitId) {
+        setSelection(selectedIds.includes(hitId)
+          ? selectedIds.filter((id) => id !== hitId)
+          : [...selectedIds, hitId]);
+      } else {
+        setSelection(hitId ? [hitId] : []);
+      }
       return;
     }
     if (tool === 'room') {
@@ -1144,9 +1407,35 @@ export default function App(): JSX.Element {
     // SA-020: drag editing with select/move/copy tools (left button).
     if (e.button !== 0 || !state?.initialized) return;
     if (tool !== 'select' && tool !== 'move' && tool !== 'copy') return;
+    if (tool === 'select' && !hitTest(toPlan(...(() => { const q = eventPoint(e); return [q.px, q.py] as const; })()))) {
+      const { px, py } = eventPoint(e);
+      setSelectionBox({ startPx: px, startPy: py, px, py, additive: e.shiftKey });
+      return;
+    }
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
+    if (tool === 'select' || tool === 'move') {
+      // SA-032 thickness edge grips on selected walls.
+      const tolGrip = Math.max(0.15, 10 / view.scale);
+      for (const el of state.elements.filter(
+        (e) => e.kind.kind === 'wall' && selectedIds.includes(e.id))) {
+        if (el.kind.kind !== 'wall') continue;
+        const { start, end } = el.kind;
+        const len = dist(start, end) || 1;
+        const nx = -(end.y - start.y) / len;
+        const ny = (end.x - start.x) / len;
+        const mid = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+        const half = wallThickness(el) / 2;
+        for (const sign of [1, -1]) {
+          const grip = { x: mid.x + nx * half * sign, y: mid.y + ny * half * sign };
+          if (dist(raw, grip) <= tolGrip) {
+            setGripDrag({ wallId: el.id, typeId: el.kind.type_id, thickness: wallThickness(el) });
+            return;
+          }
+        }
+      }
+    }
     if (tool !== 'copy') {
       // Endpoint handles first: nearest visible wall/beam endpoint.
       const tol = Math.max(0.15, 10 / view.scale);
@@ -1161,7 +1450,7 @@ export default function App(): JSX.Element {
         }
       }
       if (best) {
-        setSelectedId(best.el.id);
+        setSelection([best.el.id]);
         setDrag({
           mode: 'endpoint', id: best.el.id, endpoint: best.which, startPlan: raw,
           origKind: best.el.kind, previewKind: best.el.kind,
@@ -1174,14 +1463,15 @@ export default function App(): JSX.Element {
       const tol = Math.max(0.3, 14 / view.scale);
       const tag = (state.room_tags ?? []).find((tg) => dist(raw, tg.position) <= tol);
       if (tag) {
-        setSelectedTagId(tag.id); setSelectedId(tag.room_id);
+        setSelectedTagId(tag.id); setSelection([tag.room_id]);
         setTagDrag({ id: tag.id, pos: tag.position, moved: false });
         return;
       }
     }
     const hit = hitTest(raw);
     if (hit && hit.kind.kind !== 'generic') {
-      setSelectedId(hit.id);
+      if (!selectedIds.includes(hit.id)) setSelection([hit.id]);
+      else setSelectedId(hit.id);
       setDrag({
         mode: tool === 'copy' ? 'copy' : 'move', id: hit.id, startPlan: raw,
         origKind: hit.kind, previewKind: hit.kind,
@@ -1196,6 +1486,23 @@ export default function App(): JSX.Element {
       const dy = py - panRef.current.py;
       if (Math.abs(dx) + Math.abs(dy) > 3) panRef.current.moved = true;
       setView({ ...panRef.current.view, ox: panRef.current.view.ox + dx, oy: panRef.current.view.oy + dy });
+      return;
+    }
+    if (gripDrag && state) {
+      const rawGrip = toPlan(px, py);
+      const wall = state.elements.find((e) => e.id === gripDrag.wallId);
+      if (wall?.kind.kind === 'wall') {
+        const proj = segmentProjection(rawGrip, wall.kind.start, wall.kind.end);
+        const thickness = Math.max(0.05, Math.min(1,
+          Math.round(proj.d * 2 * 100) / 100));
+        setGripDrag({ ...gripDrag, thickness });
+      }
+      setCursor(rawGrip);
+      return;
+    }
+    if (selectionBox) {
+      setSelectionBox({ ...selectionBox, px, py });
+      setCursor(toPlan(px, py));
       return;
     }
     const raw = toPlan(px, py);
@@ -1259,6 +1566,36 @@ export default function App(): JSX.Element {
     setCursor(snap(raw, e.shiftKey));
   }
   function onMouseUp(): void {
+    if (gripDrag) {
+      const finished = gripDrag;
+      setGripDrag(null);
+      suppressClickRef.current = true;
+      const type = typeById(finished.typeId);
+      if (type?.kind.family === 'wall') {
+        execute({
+          type: 'UpdateTypeKind', id: finished.typeId,
+          kind: { family: 'wall', thickness: finished.thickness,
+            material_id: type.kind.material_id },
+        });
+      }
+    }
+    if (selectionBox) {
+      const box = selectionBox;
+      setSelectionBox(null);
+      const movedPx = Math.hypot(box.px - box.startPx, box.py - box.startPy);
+      if (movedPx > 4) {
+        suppressClickRef.current = true;
+        // AutoCAD: left→right = window (fully inside), right→left =
+        // crossing (any touch). Screen direction decides.
+        const crossing = box.px < box.startPx;
+        const ids = boxSelect(
+          toPlan(box.startPx, box.startPy), toPlan(box.px, box.py), crossing);
+        setSelection(box.additive
+          ? [...new Set([...selectedIds, ...ids])] : ids);
+        setSelectedDimensionId(null);
+        setSelectedTagId(null);
+      }
+    }
     if (tagDrag) {
       const finished = tagDrag;
       setTagDrag(null);
@@ -1278,7 +1615,7 @@ export default function App(): JSX.Element {
             type: 'CopyElement', source_id: finished.id, new_id: newId,
             offset: finished.offset,
           });
-          if (res?.status === 'ok') setSelectedId(newId);
+          if (res?.status === 'ok') setSelection([newId]);
         } else {
           // Invalid verdict: status bar shows the core message verbatim
           // and rendering falls back to untouched core state (revert).
@@ -1542,6 +1879,44 @@ export default function App(): JSX.Element {
         )}
       </div>
 
+
+      {/* SA-032 Modify strip: full-length bar directly under the
+          ribbon, always visible (owner layout). */}
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-300 bg-slate-100 px-2 py-1"
+        role="toolbar" aria-label={s.modifyBar}>
+        <span className="me-1 shrink-0 text-[12px] font-semibold uppercase tracking-wide text-slate-500">
+          {s.modifyBar}
+        </span>
+        {([
+          ['add', s.tools.add, () => activateTool('wall'), tool === 'wall'],
+          ['select', s.tools.select, () => activateTool('select'), tool === 'select'],
+          ['move', s.tools.move, () => activateTool('move'), tool === 'move'],
+          ['copy', s.tools.copy, () => activateTool('copy'), tool === 'copy'],
+          ['copyFloor', s.tools.copyFloor, () => dispatchAction('create:copyFloor'), dialog === 'copyFloor'],
+          ['rotate', s.tools.rotate, () => dispatchAction('modify:rotate'), dialog === 'rotate'],
+          ['mirror', s.tools.mirror, () => activateTool('mirror'), tool === 'mirror'],
+          ['array', s.tools.array, () => dispatchAction('modify:array'), dialog === 'array'],
+          ['trim', s.tools.trim, () => activateTool('trim'), tool === 'trim'],
+          ['align', s.alignVertical, () => alignSelected(true), false],
+          ['align', s.alignHorizontal, () => alignSelected(false), false],
+          ['offset', s.tools.offset, () => dispatchAction('modify:offset'), dialog === 'offset'],
+          ['delete', s.tools.delete, () => deleteSelected(), false],
+        ] as [string, string, () => void, boolean][]).map(([icon, label, onClick, active], i) => (
+          <button key={`${icon}-${i}`} type="button" disabled={!hasProject}
+            title={label} aria-label={label} aria-pressed={active}
+            onClick={onClick}
+            className={`flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[13px] ${
+              active ? 'bg-sky-600 font-medium text-white'
+                : 'text-slate-700 hover:bg-slate-200'} disabled:cursor-not-allowed disabled:opacity-40`}>
+            <Icon name={icon} size={17} />
+            <span className="max-[1100px]:hidden">{label}</span>
+          </button>
+        ))}
+        <span className="ms-auto shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700" dir="ltr">
+          {s.selectedCount.replace('{n}', String(selectedIds.length))}
+        </span>
+      </div>
+
       {/* Options bar (contextual) */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px] max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
         <span className="font-medium text-slate-800">
@@ -1700,7 +2075,40 @@ export default function App(): JSX.Element {
 
             {hasProject && activeView && viewMode === '3d' && (
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
-                <View3D state={state!} selectedId={selectedId} onSelect={setSelectedId} hint={t.view3dHint}
+                <View3D state={state!} selectedId={selectedId}
+                  onSelect={(id) => setSelection(id ? [id] : [])}
+                  hint={tool === 'door' || tool === 'window' ? t.toolsList[tool].hint : t.view3dHint}
+                  placementTool={tool === 'door' || tool === 'window' ? tool : null}
+                  openingSize={(() => {
+                    const type = (tool === 'door' || tool === 'window') ? chosenType(tool) : undefined;
+                    return type && 'width' in type.kind ? {
+                      width: type.kind.width,
+                      height: 'height' in type.kind ? type.kind.height : 2.1,
+                      sill: type.kind.family === 'window' ? type.kind.sill_height : 0,
+                    } : undefined;
+                  })()}
+                  onPlaceOpening={(wallId, offset) => {
+                    if (tool !== 'door' && tool !== 'window') return;
+                    const type = chosenType(tool);
+                    if (!type) return;
+                    const newId = crypto.randomUUID();
+                    const res = execute({
+                      type: 'AddBimElement', id: newId,
+                      name: tool === 'door' ? 'Door' : 'Window',
+                      kind: { kind: tool, type_id: type.id, host_wall: wallId,
+                        offset_along_wall: offset },
+                    });
+                    if (res?.status === 'ok') setSelection([newId]);
+                  }}
+                  onDragOpening={(openingId, offset) => {
+                    const opening = state?.elements.find((el) => el.id === openingId);
+                    if (!opening || (opening.kind.kind !== 'door'
+                        && opening.kind.kind !== 'window')) return;
+                    execute({
+                      type: 'UpdateElement', id: openingId,
+                      kind: { ...opening.kind, offset_along_wall: offset },
+                    });
+                  }}
                   onOrientation={(azimuth, polar) => setCubeOrientation({ azimuth, polar })}
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings}
@@ -1764,7 +2172,7 @@ export default function App(): JSX.Element {
                     if (!el || !elementVisible(el) || !room.boundary) return null;
                     const ring = (pts: Point[]) => pts.map((pt) => toScreen(pt))
                       .map((pt) => `${pt.x},${pt.y}`).join(' ');
-                    const isSel = el.id === selectedId;
+                    const isSel = selectedIds.includes(el.id);
                     return (
                       <g key={`room-${room.element_id}`}>
                         <polygon points={ring(room.boundary.outer)}
@@ -1780,7 +2188,7 @@ export default function App(): JSX.Element {
                     );
                   })}
                   {renderItems.map(({ el, k, ghost }) => {
-                    const isSel = !ghost && el.id === selectedId;
+                    const isSel = !ghost && selectedIds.includes(el.id);
                     const itemKey = ghost ? `${el.id}-copy-preview` : el.id;
                     if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') {
                       const pts = k.boundary.map((p) => toScreen(p)).map((pt) => `${pt.x},${pt.y}`).join(' ');
@@ -2055,25 +2463,59 @@ export default function App(): JSX.Element {
                       stroke="#7c3aed" strokeWidth={1.4} strokeDasharray="10 4 2 4" />
                   )}
 
-                  {selected && (selected.kind.kind === 'wall' || selected.kind.kind === 'beam'
-                    || selected.kind.kind === 'room_separator') &&
-                    (tool === 'select' || tool === 'move') && (() => {
-                      const k = drag && drag.id === selected.id && drag.mode !== 'copy'
-                        ? drag.previewKind : selected.kind;
-                      if (k.kind !== 'wall' && k.kind !== 'beam'
-                          && k.kind !== 'room_separator') return null;
-                      return (
-                        <g>
-                          {[k.start, k.end].map((pt, i) => {
-                            const c = toScreen(pt);
-                            return (
-                              <circle key={i} cx={c.x} cy={c.y} r={6} fill="#ffffff"
-                                stroke="#2563eb" strokeWidth={2} className="cursor-move" />
-                            );
-                          })}
-                        </g>
-                      );
-                    })()}
+                  {(tool === 'select' || tool === 'move') &&
+                    (state?.elements ?? [])
+                      .filter((el) => selectedIds.includes(el.id)
+                        && (el.kind.kind === 'wall' || el.kind.kind === 'beam'
+                          || el.kind.kind === 'room_separator'))
+                      .map((el) => {
+                        const k = drag && drag.id === el.id && drag.mode !== 'copy'
+                          ? drag.previewKind : el.kind;
+                        if (k.kind !== 'wall' && k.kind !== 'beam'
+                            && k.kind !== 'room_separator') return null;
+                        const a = toScreen(k.start);
+                        const b = toScreen(k.end);
+                        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+                        const len = dist(k.start, k.end);
+                        const angleDeg = Math.atan2(
+                          k.end.y - k.start.y, k.end.x - k.start.x) * 180 / Math.PI;
+                        const thickness = el.kind.kind === 'wall'
+                          ? (gripDrag?.wallId === el.id ? gripDrag.thickness : wallThickness(el))
+                          : null;
+                        const nx = len > 0 ? -(k.end.y - k.start.y) / len : 0;
+                        const ny = len > 0 ? (k.end.x - k.start.x) / len : 0;
+                        const midPlan = { x: (k.start.x + k.end.x) / 2, y: (k.start.y + k.end.y) / 2 };
+                        return (
+                          <g key={`grips-${el.id}`}>
+                            {[a, b].map((c, i) => (
+                              <rect key={i} x={c.x - 6} y={c.y - 6} width={12} height={12}
+                                fill="#ffffff" stroke="#2563eb" strokeWidth={2}
+                                className="cursor-move" />
+                            ))}
+                            <rect x={mid.x - 5} y={mid.y - 5} width={10} height={10}
+                              transform={`rotate(45 ${mid.x} ${mid.y})`}
+                              fill="#2563eb" stroke="#ffffff" strokeWidth={1.5}
+                              className="cursor-move" />
+                            {thickness !== null && [1, -1].map((sign) => {
+                              const grip = toScreen({
+                                x: midPlan.x + nx * (thickness / 2) * sign,
+                                y: midPlan.y + ny * (thickness / 2) * sign,
+                              });
+                              return (
+                                <circle key={sign} cx={grip.x} cy={grip.y} r={6}
+                                  fill="#f59e0b" stroke="#ffffff" strokeWidth={1.5}
+                                  className="cursor-ew-resize" />
+                              );
+                            })}
+                            <text x={mid.x} y={mid.y - 16} textAnchor="middle"
+                              fontSize={12} fontWeight={600} fill="#1d4ed8"
+                              stroke="#ffffff" strokeWidth={3} paintOrder="stroke">
+                              {uLen(len)} · {angleDeg.toFixed(1)}°
+                              {thickness !== null ? ` · t ${uLen(thickness)}` : ''}
+                            </text>
+                          </g>
+                        );
+                      })}
                   {floorPoints.length > 0 && (
                     <g>
                       <polyline
@@ -2101,6 +2543,20 @@ export default function App(): JSX.Element {
                   {cursor && !wallStart && floorPoints.length === 0 && (
                     <circle {...circleProps(toScreen(cursor))} r={3} fill="none" stroke="#2563eb" />
                   )}
+                  {selectionBox && (() => {
+                    const crossing = selectionBox.px < selectionBox.startPx;
+                    return (
+                      <rect
+                        x={Math.min(selectionBox.startPx, selectionBox.px)}
+                        y={Math.min(selectionBox.startPy, selectionBox.py)}
+                        width={Math.abs(selectionBox.px - selectionBox.startPx)}
+                        height={Math.abs(selectionBox.py - selectionBox.startPy)}
+                        fill={crossing ? '#22c55e' : '#3b82f6'} fillOpacity={0.15}
+                        stroke={crossing ? '#16a34a' : '#2563eb'} strokeWidth={1.5}
+                        strokeDasharray={crossing ? '6 4' : undefined}
+                        pointerEvents="none" />
+                    );
+                  })()}
                 </svg>
                 <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-4 rounded bg-white/90 px-3 py-1.5 font-mono text-xs text-slate-600 shadow">
                   <span>{cursor ? `x ${uLen(cursor.x)} · y ${uLen(cursor.y)}` : 'x — · y —'}</span>
@@ -2189,6 +2645,8 @@ export default function App(): JSX.Element {
             ? `${s.tools.tagRoom} · ${selected?.name ?? ''}`
             : selectedDimensionId
             ? `${s.dimensionNode} · ${uLen(state?.dimensions.find((d) => d.id === selectedDimensionId)?.value ?? 0)}`
+            : selectedIds.length > 1
+            ? s.selectedCount.replace('{n}', String(selectedIds.length))
             : selected ? `${selected.name} · ${t.kinds[selected.kind.kind]}` : s.none}
         </span>
         <span className={savedLocally ? 'text-emerald-300' : 'text-amber-300'}>
@@ -2208,7 +2666,10 @@ export default function App(): JSX.Element {
         editLevel={editLevel} editGrid={editGrid} levels={state?.levels ?? []}
         units={units} onUnits={setUnits} theme={theme} onTheme={setTheme}
         render={renderSettings} onRender={setRenderSettings} rtl={rtl}
-        onRenderNow={() => { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }} />
+        onRenderNow={() => { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }}
+        selectedCount={selectedIds.length} activeLevelId={activeLevelId}
+        onCopyFloor={copyFloor} onRotate={rotateSelected}
+        onArray={arraySelected} onOffset={offsetSelected} />
       {aiMode && response && (
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}
           selectedId={selectedId} activeLevelId={activeLevelId}

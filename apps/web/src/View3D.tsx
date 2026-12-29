@@ -139,6 +139,10 @@ export default function View3D({
   projectName,
   projection = 'perspective',
   cameraModeRequest,
+  placementTool = null,
+  openingSize,
+  onPlaceOpening,
+  onDragOpening,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -157,6 +161,11 @@ export default function View3D({
   projection?: 'perspective' | 'orthographic';
   /** SA-031 ribbon Camera group: Orbit / Walk / Fly. */
   cameraModeRequest?: { mode: CameraMode; nonce: number } | null;
+  /** SA-032: place hosted door/window by clicking a wall face in 3D. */
+  placementTool?: 'door' | 'window' | null;
+  openingSize?: { width: number; height: number; sill: number };
+  onPlaceOpening?: (wallId: string, offsetAlongWall: number) => void;
+  onDragOpening?: (openingId: string, offsetAlongWall: number) => void;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -168,6 +177,8 @@ export default function View3D({
   const framedForRef = useRef<string | null>(null);
   const selectRef = useRef(onSelect);
   selectRef.current = onSelect;
+  const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
+  placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
   const orientationRef = useRef(onOrientation);
   orientationRef.current = onOrientation;
   const lastAnglesRef = useRef<{ azimuth: number; polar: number } | null>(null);
@@ -471,12 +482,19 @@ export default function View3D({
     animate();
 
     // Click (not drag) raycast -> selection sync with the 2D/properties UI.
+    // SA-032: door/window placement on wall faces + drag openings
+    // along their host wall, with a translucent ghost preview.
     let downAt: { x: number; y: number } | null = null;
-    const onDown = (e: PointerEvent) => {
-      downAt = { x: e.clientX, y: e.clientY };
-    };
-    const onUp = (e: PointerEvent) => {
-      if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return;
+    const ghost = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color: 0x22c55e, transparent: true, opacity: 0.45, depthWrite: false,
+      }),
+    );
+    ghost.visible = false;
+    ghost.raycast = () => undefined;
+    scene.add(ghost);
+    const rayAt = (e: PointerEvent): THREE.Raycaster => {
       const rect = renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
         ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -484,10 +502,148 @@ export default function View3D({
       );
       const ray = new THREE.Raycaster();
       ray.setFromCamera(ndc, cameraRef.current ?? camera);
-      const hit = ray.intersectObjects(model.children, true)[0];
+      return ray;
+    };
+    const wallOf = (id: string | undefined) => placementRef.current.state.elements
+      .find((el) => el.id === id && el.kind.kind === 'wall');
+    const offsetOnWall = (
+      wall: ElementState, point: THREE.Vector3, width: number,
+    ): number | null => {
+      if (wall.kind.kind !== 'wall') return null;
+      const { start, end } = wall.kind;
+      const len = Math.hypot(end.x - start.x, end.y - start.y);
+      if (len <= 0) return null;
+      const ux = (end.x - start.x) / len;
+      const uy = (end.y - start.y) / len;
+      // World (x, elevation, -y): plan point is (point.x, -point.z).
+      const along = (point.x - start.x) * ux + (-point.z - start.y) * uy;
+      const offset = Math.round((along - width / 2) * 100) / 100;
+      return Math.max(0, Math.min(len - width, offset));
+    };
+    const showGhost = (
+      wall: ElementState, offset: number, width: number, height: number, sill: number,
+    ) => {
+      if (wall.kind.kind !== 'wall') return;
+      const { start, end } = wall.kind;
+      const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+      const ux = (end.x - start.x) / len;
+      const uy = (end.y - start.y) / len;
+      const cx = start.x + ux * (offset + width / 2);
+      const cy = start.y + uy * (offset + width / 2);
+      const baseY = placementRef.current.state.levels
+        .find((l) => l.id === (wall.kind as { base_level: string }).base_level)?.elevation ?? 0;
+      const type = placementRef.current.state.types
+        .find((t) => t.id === (wall.kind as { type_id: string }).type_id);
+      const thickness = type && 'thickness' in type.kind ? type.kind.thickness : 0.2;
+      ghost.scale.set(width, height, thickness + 0.04);
+      ghost.position.set(cx, baseY + sill + height / 2, -cy);
+      ghost.rotation.y = Math.atan2(end.y - start.y, end.x - start.x);
+      ghost.visible = true;
+    };
+    let dragOpening: {
+      id: string; wall: ElementState; width: number; height: number;
+      sill: number; offset: number; moved: boolean;
+    } | null = null;
+    const openingDims = (opening: ElementState) => {
+      if (opening.kind.kind !== 'door' && opening.kind.kind !== 'window') return null;
+      const type = placementRef.current.state.types
+        .find((t) => t.id === (opening.kind as { type_id: string }).type_id);
+      if (!type || !('width' in type.kind)) return null;
+      return {
+        width: type.kind.width,
+        height: 'height' in type.kind ? type.kind.height : 2.1,
+        sill: type.kind.family === 'window' ? type.kind.sill_height : 0,
+      };
+    };
+    const onDown = (e: PointerEvent) => {
+      downAt = { x: e.clientX, y: e.clientY };
+      if (placementRef.current.placementTool) return;
+      const hit = rayAt(e).intersectObjects(model.children, true)[0];
       let node: THREE.Object3D | null = hit?.object ?? null;
       while (node && !node.userData.elementId) node = node.parent;
-      selectRef.current((node?.userData.elementId as string | undefined) ?? null);
+      const id = node?.userData.elementId as string | undefined;
+      const opening = placementRef.current.state.elements.find((el) => el.id === id);
+      if (opening && (opening.kind.kind === 'door' || opening.kind.kind === 'window')) {
+        const wall = wallOf(opening.kind.host_wall);
+        const dims = openingDims(opening);
+        if (wall && dims) {
+          dragOpening = {
+            id: opening.id, wall, ...dims,
+            offset: opening.kind.offset_along_wall, moved: false,
+          };
+          controls.enabled = false;
+        }
+      }
+    };
+    const onMove = (e: PointerEvent) => {
+      const placement = placementRef.current;
+      if (dragOpening) {
+        const wall = dragOpening.wall;
+        if (wall.kind.kind !== 'wall') return;
+        const { start, end } = wall.kind;
+        const len = Math.hypot(end.x - start.x, end.y - start.y) || 1;
+        // Vertical plane containing the wall: normal is horizontal
+        // perpendicular in world space.
+        const normal = new THREE.Vector3(
+          -(end.y - start.y) / len, 0, -(end.x - start.x) / len).normalize();
+        const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+          normal, new THREE.Vector3(start.x, 0, -start.y));
+        const point = new THREE.Vector3();
+        if (rayAt(e).ray.intersectPlane(plane, point)) {
+          const offset = offsetOnWall(wall, point, dragOpening.width);
+          if (offset !== null) {
+            dragOpening.offset = offset;
+            dragOpening.moved = true;
+            showGhost(wall, offset, dragOpening.width, dragOpening.height, dragOpening.sill);
+          }
+        }
+        return;
+      }
+      if (!placement.placementTool || !placement.openingSize) {
+        ghost.visible = false;
+        return;
+      }
+      const hit = rayAt(e).intersectObjects(model.children, true)[0];
+      let node: THREE.Object3D | null = hit?.object ?? null;
+      while (node && !node.userData.elementId) node = node.parent;
+      const wall = wallOf(node?.userData.elementId as string | undefined);
+      if (wall && hit) {
+        const offset = offsetOnWall(wall, hit.point, placement.openingSize.width);
+        if (offset !== null) {
+          showGhost(wall, offset, placement.openingSize.width,
+            placement.openingSize.height, placement.openingSize.sill);
+          return;
+        }
+      }
+      ghost.visible = false;
+    };
+    const onUp = (e: PointerEvent) => {
+      if (dragOpening) {
+        const finished = dragOpening;
+        dragOpening = null;
+        ghost.visible = false;
+        controls.enabled = camRef.current.mode === 'orbit';
+        if (finished.moved) {
+          placementRef.current.onDragOpening?.(finished.id, finished.offset);
+          downAt = null;
+          return;
+        }
+      }
+      if (!downAt || Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y) > 5) return;
+      const hit = rayAt(e).intersectObjects(model.children, true)[0];
+      let node: THREE.Object3D | null = hit?.object ?? null;
+      while (node && !node.userData.elementId) node = node.parent;
+      const id = node?.userData.elementId as string | undefined;
+      const placement = placementRef.current;
+      if (placement.placementTool && placement.openingSize && hit) {
+        const wall = wallOf(id);
+        if (wall) {
+          const offset = offsetOnWall(wall, hit.point, placement.openingSize.width);
+          if (offset !== null) placement.onPlaceOpening?.(wall.id, offset);
+          return;
+        }
+      }
+      selectRef.current(id ?? null);
     };
     let lookAt: { x: number; y: number } | null = null;
     const onLookDown = (e: PointerEvent) => { lookAt = { x: e.clientX, y: e.clientY }; };
@@ -501,6 +657,7 @@ export default function View3D({
     };
     renderer.domElement.addEventListener('pointerdown', onDown);
     renderer.domElement.addEventListener('pointerup', onUp);
+    renderer.domElement.addEventListener('pointermove', onMove);
     renderer.domElement.addEventListener('pointerdown', onLookDown);
     renderer.domElement.addEventListener('pointermove', onLookMove);
 
@@ -509,6 +666,7 @@ export default function View3D({
       observer.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
       renderer.domElement.removeEventListener('pointerup', onUp);
+      renderer.domElement.removeEventListener('pointermove', onMove);
       renderer.domElement.removeEventListener('pointerdown', onLookDown);
       renderer.domElement.removeEventListener('pointermove', onLookMove);
       controls.dispose();
