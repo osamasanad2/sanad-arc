@@ -82,9 +82,11 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
             aria-selected={t.id === p.activeTab}
             onClick={() => p.onTab(t.id)}
             className={`shrink-0 whitespace-nowrap rounded-t px-3 py-1.5 text-[13px] ${
-              t.id === 'file'
+              t.id === 'file' && p.fileMenuOpen
                 ? 'bg-sky-700 font-semibold text-white hover:bg-sky-800'
-                : t.id === p.activeTab
+                : t.id === 'file'
+                  ? 'font-semibold text-sky-800 hover:bg-sky-100'
+                  : t.id === p.activeTab
                   ? 'border border-b-0 border-slate-300 bg-white font-medium text-slate-900'
                   : 'text-slate-600 hover:bg-slate-200/70'
             } ${t.id === 'file' && p.fileMenuOpen ? 'ring-2 ring-sky-300' : ''}`}

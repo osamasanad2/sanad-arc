@@ -1,14 +1,15 @@
 // SA-019 dialogs: About, Shortcuts, create level/grid/type/material
 // (real core commands), and the Ctrl+K live-command palette.
 import { useEffect, useRef, useState } from 'react';
-import type { Family } from '../model';
+import type { Family, GridState, LevelState } from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 import { Icon } from './icons';
 import { NO_PROJECT_ACTIONS, RIBBON } from './ribbonConfig';
 
 export type DialogKind =
-  | 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | 'newProject' | null;
+  | 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | 'newProject'
+  | 'editLevel' | 'editGrid' | null;
 
 function Modal({ title, closeLabel, onClose, children }: {
   title: string; closeLabel: string; onClose: () => void; children: React.ReactNode;
@@ -48,9 +49,13 @@ export interface DialogsProps {
   /** SA-020: File > New Project name dialog submission. */
   onCreateProject: (name: string) => { status: string } | null;
   error: string | null;
+  /** SA-021: warn inside File > New when a project is already open. */
+  hasProject?: boolean;
+  editLevel?: LevelState | null;
+  editGrid?: GridState | null;
 }
 
-export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error }: DialogsProps): JSX.Element | null {
+export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error, hasProject, editLevel, editGrid }: DialogsProps): JSX.Element | null {
   const [family, setFamily] = useState<Family>('wall');
   const [attempted, setAttempted] = useState(false);
   if (!kind) return null;
@@ -90,8 +95,12 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error }
           {attempted && error && (
             <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>
           )}
+          {hasProject && (
+            <p className="mb-3 rounded border border-amber-200 bg-amber-50 p-2.5 text-sm text-amber-900" role="alert">{s.newProjectWarning}</p>
+          )}
           <Field label={t.projectName}>
-            <input name="name" required pattern=".*\S.*" autoFocus className={inputCls} />
+            <input name="name" required pattern=".*\S.*" autoFocus className={inputCls}
+              placeholder={t.projectName} />
           </Field>
           <p className="mb-3 text-xs leading-relaxed text-slate-500">{t.defaultsNote}</p>
           <div className="mt-4 flex justify-end gap-2">
@@ -99,6 +108,78 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error }
               className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.cancel}</button>
             <button type="submit"
               className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.create}</button>
+          </div>
+        </form>
+      </Modal>
+    );
+  }
+  if (kind === 'editLevel' && editLevel) {
+    return (
+      <Modal title={s.editLevel} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const res = execute({ type: 'UpdateLevel', id: editLevel.id,
+            name: String(fd.get('name') ?? ''), elevation: Number(fd.get('elevation')) });
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {attempted && error && (
+            <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>
+          )}
+          <Field label={s.name}>
+            <input name="name" required autoFocus defaultValue={editLevel.name} className={inputCls} />
+          </Field>
+          <Field label={s.elevationM}>
+            <input name="elevation" type="number" step="0.01" required
+              defaultValue={editLevel.elevation} className={inputCls} dir="ltr" />
+          </Field>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" onClick={onClose}
+              className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.cancel}</button>
+            <button type="submit"
+              className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.saveChanges}</button>
+          </div>
+        </form>
+      </Modal>
+    );
+  }
+  if (kind === 'editGrid' && editGrid) {
+    const axis = editGrid.axis.axis;
+    const coordinate = axis === 'vertical' ? editGrid.axis.x : editGrid.axis.y;
+    return (
+      <Modal title={s.editGrid} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const fd = new FormData(e.currentTarget);
+          const nextAxis = String(fd.get('axis'));
+          const res = execute({ type: 'UpdateGrid', id: editGrid.id,
+            name: String(fd.get('name') ?? ''),
+            axis: nextAxis === 'vertical'
+              ? { axis: 'vertical', x: Number(fd.get('coordinate')) }
+              : { axis: 'horizontal', y: Number(fd.get('coordinate')) } });
+          if (res?.status === 'ok') { setAttempted(false); onClose(); } else setAttempted(true);
+        }}>
+          {attempted && error && (
+            <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>
+          )}
+          <Field label={s.name}>
+            <input name="name" required autoFocus defaultValue={editGrid.name} className={inputCls} />
+          </Field>
+          <Field label={s.axis}>
+            <select name="axis" defaultValue={axis} className={inputCls}>
+              <option value="vertical">{s.vertical}</option>
+              <option value="horizontal">{s.horizontal}</option>
+            </select>
+          </Field>
+          <Field label={s.coordinateM}>
+            <input name="coordinate" type="number" step="0.1" required
+              defaultValue={coordinate} className={inputCls} dir="ltr" />
+          </Field>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" onClick={onClose}
+              className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.cancel}</button>
+            <button type="submit"
+              className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.saveChanges}</button>
           </div>
         </form>
       </Modal>
@@ -142,7 +223,7 @@ export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error }
     // verbatim core message behind it once closed, and state is untouched.
   };
   return (
-    <Modal title={titles[kind]} closeLabel={s.close} onClose={onClose}>
+    <Modal title={titles[kind as keyof typeof titles]} closeLabel={s.close} onClose={onClose}>
       <form onSubmit={submit}>
         {attempted && error && (
           <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>

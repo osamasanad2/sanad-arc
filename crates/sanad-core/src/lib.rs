@@ -1,3 +1,4 @@
+pub mod annotation;
 pub mod bim;
 pub mod calculation;
 pub mod command;

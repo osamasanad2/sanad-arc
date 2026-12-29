@@ -5,7 +5,7 @@
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
-//!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|
+//!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|"AddDimension"|"DeleteDimension"|"UpdateLevel"|"UpdateGrid"|"DeleteGrid"|
 //!              "AddBimElement"|"SetParameter"|"DeleteElement"|"UpdateElement"|"ChangeType"|"CopyElement", ... } }`
 //! BIM payloads (`kind`, `axis`, `parameters`) use the core serde shapes
 //! directly: lengths are bare SI metre numbers, ids are UUID strings.
@@ -14,6 +14,7 @@
 //!              "can_undo", "can_redo" }`
 //! State always comes from the core; the UI never reconstructs it.
 
+use sanad_core::annotation::{AlignedDimension, DimensionId, RefPoint};
 use sanad_core::bim::{
     ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
     MaterialId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
@@ -114,6 +115,31 @@ enum CommandDto {
         new_id: Uuid,
         offset: Point2,
     },
+    // Additive within contract v1 (SA-021 dimensions + datum editing).
+    AddDimension {
+        id: Uuid,
+        a: RefPoint,
+        b: RefPoint,
+        offset: Quantity<Length>,
+        #[serde(default)]
+        level: Option<Uuid>,
+    },
+    DeleteDimension {
+        id: Uuid,
+    },
+    UpdateLevel {
+        id: Uuid,
+        name: String,
+        elevation: Quantity<Length>,
+    },
+    UpdateGrid {
+        id: Uuid,
+        name: String,
+        axis: GridAxis,
+    },
+    DeleteGrid {
+        id: Uuid,
+    },
 }
 
 impl From<CommandDto> for Command {
@@ -213,6 +239,39 @@ impl From<CommandDto> for Command {
                 new_id: ElementId::new(new_id),
                 offset,
             },
+            CommandDto::AddDimension {
+                id,
+                a,
+                b,
+                offset,
+                level,
+            } => Command::AddDimension {
+                id: DimensionId::new(id),
+                a,
+                b,
+                offset,
+                level: level.map(LevelId::new),
+            },
+            CommandDto::DeleteDimension { id } => Command::DeleteDimension {
+                id: DimensionId::new(id),
+            },
+            CommandDto::UpdateLevel {
+                id,
+                name,
+                elevation,
+            } => Command::UpdateLevel {
+                id: LevelId::new(id),
+                name,
+                elevation,
+            },
+            CommandDto::UpdateGrid { id, name, axis } => Command::UpdateGrid {
+                id: sanad_core::bim::GridId::new(id),
+                name,
+                axis,
+            },
+            CommandDto::DeleteGrid { id } => Command::DeleteGrid {
+                id: sanad_core::bim::GridId::new(id),
+            },
         }
     }
 }
@@ -225,6 +284,20 @@ struct ElementDto {
     parameters: Parameters,
 }
 
+/// SA-021: dimension annotation with core-computed associative value
+/// and resolved reference points (UI renders, never measures).
+#[derive(Serialize)]
+struct DimensionDto {
+    id: String,
+    a: RefPoint,
+    b: RefPoint,
+    offset: f64,
+    level: Option<String>,
+    value: Option<f64>,
+    a_point: Option<Point2>,
+    b_point: Option<Point2>,
+}
+
 #[derive(Serialize)]
 struct StateDto {
     initialized: bool,
@@ -235,6 +308,7 @@ struct StateDto {
     grids: Vec<Grid>,
     materials: Vec<Material>,
     types: Vec<ElementType>,
+    dimensions: Vec<DimensionDto>,
 }
 
 #[derive(Serialize)]
@@ -374,6 +448,20 @@ impl SessionCore {
                 grids: project.grids().to_vec(),
                 materials: project.materials().to_vec(),
                 types: project.types().to_vec(),
+                dimensions: project
+                    .dimensions()
+                    .iter()
+                    .map(|d: &AlignedDimension| DimensionDto {
+                        id: d.id.value().to_string(),
+                        a: d.a,
+                        b: d.b,
+                        offset: d.offset.value(),
+                        level: d.level.map(|l| l.value().to_string()),
+                        value: project.dimension_value(d.id),
+                        a_point: project.resolve_ref_point(&d.a),
+                        b_point: project.resolve_ref_point(&d.b),
+                    })
+                    .collect(),
             },
             takeoff: project_takeoff(project),
             takeoff_totals: takeoff_totals(project),
@@ -714,6 +802,92 @@ mod tests {
         let revision = r["revision"].as_u64().unwrap();
         let r = parse(&restored.handle(r#"{"contract_version":1,"op":"reset"}"#));
         assert_eq!(r["revision"].as_u64().unwrap(), revision);
+    }
+
+    #[test]
+    fn dimension_and_datum_contract_flow() {
+        let mut s = SessionCore::new();
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let l0 = "22222222-2222-4222-8222-222222222222";
+        let l1 = "33333333-3333-4333-8333-333333333333";
+        let wt = "44444444-4444-4444-8444-444444444444";
+        let wall = "66666666-6666-4666-8666-666666666666";
+        let dim = "77777777-7777-4777-8777-777777777777";
+        let grid = "88888888-8888-4888-8888-888888888888";
+        for command in [
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l0}","name":"L0","elevation":0}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l1}","name":"L1","elevation":3}}"#),
+            format!(
+                r#"{{"type":"CreateType","id":"{wt}","name":"Wall 200","kind":{{"family":"wall","thickness":0.2,"material_id":null}}}}"#
+            ),
+            format!(
+                r#"{{"type":"AddBimElement","id":"{wall}","name":"Wall A","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":0,"y":0}},"end":{{"x":5,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#
+            ),
+        ] {
+            assert_eq!(exec(&mut s, command)["status"], "ok");
+        }
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddDimension","id":"{dim}","a":{{"ref":"element_start","element_id":"{wall}"}},"b":{{"ref":"element_end","element_id":"{wall}"}},"offset":-1,"level":"{l0}"}}"#
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["dimensions"][0]["value"], 5.0);
+        assert_eq!(r["state"]["dimensions"][0]["b_point"]["x"], 5.0);
+        // Associative: move wall end, core value follows.
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"UpdateElement","id":"{wall}","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":0,"y":0}},"end":{{"x":8,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#
+            ),
+        );
+        assert_eq!(r["state"]["dimensions"][0]["value"], 8.0);
+        // Referenced wall cannot be deleted.
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"DeleteElement","id":"{wall}"}}"#),
+        );
+        assert_eq!(r["status"], "invalid");
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("element.referenced_by_dimension"));
+        // Datum editing.
+        assert_eq!(
+            exec(
+                &mut s,
+                format!(
+                    r#"{{"type":"CreateGrid","id":"{grid}","name":"A","axis":{{"axis":"vertical","x":0}}}}"#
+                )
+            )["status"],
+            "ok"
+        );
+        let r = exec(
+            &mut s,
+            format!(
+                r#"{{"type":"UpdateGrid","id":"{grid}","name":"1","axis":{{"axis":"vertical","x":2}}}}"#
+            ),
+        );
+        assert_eq!(r["state"]["grids"][0]["name"], "1");
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"UpdateLevel","id":"{l0}","name":"Ground","elevation":0}}"#),
+        );
+        assert_eq!(r["state"]["levels"][0]["name"], "Ground");
+        let r = exec(&mut s, format!(r#"{{"type":"DeleteGrid","id":"{grid}"}}"#));
+        assert_eq!(r["state"]["grids"].as_array().unwrap().len(), 0);
+        let r = exec(
+            &mut s,
+            format!(r#"{{"type":"DeleteDimension","id":"{dim}"}}"#),
+        );
+        assert_eq!(r["state"]["dimensions"].as_array().unwrap().len(), 0);
     }
 
     #[test]

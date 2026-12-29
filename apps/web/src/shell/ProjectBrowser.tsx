@@ -1,6 +1,6 @@
 // SA-019 Project Browser: pure projection of core state + view registry.
 import { useMemo, useState } from 'react';
-import { fmt, type Family, type ProjectState } from '../model';
+import { fmt, type Family, type GridState, type LevelState, type ProjectState } from '../model';
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 
@@ -14,6 +14,11 @@ interface Props {
   onOpen3d: () => void;
   activeLevelId: string | null;
   viewMode: '2d' | '3d';
+  selectedDimensionId: string | null;
+  onSelectDimension: (id: string) => void;
+  onEditLevel: (level: LevelState) => void;
+  onEditGrid: (grid: GridState) => void;
+  onDeleteGrid: (grid: GridState) => void;
 }
 
 function Node({ label, children, defaultOpen = true }: {
@@ -43,6 +48,26 @@ function Leaf({ label, active, disabled, title, onClick, onDoubleClick }: {
       } ${disabled ? 'cursor-not-allowed opacity-45 hover:bg-transparent' : ''}`}>
       {label}
     </button>
+  );
+}
+
+function ActionRow({ label, active, onClick, actions }: {
+  label: string; active?: boolean; onClick?: () => void;
+  actions: { label: string; title: string; onClick: () => void }[];
+}): JSX.Element {
+  return (
+    <div className={`group flex items-center rounded text-[13px] ${
+      active ? 'bg-sky-100 font-medium text-sky-900' : 'text-slate-600 hover:bg-slate-100'}`}>
+      <button type="button" onClick={onClick}
+        className="min-w-0 flex-1 truncate px-1.5 py-0.5 text-start">{label}</button>
+      {actions.map((a) => (
+        <button key={a.title} type="button" title={a.title} aria-label={`${a.title}: ${label}`}
+          onClick={a.onClick}
+          className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-sky-100 hover:text-sky-800">
+          {a.label}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -120,12 +145,26 @@ export default function ProjectBrowser(p: Props): JSX.Element {
             </Node>
             <Node label={p.s.levelsGrids}>
               {p.state.levels.map((l) => (
-                <Leaf key={l.id} label={`${l.name} · ${fmt(l.elevation)} m`}
-                  onDoubleClick={() => p.onOpenPlan(l.id)} onClick={() => p.onOpenPlan(l.id)} />
+                <ActionRow key={l.id} label={`${l.name} · ${fmt(l.elevation)} m`}
+                  active={p.viewMode === '2d' && p.activeLevelId === l.id}
+                  onClick={() => p.onOpenPlan(l.id)}
+                  actions={[{ label: '✎', title: p.s.editLevel, onClick: () => p.onEditLevel(l) }]} />
               ))}
               {p.state.grids.map((g) => (
-                <Leaf key={g.id} disabled title={plannedTitle('M4')}
-                  label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${fmt(g.axis.x)}` : `y=${fmt(g.axis.y)}`} m`} />
+                <ActionRow key={g.id}
+                  label={`${g.name} · ${g.axis.axis === 'vertical' ? `x=${fmt(g.axis.x)}` : `y=${fmt(g.axis.y)}`} m`}
+                  actions={[
+                    { label: '✎', title: p.s.editGrid, onClick: () => p.onEditGrid(g) },
+                    { label: '✕', title: p.s.tools.delete, onClick: () => p.onDeleteGrid(g) },
+                  ]} />
+              ))}
+            </Node>
+            <Node label={`${p.s.annotations} (${p.state.dimensions.length})`}>
+              {p.state.dimensions.map((d, i) => (
+                <Leaf key={d.id}
+                  label={`${p.s.dimensionNode} ${i + 1} · ${d.value !== null ? fmt(d.value) : '—'} m`}
+                  active={d.id === p.selectedDimensionId}
+                  onClick={() => p.onSelectDimension(d.id)} />
               ))}
             </Node>
             <Node label={`${p.s.elementsNode} (${p.state.elements.length})`} defaultOpen={false}>

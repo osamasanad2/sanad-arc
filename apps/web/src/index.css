@@ -1,3 +1,31 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* SA-021 dark mode: full shell + canvas overrides (class strategy).
+   Keyed on the slate/white utility palette the shell actually uses,
+   plus SVG presentation attributes for the plan canvas. */
+.dark { color-scheme: dark; }
+.dark .bg-white, .dark .bg-slate-50 { background-color: #0f172a !important; }
+.dark .bg-slate-100 { background-color: #1e293b !important; }
+.dark .bg-slate-200 { background-color: #334155 !important; }
+.dark .bg-sky-50, .dark .bg-sky-100 { background-color: #082f49 !important; }
+.dark .bg-amber-50, .dark .bg-amber-100 { background-color: #451a03 !important; }
+.dark .bg-red-50 { background-color: #450a0a !important; }
+.dark .text-slate-900, .dark .text-slate-800 { color: #f1f5f9 !important; }
+.dark .text-slate-700, .dark .text-slate-600 { color: #cbd5e1 !important; }
+.dark .text-slate-500, .dark .text-slate-400 { color: #94a3b8 !important; }
+.dark .text-sky-900, .dark .text-sky-800 { color: #bae6fd !important; }
+.dark .border-slate-200, .dark .border-slate-300 { border-color: #334155 !important; }
+.dark .hover\:bg-slate-100:hover, .dark .hover\:bg-slate-50:hover,
+.dark .hover\:bg-sky-50:hover { background-color: #1e293b !important; }
+.dark .hover\:bg-slate-200:hover { background-color: #334155 !important; }
+.dark input, .dark select, .dark textarea { background-color: #1e293b; color: #f1f5f9; }
+.dark svg line[stroke="#eef2f7"] { stroke: #1e293b; }
+.dark svg line[stroke="#cbd5e1"] { stroke: #334155; }
+.dark svg line[stroke="#1e293b"] { stroke: #e2e8f0; }
+.dark svg line[stroke="#ffffff"] { stroke: #0f172a; }
+.dark svg text[fill="#475569"] { fill: #94a3b8; }
+.dark svg polygon[fill="#e2e8f0"] { fill: #334155; }
+.dark svg rect[fill="#ffffff"] { fill: #0f172a; }
+.dark svg circle[fill="#ffffff"] { fill: #1e293b; }

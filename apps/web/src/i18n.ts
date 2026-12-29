@@ -3,7 +3,8 @@
 // through this table. Core diagnostics stay English with machine codes
 // (ADR-0006) and are shown verbatim in both locales.
 
-export type Lang = 'en' | 'ar';
+import { deepMerge, stringsOverrides, type Lang } from './locales';
+export type { Lang };
 
 export const STRINGS = {
   en: {
@@ -49,6 +50,11 @@ export const STRINGS = {
     hintSaveFailed: 'Local save failed (browser storage full?). Export a .sanad.json file.',
     hintInvalidFile: 'File is not valid JSON and was not imported.',
     confirmNew: 'Start a new project? The current project will be cleared from this browser.',
+    commandPrompt: 'Command',
+    commandPlaceholder: 'Type a command (WA, DR, DI, GR, 3D, UNDO, HELP…) and press Enter',
+    commandUnknown: 'Unknown command: {cmd}. Type HELP for commands.',
+    commandHelp: 'Commands: WA wall · DR door · WN window · CL column · FL floor · BM beam · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    darkMode: 'Dark mode', lightMode: 'Light mode', language: 'Language',
     toolsList: {
       select: { label: 'Select', hint: 'Click to select; drag element or wall/beam endpoint to move; Delete removes' },
       move: { label: 'Move', hint: 'Drag an element (or wall/beam endpoint) to move it; core validates on release' },
@@ -63,6 +69,8 @@ export const STRINGS = {
       },
       beam: { label: 'Beam', hint: 'Click start then end; Shift for ortho' },
       pan: { label: 'Pan', hint: 'Drag to pan; mouse wheel zooms' },
+      dimension: { label: 'Aligned dimension', hint: 'Click two points/endpoints, then click to place the dimension line; value is associative (core)' },
+      grid: { label: 'Grid', hint: 'Click start then end; axis-aligned grid line is created' },
     },
     kinds: {
       generic: 'Generic element',
@@ -132,6 +140,11 @@ export const STRINGS = {
     hintSaveFailed: 'تعذر الحفظ المحلي (مساحة المتصفح ممتلئة؟). صدّر ملف .sanad.json.',
     hintInvalidFile: 'الملف ليس JSON صالحًا ولم يُستورد.',
     confirmNew: 'بدء مشروع جديد؟ سيُمسح المشروع الحالي من هذا المتصفح.',
+    commandPrompt: 'أمر',
+    commandPlaceholder: 'اكتب أمرًا (WA، DR، DI، GR، 3D، UNDO، HELP…) واضغط Enter',
+    commandUnknown: 'أمر غير معروف: {cmd}. اكتب HELP لعرض الأوامر.',
+    commandHelp: 'الأوامر: WA جدار · DR باب · WN نافذة · CL عمود · FL بلاطة · BM كمرة · DI بعد · GR محور · MV نقل · CO نسخ · SE تحديد · DE حذف · PA تحريك · 3D / 2D عرض · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    darkMode: 'الوضع الليلي', lightMode: 'الوضع النهاري', language: 'اللغة',
     toolsList: {
       select: { label: 'تحديد', hint: 'انقر للتحديد؛ اسحب العنصر أو نهاية الجدار/الكمرة للنقل؛ Delete للحذف' },
       move: { label: 'نقل', hint: 'اسحب عنصرًا (أو نهاية جدار/كمرة) لنقله؛ النواة تتحقق عند الإفلات' },
@@ -146,6 +159,8 @@ export const STRINGS = {
       },
       beam: { label: 'كمرة', hint: 'انقر البداية ثم النهاية؛ Shift للتعامد' },
       pan: { label: 'تحريك', hint: 'اسحب لتحريك العرض؛ عجلة الفأرة للتكبير' },
+      dimension: { label: 'بعد محاذي', hint: 'انقر نقطتين/نهايتين ثم انقر لوضع خط البعد؛ القيمة ترابطية من النواة' },
+      grid: { label: 'محور', hint: 'انقر البداية ثم النهاية؛ يُنشأ محور مستقيم' },
     },
     kinds: {
       generic: 'عنصر عام',
@@ -176,3 +191,10 @@ export const STRINGS = {
 };
 
 export type Strings = (typeof STRINGS)['en'];
+
+/** Complete EN/AR; other locales deep-merge over English (fallback). */
+export function stringsFor(lang: Lang): Strings {
+  if (lang === 'en') return STRINGS.en;
+  if (lang === 'ar') return STRINGS.ar as Strings;
+  return deepMerge(STRINGS.en, stringsOverrides(lang));
+}
