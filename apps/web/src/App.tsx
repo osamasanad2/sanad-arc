@@ -13,6 +13,7 @@ import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
+import ProjectControlsPanel, { loadControls, controlsVisible, CONTROLS_KEY, type ProjectControls } from './shell/ProjectControlsPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
@@ -422,6 +423,8 @@ export default function App(): JSX.Element {
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [controls, setControls] = useState<ProjectControls>(() => loadControls());
   const [aiMode, setAiMode] = useState<AiMode | 'image' | null>(null);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [arRequest, setArRequest] = useState<{ nonce: number } | null>(null);
@@ -1093,7 +1096,8 @@ export default function App(): JSX.Element {
       setSelectedDimensionId(null);
       return;
     }
-    const ids = selectedIds.length ? selectedIds : (selected ? [selected.id] : []);
+    const ids = (selectedIds.length ? selectedIds : (selected ? [selected.id] : []))
+      .filter((id) => !controls.assignments[id]?.locked);
     if (!ids.length) return;
     // Hosted openings first so walls are deletable in the same batch.
     const ordered = [...ids].sort((a, b) => {
@@ -1858,6 +1862,7 @@ export default function App(): JSX.Element {
       }
       case 'import:open': setImportOpen(true); setFileMenuOpen(false); break;
       case 'sevc:open': setHistoryOpen(true); break;
+      case 'controls:open': setControlsOpen(true); break;
       case 'ai:open': setAiMode('ask'); break;
       case 'ai:propose': setAiMode('propose'); break;
       case 'ai:check': setAiMode('check'); break;
@@ -2112,6 +2117,7 @@ export default function App(): JSX.Element {
     tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
+    if (!controlsVisible(controls, el)) return false;
     const cat = categoryOf(el);
     if (cat && !visibility[cat]) return false;
     if (showAllLevels || !activeLevelId || !state) return true;
@@ -2128,7 +2134,7 @@ export default function App(): JSX.Element {
       return host?.kind.kind === 'wall' && host.kind.base_level === activeLevelId;
     }
     return true;
-  }, [visibility, showAllLevels, activeLevelId, state]);
+  }, [visibility, showAllLevels, activeLevelId, state, controls]);
 
   function nearestWall(p: Point): { wall: ElementState; offset: number; d: number } | null {
     let best: { wall: ElementState; offset: number; d: number } | null = null;
@@ -5131,6 +5137,14 @@ export default function App(): JSX.Element {
               }, {} as Record<string, { measure: string; value: number; unit: string }>)),
           }}
           onClose={() => setVoiceOpen(false)} />
+      )}
+      {controlsOpen && (
+        <ProjectControlsPanel lang={lang} elements={state?.elements ?? []}
+          selectedIds={selectedIds.length ? selectedIds : (selectedId ? [selectedId] : [])}
+          controls={controls}
+          onChange={(c) => { setControls(c); window.localStorage.setItem(CONTROLS_KEY, JSON.stringify(c)); }}
+          onSelect={(ids) => setSelection(ids)}
+          onClose={() => setControlsOpen(false)} />
       )}
       {historyOpen && response && (
         <DesignHistoryPanel response={response} lang={lang} author={author}
