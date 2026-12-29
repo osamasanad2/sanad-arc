@@ -103,14 +103,16 @@ export default function AnimationPanel({ lang, env, dispatch, cameraAngles, pres
     window.setTimeout(() => { setRecording(false); setPlaying(true); }, 60);
     window.setTimeout(() => setNote(''), duration * 1000 + 1500);
   };
-  const btn = 'rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800';
+  const btn = 'rounded-lg border px-2.5 py-1 text-xs font-semibold';
+  const btnStyle = { borderColor: 'var(--sa-border-strong)', background: 'var(--sa-surface-2)', color: 'var(--sa-text)' } as const;
   return (
     <div dir={ar ? 'rtl' : 'ltr'}
-      className="absolute inset-x-2 bottom-14 z-30 rounded-2xl border border-cyan-300/40 bg-white/95 p-3 shadow-2xl backdrop-blur dark:bg-slate-900/95 sm:inset-x-6">
+      className="absolute inset-x-2 bottom-14 z-30 rounded-2xl border p-3 shadow-2xl backdrop-blur sm:inset-x-6"
+      style={{ background: 'var(--sa-surface)', color: 'var(--sa-text)', borderColor: 'var(--sa-accent)' }}>
       <div className="flex flex-wrap items-center gap-2">
         <strong className="text-sm">{ar ? 'الأنيميشن' : 'Animation'}</strong>
         {PRESETS.map(([id, en, arLabel]) => (
-          <button key={id} type="button" className={btn}
+          <button key={id} type="button" className={btn} style={btnStyle}
             onClick={() => { setTracks(PRESET_TRACKS[id]); setT(0); setPlaying(true); }}>
             {ar ? arLabel : en}</button>
         ))}
@@ -118,22 +120,22 @@ export default function AnimationPanel({ lang, env, dispatch, cameraAngles, pres
           <label className="text-xs">{ar ? 'المدة (ث)' : 'Duration (s)'}
             <input type="number" min={3} max={60} value={duration}
               onChange={(e) => setDuration(Number(e.target.value) || 12)}
-              className="ms-1 w-14 rounded border px-1 py-0.5 dark:bg-slate-800" /></label>
+              className="ms-1 w-14 rounded border px-1 py-0.5" style={{ background: 'var(--sa-surface-2)', color: 'var(--sa-text)', borderColor: 'var(--sa-border-strong)' }} /></label>
           <label className="flex items-center gap-1 text-xs">
             <input type="checkbox" checked={loop} onChange={(e) => setLoop(e.target.checked)} />
             {ar ? 'تكرار' : 'Loop'}</label>
-          <button type="button" className={btn} onClick={exportWebm} disabled={recording}>
+          <button type="button" className={btn} style={btnStyle} onClick={exportWebm} disabled={recording}>
             {recording ? '● REC' : (ar ? 'تصدير WebM' : 'Export WebM')}</button>
-          <button type="button" className={btn} aria-label="Close"
+          <button type="button" className={btn} style={btnStyle} aria-label="Close"
             onClick={() => { setPlaying(false); onFrame(null); onClose(); }}>✕</button>
         </span>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <button type="button" aria-label={playing ? 'Pause' : 'Play'}
-          className="flex h-9 w-9 items-center justify-center rounded-full bg-cyan-600 text-white"
+          className="sa-accent-bg flex h-9 w-9 items-center justify-center rounded-full"
           onClick={() => { if (t >= 1) setT(0); setPlaying(!playing); }}>
           {playing ? '❚❚' : '▶'}</button>
-        <button type="button" className={btn} onClick={() => { setPlaying(false); setT(0); }}>⏮</button>
+        <button type="button" className={btn} style={btnStyle} onClick={() => { setPlaying(false); setT(0); }}>⏮</button>
         <span className="font-mono text-xs" dir="ltr">
           {(t * duration).toFixed(1)}s / {duration}s</span>
         <input type="range" min={0} max={1000} value={Math.round(t * 1000)} aria-label="Scrub"
@@ -146,9 +148,9 @@ export default function AnimationPanel({ lang, env, dispatch, cameraAngles, pres
               <input type="checkbox" checked={tracks[key]}
                 onChange={(e) => setTracks({ ...tracks, [key]: e.target.checked })} />
               {ar ? TRACK_LABELS[key][1] : TRACK_LABELS[key][0]}</label>
-            <div className="relative h-3 flex-1 rounded bg-slate-200 dark:bg-slate-800">
-              {tracks[key] && <div className="absolute inset-y-0 left-0 rounded bg-cyan-500/50"
-                style={{ width: `${t * 100}%` }} />}
+            <div className="relative h-3 flex-1 rounded" style={{ background: 'var(--sa-surface-3)' }}>
+              {tracks[key] && <div className="absolute inset-y-0 left-0 rounded"
+                style={{ width: `${t * 100}%`, background: 'var(--sa-accent)', opacity: 0.55 }} />}
               {key === 'camera' && keyframes.map((k) => (
                 <button key={k.id} type="button" title={`t=${k.t} az=${k.azimuthDeg}°`}
                   className="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 bg-amber-500"
@@ -161,17 +163,17 @@ export default function AnimationPanel({ lang, env, dispatch, cameraAngles, pres
           style={{ left: `calc(8.5rem + (100% - 8.5rem) * ${t})` }} />
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-        <button type="button" className={btn} onClick={addKeyframe}
+        <button type="button" className={btn} style={btnStyle} onClick={addKeyframe}
           title={ar ? 'يحفظ زاوية الكاميرا الحالية عند موضع المؤشر' : 'Capture current camera angle at playhead'}>
           ◆ {ar ? 'إضافة إطار مفتاحي للكاميرا' : 'Add camera keyframe'}</button>
         {keyframes.map((k) => (
-          <span key={k.id} className="flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] dark:bg-slate-800" dir="ltr">
+          <span key={k.id} className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px]" style={{ background: 'var(--sa-surface-2)', color: 'var(--sa-text)' }} dir="ltr">
             {k.t.toFixed(2)} · {k.azimuthDeg}°
             <button type="button" aria-label="Delete keyframe"
               onClick={() => setKeyframes(keyframes.filter((x) => x.id !== k.id))}>✕</button>
           </span>
         ))}
-        {note && <span className="text-cyan-700 dark:text-cyan-300">{note}</span>}
+        {note && <span style={{ color: 'var(--sa-accent-strong)' }}>{note}</span>}
       </div>
     </div>
   );
