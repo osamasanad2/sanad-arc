@@ -1,6 +1,8 @@
 //! Contract v1 (ADR-0006) JSON envelope over `sanad_core::history::CommandHistory`.
 //!
-//! Request:  `{ "contract_version": 1, "op": "execute"|"undo"|"redo"|"state",
+//! Request:  `{ "contract_version": 1,
+//!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset",
+//!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
 //!              "CreateLevel"|"CreateGrid"|"CreateMaterial"|"CreateType"|
@@ -18,7 +20,7 @@ use sanad_core::bim::{
 };
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
-use sanad_core::model::ElementId;
+use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::units::{Length, Quantity};
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,8 @@ struct Request {
     contract_version: u32,
     op: String,
     command: Option<CommandDto>,
+    /// SA-018: serialized `Project` for `load_state` (local save / import).
+    project: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +217,10 @@ struct Response {
     /// Additive within contract v1 (SA-017): deterministic core takeoff.
     takeoff: Vec<QuantityLine>,
     takeoff_totals: Vec<QuantityTotal>,
+    /// Additive within contract v1 (SA-018): canonical serialized Project
+    /// for local save / `.sanad.json` export; `None` before initialization.
+    /// Round-trips through `load_state`, which re-validates in the core.
+    project_json: Option<String>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -282,6 +290,30 @@ impl SessionCore {
                 self.respond("ok", None)
             }
             "state" => self.respond("ok", None),
+            // SA-018: restore a saved/imported project. Deserialization
+            // runs Project::validate() in the core; corrupt input is
+            // rejected with the current state and history untouched.
+            "load_state" => match request.project {
+                Some(value) => match serde_json::from_value::<Project>(value) {
+                    Ok(project) => {
+                        self.history.load(project);
+                        self.revision += 1;
+                        self.respond("ok", None)
+                    }
+                    Err(e) => self.respond(
+                        "invalid",
+                        Some(format!("load_state rejected by core validation: {e}")),
+                    ),
+                },
+                None => self.respond("malformed", Some("load_state requires project".into())),
+            },
+            "reset" => {
+                if self.history.project().is_initialized() {
+                    self.history.clear();
+                    self.revision += 1;
+                }
+                self.respond("ok", None)
+            }
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
         }
     }
@@ -314,6 +346,9 @@ impl SessionCore {
             },
             takeoff: project_takeoff(project),
             takeoff_totals: takeoff_totals(project),
+            project_json: project
+                .is_initialized()
+                .then(|| serde_json::to_string(project).unwrap_or_default()),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -482,6 +517,69 @@ mod tests {
         );
         assert_eq!(r["revision"].as_u64().unwrap(), revision);
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn load_state_round_trip_corrupt_rejected_and_reset() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let eid = "22222222-2222-4222-8222-222222222222";
+        s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"CreateProject","id":"{pid}","name":"محفوظ"}}}}"#
+        ));
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","command":{{"type":"AddElement","id":"{eid}","project_id":"{pid}","name":"عمود"}}}}"#
+        )));
+        let saved = r["project_json"].as_str().unwrap().to_string();
+        assert!(saved.contains("محفوظ"));
+
+        // Mutate, then restore the saved snapshot into a fresh session.
+        let mut restored = SessionCore::new();
+        let r = parse(&restored.handle(&format!(
+            r#"{{"contract_version":1,"op":"load_state","project":{saved}}}"#
+        )));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["name"], "محفوظ");
+        assert_eq!(r["state"]["elements"][0]["id"], eid);
+        assert_eq!(r["can_undo"], false, "history resets on load");
+        assert_eq!(r["project_json"].as_str().unwrap(), saved);
+        let revision = r["revision"].as_u64().unwrap();
+
+        // Corrupt: element referencing a missing wall type/level fails
+        // core validation; state and revision stay untouched.
+        let corrupt = saved.replace(
+            r#""kind":{"kind":"generic"}"#,
+            r#""kind":{"kind":"wall","type_id":"99999999-9999-4999-8999-999999999999","start":{"x":0,"y":0},"end":{"x":5,"y":0},"base_level":"88888888-8888-4888-8888-888888888888","top_level":null,"unconnected_height":3}"#,
+        );
+        assert_ne!(corrupt, saved, "fixture must actually corrupt the kind");
+        let r = parse(&restored.handle(&format!(
+            r#"{{"contract_version":1,"op":"load_state","project":{corrupt}}}"#
+        )));
+        assert_eq!(r["status"], "invalid", "{r}");
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .contains("load_state rejected"));
+        assert_eq!(r["revision"].as_u64().unwrap(), revision);
+        assert_eq!(r["state"]["elements"][0]["id"], eid);
+
+        // Malformed payloads and missing project field.
+        let r = parse(
+            &restored
+                .handle(r#"{"contract_version":1,"op":"load_state","project":{"bogus":true}}"#),
+        );
+        assert_eq!(r["status"], "invalid");
+        let r = parse(&restored.handle(r#"{"contract_version":1,"op":"load_state"}"#));
+        assert_eq!(r["status"], "malformed");
+
+        // Reset returns to uninitialized and is a no-op thereafter.
+        let r = parse(&restored.handle(r#"{"contract_version":1,"op":"reset"}"#));
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["state"]["initialized"], false);
+        assert_eq!(r["project_json"], serde_json::Value::Null);
+        let revision = r["revision"].as_u64().unwrap();
+        let r = parse(&restored.handle(r#"{"contract_version":1,"op":"reset"}"#));
+        assert_eq!(r["revision"].as_u64().unwrap(), revision);
     }
 
     #[test]
