@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::annotation::{AlignedDimension, DimensionId, RefPoint};
 use crate::bim::{
-    ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialCategory,
-    ParameterValue, Parameters, Point2, TypeId, TypeKind,
+    ElementKind, ElementType, Grid, GridAxis, Level, LevelId, Material, MaterialAppearance,
+    MaterialCategory, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use crate::components::catalog_entry;
 use crate::flow::{evaluate as evaluate_flow, FlowGeometry, FlowGraph};
@@ -78,6 +78,19 @@ pub enum Command {
         name: String,
         category: MaterialCategory,
         density_kg_m3: Option<f64>,
+        /// SA-039 visual appearance (texture/color/PBR).
+        appearance: MaterialAppearance,
+    },
+    /// SA-039 replace a material's visual appearance.
+    UpdateMaterialAppearance {
+        id: crate::bim::MaterialId,
+        appearance: MaterialAppearance,
+    },
+    /// SA-039 apply (or clear) a material on an element type; every
+    /// instance of the type renders with it.
+    SetTypeMaterial {
+        type_id: TypeId,
+        material_id: Option<crate::bim::MaterialId>,
     },
     /// Create an element type (family type).
     CreateType {
@@ -1539,6 +1552,7 @@ impl Command {
                 name,
                 category,
                 density_kg_m3,
+                appearance,
             } => {
                 if !project.is_initialized() {
                     return invalid("project.not_initialized: project not initialized".into());
@@ -1548,6 +1562,7 @@ impl Command {
                     name: name.trim().to_string(),
                     category: *category,
                     density_kg_m3: *density_kg_m3,
+                    appearance: appearance.clone(),
                 };
                 if let Some(existing) = project.materials().iter().find(|m| m.id == *id) {
                     return if *existing == material {
@@ -1560,6 +1575,41 @@ impl Command {
                     };
                 }
                 validate_candidate(project, |c| c.add_material(material))
+            }
+            Command::UpdateMaterialAppearance { id, appearance } => {
+                let Some(existing) = project.materials().iter().find(|m| m.id == *id).cloned()
+                else {
+                    return invalid("material.not_found: material not found".into());
+                };
+                let mut updated = existing;
+                updated.appearance = appearance.clone();
+                validate_candidate(project, |c| {
+                    c.replace_material(updated);
+                })
+            }
+            Command::SetTypeMaterial {
+                type_id,
+                material_id,
+            } => {
+                let Some(existing) = project.types().iter().find(|t| t.id == *type_id).cloned()
+                else {
+                    return invalid("type.not_found: type not found".into());
+                };
+                if let Some(mid) = material_id {
+                    if !project.materials().iter().any(|m| m.id == *mid) {
+                        return invalid("material.not_found: material not found".into());
+                    }
+                }
+                let mut kind = existing.kind.clone();
+                if !kind.set_material_id(*material_id) {
+                    return invalid(
+                        "type.no_material_slot: this type family carries no material".into(),
+                    );
+                }
+                let type_id = *type_id;
+                validate_candidate(project, |c| {
+                    c.replace_type_kind(type_id, kind);
+                })
             }
             Command::CreateType {
                 id,
@@ -2315,6 +2365,7 @@ impl CommandBus {
                 name,
                 category,
                 density_kg_m3,
+                appearance,
             } => {
                 if !project.materials().iter().any(|m| m.id == *id) {
                     project.add_material(Material {
@@ -2322,7 +2373,28 @@ impl CommandBus {
                         name: name.trim().to_string(),
                         category: *category,
                         density_kg_m3: *density_kg_m3,
+                        appearance: appearance.clone(),
                     });
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateMaterialAppearance { id, appearance } => {
+                if let Some(existing) = project.materials().iter().find(|m| m.id == *id).cloned() {
+                    let mut updated = existing;
+                    updated.appearance = appearance.clone();
+                    project.replace_material(updated);
+                }
+                ValidationResult::Ok
+            }
+            Command::SetTypeMaterial {
+                type_id,
+                material_id,
+            } => {
+                if let Some(existing) = project.types().iter().find(|t| t.id == *type_id).cloned() {
+                    let mut kind = existing.kind.clone();
+                    if kind.set_material_id(*material_id) {
+                        project.replace_type_kind(*type_id, kind);
+                    }
                 }
                 ValidationResult::Ok
             }

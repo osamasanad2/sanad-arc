@@ -143,6 +143,27 @@ pub enum MeshOperation {
     /// Midpoint subdivision: every face becomes quads through edge
     /// midpoints and the face centroid (no smoothing in v1).
     Subdivide,
+    // SA-039 modifiers (Blender/3ds Max style, applied via stack UI).
+    /// Duplicate mirrored across a centroid plane (axis), reversed winding.
+    Mirror { axis: MeshAxis },
+    /// Linear array: `count` total copies stepped by delta.
+    Array { count: u32, delta: MeshVertex },
+    /// Twist around Z through centroid, angle proportional to height.
+    Twist { angle_rad: f64 },
+    /// Bend around X axis: z curvature by `angle_rad` over height.
+    Bend { angle_rad: f64 },
+    /// Taper: XY scale from 1 at base to `factor` at top.
+    Taper { factor: f64 },
+    /// Lattice-ish free-form scale about centroid.
+    Lattice { factors: [f64; 3] },
+    /// Laplacian smoothing iterations.
+    Smooth { iterations: u32, lambda: f64 },
+    /// Solidify an open shell: offset copy + rim walls (closed result).
+    Solidify { thickness: f64 },
+    /// Decimate approximation: weld vertices closer than `tolerance`.
+    Decimate { tolerance: f64 },
+    /// Wireframe: each edge becomes a square-section beam.
+    Wireframe { thickness: f64 },
 }
 
 const EPS: f64 = 1e-9;
@@ -753,7 +774,357 @@ pub fn apply_operation(
             }
             Ok((out_vertices, out_faces))
         }
+        MeshOperation::Mirror { axis } => {
+            let c = centroid_of(vertices);
+            let ai = match axis {
+                MeshAxis::X => 0,
+                MeshAxis::Y => 1,
+                MeshAxis::Z => 2,
+            };
+            let mut out_v = vertices.to_vec();
+            let base = out_v.len() as u32;
+            for v in vertices {
+                let mut p = v.to_array();
+                p[ai] = 2.0 * c[ai] - p[ai];
+                out_v.push(MeshVertex::from_array(p).map_err(|e| err("mesh.mirror_invalid", e))?);
+            }
+            let mut out_f = faces.to_vec();
+            for f in faces {
+                out_f.push(f.iter().rev().map(|i| base + i).collect());
+            }
+            Ok((out_v, out_f))
+        }
+        MeshOperation::Array { count, delta } => {
+            if *count == 0 || *count > 100 {
+                return Err(err("mesh.array_invalid", "count must be 1..=100"));
+            }
+            let d = delta.to_array();
+            let mut out_v = Vec::new();
+            let mut out_f = Vec::new();
+            for k in 0..*count {
+                let base = out_v.len() as u32;
+                for v in vertices {
+                    let p = add(v.to_array(), scale(d, k as f64));
+                    out_v
+                        .push(MeshVertex::from_array(p).map_err(|e| err("mesh.array_invalid", e))?);
+                }
+                for f in faces {
+                    out_f.push(f.iter().map(|i| base + i).collect());
+                }
+            }
+            Ok((out_v, out_f))
+        }
+        MeshOperation::Twist { angle_rad } | MeshOperation::Bend { angle_rad } => {
+            if !angle_rad.is_finite() {
+                return Err(err("mesh.modifier_invalid", "angle must be finite"));
+            }
+            let twist = matches!(operation, MeshOperation::Twist { .. });
+            let (z0, z1) = z_range(vertices);
+            let c = centroid_of(vertices);
+            let span = (z1 - z0).max(EPS);
+            let mut out_v = Vec::new();
+            for v in vertices {
+                let p = v.to_array();
+                let t = (p[2] - z0) / span;
+                let a = angle_rad * t;
+                let (sn, cs) = a.sin_cos();
+                let q = if twist {
+                    let (x, y) = (p[0] - c[0], p[1] - c[1]);
+                    [c[0] + x * cs - y * sn, c[1] + x * sn + y * cs, p[2]]
+                } else {
+                    // Bend in XZ: rotate (x-cx, z-z0) by a*t progressively.
+                    let (x, z) = (p[0] - c[0], p[2] - z0);
+                    [c[0] + x * cs - z * sn * t, p[1], z0 + x * sn * t + z * cs]
+                };
+                out_v.push(MeshVertex::from_array(q).map_err(|e| err("mesh.modifier_invalid", e))?);
+            }
+            Ok((out_v, faces.to_vec()))
+        }
+        MeshOperation::Taper { factor } => {
+            if !factor.is_finite() || *factor <= 0.0 {
+                return Err(err("mesh.taper_invalid", "factor must be finite and > 0"));
+            }
+            let (z0, z1) = z_range(vertices);
+            let c = centroid_of(vertices);
+            let span = (z1 - z0).max(EPS);
+            let mut out_v = Vec::new();
+            for v in vertices {
+                let p = v.to_array();
+                let t = (p[2] - z0) / span;
+                let s = 1.0 + (factor - 1.0) * t;
+                out_v.push(
+                    MeshVertex::from_array([
+                        c[0] + (p[0] - c[0]) * s,
+                        c[1] + (p[1] - c[1]) * s,
+                        p[2],
+                    ])
+                    .map_err(|e| err("mesh.taper_invalid", e))?,
+                );
+            }
+            Ok((out_v, faces.to_vec()))
+        }
+        MeshOperation::Lattice { factors } => {
+            if factors.iter().any(|f| !f.is_finite() || *f == 0.0) {
+                return Err(err(
+                    "mesh.lattice_invalid",
+                    "factors must be finite and non-zero",
+                ));
+            }
+            let c = centroid_of(vertices);
+            let mut out_v = Vec::new();
+            for v in vertices {
+                let p = v.to_array();
+                out_v.push(
+                    MeshVertex::from_array([
+                        c[0] + (p[0] - c[0]) * factors[0],
+                        c[1] + (p[1] - c[1]) * factors[1],
+                        c[2] + (p[2] - c[2]) * factors[2],
+                    ])
+                    .map_err(|e| err("mesh.lattice_invalid", e))?,
+                );
+            }
+            Ok((out_v, faces.to_vec()))
+        }
+        MeshOperation::Smooth { iterations, lambda } => {
+            if *iterations == 0
+                || *iterations > 50
+                || !lambda.is_finite()
+                || !(0.0..=1.0).contains(lambda)
+            {
+                return Err(err(
+                    "mesh.smooth_invalid",
+                    "iterations 1..=50, lambda 0..=1",
+                ));
+            }
+            let mut pts: Vec<V3> = vertices.iter().map(|v| v.to_array()).collect();
+            let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); pts.len()];
+            for f in faces {
+                for i in 0..f.len() {
+                    let (a, b) = (f[i], f[(i + 1) % f.len()]);
+                    if !neighbours[a as usize].contains(&b) {
+                        neighbours[a as usize].push(b);
+                    }
+                    if !neighbours[b as usize].contains(&a) {
+                        neighbours[b as usize].push(a);
+                    }
+                }
+            }
+            for _ in 0..*iterations {
+                let prev = pts.clone();
+                for (i, ns) in neighbours.iter().enumerate() {
+                    if ns.is_empty() {
+                        continue;
+                    }
+                    let mut avg = [0.0; 3];
+                    for &n in ns {
+                        avg = add(avg, prev[n as usize]);
+                    }
+                    avg = scale(avg, 1.0 / ns.len() as f64);
+                    pts[i] = add(prev[i], scale(sub(avg, prev[i]), *lambda));
+                }
+            }
+            let out_v = pts
+                .iter()
+                .map(|p| MeshVertex::from_array(*p))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| err("mesh.smooth_invalid", e))?;
+            Ok((out_v, faces.to_vec()))
+        }
+        MeshOperation::Solidify { thickness } => {
+            if !thickness.is_finite() || *thickness == 0.0 {
+                return Err(err(
+                    "mesh.solidify_invalid",
+                    "thickness must be finite and non-zero",
+                ));
+            }
+            // Offset along averaged vertex normals; reversed back shell;
+            // rim walls on boundary edges.
+            let normals = vertex_normals(vertices, faces);
+            let mut out_v = vertices.to_vec();
+            let base = out_v.len() as u32;
+            for (i, v) in vertices.iter().enumerate() {
+                let p = add(v.to_array(), scale(normals[i], *thickness));
+                out_v.push(MeshVertex::from_array(p).map_err(|e| err("mesh.solidify_invalid", e))?);
+            }
+            let mut out_f = faces.to_vec();
+            for f in faces {
+                out_f.push(f.iter().rev().map(|i| base + i).collect());
+            }
+            for (a, b) in boundary_edges(faces) {
+                out_f.push(vec![a, b, base + b, base + a]);
+            }
+            Ok((out_v, out_f))
+        }
+        MeshOperation::Decimate { tolerance } => {
+            if !tolerance.is_finite() || *tolerance <= 0.0 {
+                return Err(err(
+                    "mesh.decimate_invalid",
+                    "tolerance must be finite and > 0",
+                ));
+            }
+            let mut reps: Vec<V3> = Vec::new();
+            let mut remap = vec![0u32; vertices.len()];
+            for (i, v) in vertices.iter().enumerate() {
+                let p = v.to_array();
+                let found = reps.iter().position(|r| norm(sub(*r, p)) <= *tolerance);
+                remap[i] = match found {
+                    Some(j) => j as u32,
+                    None => {
+                        reps.push(p);
+                        reps.len() as u32 - 1
+                    }
+                };
+            }
+            let out_v = reps
+                .iter()
+                .map(|p| MeshVertex::from_array(*p))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| err("mesh.decimate_invalid", e))?;
+            let mut out_f = Vec::new();
+            for f in faces {
+                let mut nf: Vec<u32> = Vec::new();
+                for &i in f {
+                    let r = remap[i as usize];
+                    if nf.last() != Some(&r) {
+                        nf.push(r);
+                    }
+                }
+                if nf.len() > 1 && nf.first() == nf.last() {
+                    nf.pop();
+                }
+                if nf.len() >= 3 {
+                    out_f.push(nf);
+                }
+            }
+            if out_f.is_empty() {
+                return Err(err(
+                    "mesh.decimate_invalid",
+                    "decimation removed every face; lower tolerance",
+                ));
+            }
+            Ok((out_v, out_f))
+        }
+        MeshOperation::Wireframe { thickness } => {
+            if !thickness.is_finite() || *thickness <= 0.0 {
+                return Err(err(
+                    "mesh.wireframe_invalid",
+                    "thickness must be finite and > 0",
+                ));
+            }
+            let h = thickness / 2.0;
+            let mut out_v: Vec<MeshVertex> = Vec::new();
+            let mut out_f: Vec<Vec<u32>> = Vec::new();
+            for (a, b) in unique_edges(faces) {
+                let (pa, pb) = (
+                    vertices[a as usize].to_array(),
+                    vertices[b as usize].to_array(),
+                );
+                let dir = sub(pb, pa);
+                let len = norm(dir);
+                if len < EPS {
+                    continue;
+                }
+                let dir = scale(dir, 1.0 / len);
+                let helper = if dir[2].abs() < 0.9 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let u = scale(cross(dir, helper), h / norm(cross(dir, helper)));
+                let w = scale(cross(dir, u), h / norm(cross(dir, u)) * h / h);
+                let base = out_v.len() as u32;
+                for p in [pa, pb] {
+                    for (su, sw) in [(1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)] {
+                        let q = add(add(p, scale(u, su)), scale(w, sw));
+                        out_v.push(
+                            MeshVertex::from_array(q)
+                                .map_err(|e| err("mesh.wireframe_invalid", e))?,
+                        );
+                    }
+                }
+                for i in 0..4 {
+                    let j = (i + 1) % 4;
+                    out_f.push(vec![
+                        base + i as u32,
+                        base + j as u32,
+                        base + 4 + j as u32,
+                        base + 4 + i as u32,
+                    ]);
+                }
+                out_f.push(vec![base + 3, base + 2, base + 1, base]);
+                out_f.push(vec![base + 4, base + 5, base + 6, base + 7]);
+            }
+            if out_f.is_empty() {
+                return Err(err("mesh.wireframe_invalid", "mesh has no edges"));
+            }
+            Ok((out_v, out_f))
+        }
     }
+}
+
+fn centroid_of(vertices: &[MeshVertex]) -> V3 {
+    let mut c = [0.0; 3];
+    for v in vertices {
+        c = add(c, v.to_array());
+    }
+    if vertices.is_empty() {
+        c
+    } else {
+        scale(c, 1.0 / vertices.len() as f64)
+    }
+}
+fn z_range(vertices: &[MeshVertex]) -> (f64, f64) {
+    vertices
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v.z.value()), hi.max(v.z.value()))
+        })
+}
+fn unique_edges(faces: &[Vec<u32>]) -> Vec<(u32, u32)> {
+    let mut edges = Vec::new();
+    for f in faces {
+        for i in 0..f.len() {
+            let (a, b) = (f[i], f[(i + 1) % f.len()]);
+            let e = if a < b { (a, b) } else { (b, a) };
+            if !edges.contains(&e) {
+                edges.push(e);
+            }
+        }
+    }
+    edges
+}
+fn boundary_edges(faces: &[Vec<u32>]) -> Vec<(u32, u32)> {
+    let mut directed: Vec<(u32, u32)> = Vec::new();
+    for f in faces {
+        for i in 0..f.len() {
+            directed.push((f[i], f[(i + 1) % f.len()]));
+        }
+    }
+    directed
+        .iter()
+        .cloned()
+        .filter(|(a, b)| !directed.contains(&(*b, *a)))
+        .collect()
+}
+fn vertex_normals(vertices: &[MeshVertex], faces: &[Vec<u32>]) -> Vec<V3> {
+    let mut normals = vec![[0.0; 3]; vertices.len()];
+    for f in faces {
+        let n = face_newell(vertices, f);
+        for &i in f {
+            normals[i as usize] = add(normals[i as usize], n);
+        }
+    }
+    normals
+        .iter()
+        .map(|n| {
+            let l = norm(*n);
+            if l < EPS {
+                [0.0, 0.0, 1.0]
+            } else {
+                scale(*n, 1.0 / l)
+            }
+        })
+        .collect()
 }
 
 /// Shared inset/bevel: inner ring shrunk toward the centroid by

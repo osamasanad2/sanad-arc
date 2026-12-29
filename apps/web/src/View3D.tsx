@@ -80,7 +80,9 @@ export type View3DState = {
   elements: ElementState[];
   levels: { id: string; name: string; elevation: number }[];
   types: { id: string; name: string; kind: TypeKind }[];
-  materials?: { id: string; name: string; category: string }[];
+  materials?: { id: string; name: string; category: string;
+    appearance?: { color: string | null; roughness: number | null; metalness: number | null;
+      opacity: number | null; texture_key: string | null; texture_repeat_m: number | null } }[];
   rooms?: {
     element_id: string; area_m2: number | null; volume_m3: number | null;
     boundary: { outer: Point[]; holes: Point[][] } | null;
@@ -148,6 +150,44 @@ const MATERIAL_SPECS: Record<string, {
   stoneWall: { color: 0x9c8f7d, roughness: 0.98, metalness: 0 },
   sandwich: { color: 0xdfe6ea, roughness: 0.5, metalness: 0.35 },
 };
+// SA-039 material appearance: elementId -> core material appearance,
+// populated by buildModel; box() renders textured/PBR when present.
+// Texture bytes load lazily (separate chunk); component rebuilds when ready.
+type Appearance = NonNullable<NonNullable<View3DState['materials']>[number]['appearance']>;
+const appearanceByElement = new Map<string, Appearance>();
+let textureData: Record<string, string> | null = null;
+const threeTextures = new Map<string, THREE.Texture>();
+export function loadMaterialTextures(): Promise<void> {
+  if (textureData) return Promise.resolve();
+  return import('./materials/textures').then((m) => { textureData = m.TEXTURES; });
+}
+function appearanceMaterial(elementId: string, sx: number, sy: number, selected: boolean):
+  THREE.MeshStandardMaterial | null {
+  const a = appearanceByElement.get(elementId);
+  if (!a || (!a.texture_key && !a.color)) return null;
+  const mat = new THREE.MeshStandardMaterial({
+    color: a.color ? new THREE.Color(a.color) : 0xffffff,
+    roughness: a.roughness ?? 0.85, metalness: a.metalness ?? 0,
+    transparent: (a.opacity ?? 1) < 1, opacity: a.opacity ?? 1,
+  });
+  if (a.texture_key && textureData?.[a.texture_key]) {
+    const rep = Math.max(0.1, a.texture_repeat_m ?? 2);
+    const cacheKey = `${a.texture_key}@${(sx / rep).toFixed(2)}x${(sy / rep).toFixed(2)}`;
+    let tex = threeTextures.get(cacheKey);
+    if (!tex) {
+      tex = new THREE.TextureLoader().load(textureData[a.texture_key]);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(Math.max(0.05, sx / rep), Math.max(0.05, sy / rep));
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      threeTextures.set(cacheKey, tex);
+    }
+    mat.map = tex;
+  }
+  if (selected) { mat.emissive = new THREE.Color(0xb45309); mat.emissiveIntensity = 0.35; }
+  return mat;
+}
+
 // Studio backdrop + presentation plinth palette (SA-023 owner pass:
 // compact plinth fitted to the model, no infinite ground/grid).
 const SKY = {
@@ -251,6 +291,8 @@ export default function View3D({
   // SA-031 camera navigation: Orbit / Walk / Fly, WASD + mouse look,
   // touch joysticks, eye height, speed, saved views, walkthrough path.
   const [camMode, setCamMode] = useState<CameraMode>('orbit');
+  const [texturesReady, setTexturesReady] = useState(false);
+  useEffect(() => { loadMaterialTextures().then(() => setTexturesReady(true)); }, []);
   const [camSpeed, setCamSpeed] = useState(4);
   const [eyeHeight, setEyeHeight] = useState(1.7);
   const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
@@ -868,7 +910,7 @@ export default function View3D({
       }
     }
     if (state.elements.length === 0) framedForRef.current = null;
-  }, [state, selectedId, meshMode, meshSelection]);
+  }, [state, selectedId, meshMode, meshSelection, texturesReady]);
 
   // SA-038: deformed-shape overlay — member polylines displaced by
   // core nodal displacements x scale, coloured by |moment| or
@@ -1254,7 +1296,8 @@ function box(
   z: number,
 ): void {
   if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
-  const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), material(kind, selected));
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz),
+    appearanceMaterial(elementId, Math.max(sx, sz), sy, selected) ?? material(kind, selected));
   mesh.position.set(x, y, z);
   mesh.castShadow = kind !== 'window' && kind !== 'glassWall' && kind !== 'curtain';
   mesh.receiveShadow = true;
@@ -1281,6 +1324,15 @@ function buildModel(
     indices: number[] } | null = null,
 ): void {
   const typeById = (id: string) => state.types.find((t) => t.id === id);
+  // SA-039: resolve each element's material appearance via its type.
+  appearanceByElement.clear();
+  for (const el of state.elements) {
+    const kind = el.kind as { type_id?: string };
+    const type = kind.type_id ? typeById(kind.type_id) : undefined;
+    const mid = type && 'material_id' in type.kind ? type.kind.material_id : null;
+    const mat = mid ? (state.materials ?? []).find((m) => m.id === mid) : undefined;
+    if (mat?.appearance) appearanceByElement.set(el.id, mat.appearance);
+  }
   const elevation = (id: string) => state.levels.find((l) => l.id === id)?.elevation ?? 0;
   const spanHeight = (
     base: string,

@@ -1915,6 +1915,7 @@ mod tests {
             name: "Concrete C30".into(),
             category: MaterialCategory::Concrete,
             density_kg_m3: Some(2400.0),
+            appearance: Default::default(),
         });
         let types = [
             (

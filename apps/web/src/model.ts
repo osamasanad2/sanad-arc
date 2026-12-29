@@ -63,11 +63,16 @@ export type GridState = {
   name: string;
   axis: { axis: 'vertical'; x: number } | { axis: 'horizontal'; y: number };
 };
+export type MaterialAppearance = {
+  color: string | null; roughness: number | null; metalness: number | null;
+  opacity: number | null; texture_key: string | null; texture_repeat_m: number | null;
+};
 export type MaterialState = {
   id: string;
   name: string;
   category: string;
   density_kg_m3: number | null;
+  appearance?: MaterialAppearance;
 };
 export type TypeKind =
   | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }

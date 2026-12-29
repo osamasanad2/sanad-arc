@@ -19,6 +19,7 @@ import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import FlowPanel from './shell/FlowPanel';
 import ClashPanel from './shell/ClashPanel';
+import MaterialsPanel from './shell/MaterialsPanel';
 import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
@@ -271,6 +272,7 @@ export default function App(): JSX.Element {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
+  const [materialsOpen, setMaterialsOpen] = useState(false);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
   const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | null>(null);
   const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
@@ -940,6 +942,7 @@ export default function App(): JSX.Element {
       return;
     }
     if (action.startsWith('env:')) { setEnvOpen(true); return; }
+    if (action === 'materials:open') { if (state?.initialized) setMaterialsOpen(true); else setHint(s.needProject); return; }
     if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open') {
       if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : 'analysis');
       else setHint(s.needProject);
@@ -1060,6 +1063,7 @@ export default function App(): JSX.Element {
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
       case 'CLASH': dispatchAction('clash:open'); break;
+      case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
       case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
@@ -3203,6 +3207,11 @@ export default function App(): JSX.Element {
             setHint(entry.name);
           }}
           onClose={() => setComponentsPanel(null)} />
+      )}
+      {materialsOpen && state && (
+        <MaterialsPanel lang={lang} state={state} execute={execute}
+          selectedTypeId={selected && 'type_id' in selected.kind ? (selected.kind as { type_id: string }).type_id : null}
+          onClose={() => setMaterialsOpen(false)} />
       )}
       {envOpen && (
         <EnvironmentPanel env={env} onEnv={setEnv} dispatch={dispatch} execute={execute}
