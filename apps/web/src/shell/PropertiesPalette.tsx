@@ -1,5 +1,5 @@
-// SA-019 Properties palette: type selector (read-only until core
-// ChangeType exists), dimensions from core state/takeoff, editable name
+// SA-019 Properties palette: type selector (SA-020: functional via core
+// ChangeType), dimensions from core state/takeoff, editable name
 // via RenameElement, view properties when nothing is selected, takeoff.
 import { fmt, type CoreResponse, type ElementState, type ProjectState } from '../model';
 import type { ShellStrings } from './i18n-shell';
@@ -14,6 +14,7 @@ interface Props {
   selected: ElementState | null;
   infoRows: [string, string][] | null;
   onRenameElement: (id: string, name: string) => void;
+  onChangeType: (id: string, typeId: string) => void;
   onRenameProject: (name: string) => void;
   activeViewName: string;
   scaleLabel: string;
@@ -71,14 +72,20 @@ export default function PropertiesPalette(p: Props): JSX.Element {
           {selected && p.infoRows ? (
             <>
               <Group title={s.typeSelector}>
-                <select disabled value={currentTypeId} title={s.changeTypePlanned}
+                <select value={currentTypeId} title={s.changeTypeHint}
                   aria-label={s.typeSelector}
-                  className="w-full cursor-not-allowed rounded border border-slate-300 bg-slate-50 px-2 py-1.5 text-[13px] opacity-70">
+                  disabled={familyTypes.length === 0}
+                  onChange={(e) => {
+                    if (e.target.value !== currentTypeId) {
+                      p.onChangeType(selected.id, e.target.value);
+                    }
+                  }}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-[13px] disabled:cursor-not-allowed disabled:opacity-60">
                   {familyTypes.map((ty) => (
                     <option key={ty.id} value={ty.id}>{ty.name}</option>
                   ))}
                 </select>
-                <p className="mt-1 text-[11px] text-slate-400">{s.changeTypePlanned}</p>
+                <p className="mt-1 text-[11px] text-slate-400">{s.changeTypeHint}</p>
               </Group>
               <Group title={s.identity}>
                 <form className="mb-1 flex gap-1" onSubmit={(e) => {

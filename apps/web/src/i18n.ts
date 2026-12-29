@@ -50,7 +50,9 @@ export const STRINGS = {
     hintInvalidFile: 'File is not valid JSON and was not imported.',
     confirmNew: 'Start a new project? The current project will be cleared from this browser.',
     toolsList: {
-      select: { label: 'Select', hint: 'Click an element to select; Delete removes it' },
+      select: { label: 'Select', hint: 'Click to select; drag element or wall/beam endpoint to move; Delete removes' },
+      move: { label: 'Move', hint: 'Drag an element (or wall/beam endpoint) to move it; core validates on release' },
+      copy: { label: 'Copy', hint: 'Drag an element to copy it to the drop position; core validates on release' },
       wall: { label: 'Wall', hint: 'Click start then end (chain); Esc ends; Shift for ortho' },
       door: { label: 'Door', hint: 'Click a wall to place a hosted door' },
       window: { label: 'Window', hint: 'Click a wall to place a hosted window' },
@@ -131,7 +133,9 @@ export const STRINGS = {
     hintInvalidFile: 'الملف ليس JSON صالحًا ولم يُستورد.',
     confirmNew: 'بدء مشروع جديد؟ سيُمسح المشروع الحالي من هذا المتصفح.',
     toolsList: {
-      select: { label: 'تحديد', hint: 'انقر عنصرًا لتحديده؛ Delete لحذفه' },
+      select: { label: 'تحديد', hint: 'انقر للتحديد؛ اسحب العنصر أو نهاية الجدار/الكمرة للنقل؛ Delete للحذف' },
+      move: { label: 'نقل', hint: 'اسحب عنصرًا (أو نهاية جدار/كمرة) لنقله؛ النواة تتحقق عند الإفلات' },
+      copy: { label: 'نسخ', hint: 'اسحب عنصرًا لنسخه إلى موضع الإفلات؛ النواة تتحقق عند الإفلات' },
       wall: { label: 'جدار', hint: 'انقر البداية ثم النهاية (سلسلة)؛ Esc للإنهاء؛ Shift للتعامد' },
       door: { label: 'باب', hint: 'انقر على جدار لوضع باب مستضاف' },
       window: { label: 'نافذة', hint: 'انقر على جدار لوضع نافذة مستضافة' },

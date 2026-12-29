@@ -63,6 +63,15 @@ impl Point2 {
         })
     }
 
+    /// This point shifted by a plan offset (metres). Errors if the result
+    /// is not finite (overflow), so copies/moves never store infinity.
+    pub fn translated(&self, offset: Point2) -> Result<Self, String> {
+        Point2::new(
+            self.x.value() + offset.x.value(),
+            self.y.value() + offset.y.value(),
+        )
+    }
+
     /// Euclidean distance to another point, metres.
     pub fn distance_to(&self, other: &Point2) -> f64 {
         let dx = self.x.value() - other.x.value();
@@ -272,6 +281,23 @@ impl ElementKind {
             | ElementKind::Door { type_id, .. }
             | ElementKind::Window { type_id, .. } => Some(*type_id),
         }
+    }
+
+    /// Same payload with a different type id (SA-020 ChangeType); `None`
+    /// for `Generic`, which has no type. Family matching is validated by
+    /// [`Project::validate`] on the candidate, not here.
+    pub fn with_type_id(&self, new_type_id: TypeId) -> Option<Self> {
+        let mut kind = self.clone();
+        match &mut kind {
+            ElementKind::Generic => return None,
+            ElementKind::Wall { type_id, .. }
+            | ElementKind::Floor { type_id, .. }
+            | ElementKind::Column { type_id, .. }
+            | ElementKind::Beam { type_id, .. }
+            | ElementKind::Door { type_id, .. }
+            | ElementKind::Window { type_id, .. } => *type_id = new_type_id,
+        }
+        Some(kind)
     }
 
     /// Host wall for hosted openings (door/window), else `None`.

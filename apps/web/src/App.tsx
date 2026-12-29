@@ -10,7 +10,7 @@ import { CommandPalette, Dialogs, type DialogKind } from './shell/dialogs';
 import { Icon } from './shell/icons';
 import { RIBBON, type TabId } from './shell/ribbonConfig';
 import {
-  dist, fmt, type Category, type CoreResponse, type ElementState, type Family,
+  dist, fmt, type Category, type CoreResponse, type ElementKind, type ElementState, type Family,
   type Point, type ProjectState, type Tool, type ViewDef,
 } from './model';
 
@@ -34,10 +34,60 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
-  se: 'select', pa: 'pan',
+  se: 'select', pa: 'pan', mv: 'move', co: 'copy',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
+
+// SA-020 drag editing: preview is client-side only; on release exactly
+// one core command is dispatched (UpdateElement for move/endpoint,
+// CopyElement for copy) and the core verdict decides — invalid shows
+// the core message verbatim and the preview reverts to core state.
+type DragState = {
+  mode: 'move' | 'copy' | 'endpoint';
+  id: string;
+  endpoint?: 'start' | 'end';
+  startPlan: Point;
+  origKind: ElementKind;
+  previewKind: ElementKind;
+  offset: Point;
+  moved: boolean;
+};
+const addPt = (p: Point, o: Point): Point => ({ x: p.x + o.x, y: p.y + o.y });
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Kind payload translated by a plan offset (mirrors core CopyElement:
+ * hosted openings stay on their host, shifting along it only). */
+function translateKind(kind: ElementKind, offset: Point, elements: ElementState[]): ElementKind {
+  switch (kind.kind) {
+    case 'wall': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
+    case 'beam': return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
+    case 'floor': return { ...kind, boundary: kind.boundary.map((pt) => addPt(pt, offset)) };
+    case 'column': return { ...kind, position: addPt(kind.position, offset) };
+    case 'door': case 'window': {
+      const host = elements.find((e) => e.id === kind.host_wall);
+      if (host?.kind.kind !== 'wall') return kind;
+      const a = host.kind.start;
+      const b = host.kind.end;
+      const len = dist(a, b);
+      const along = len > 0
+        ? (offset.x * (b.x - a.x) + offset.y * (b.y - a.y)) / len : 0;
+      return { ...kind, offset_along_wall: round2(kind.offset_along_wall + along) };
+    }
+    default: return kind;
+  }
+}
+function endpointKind(kind: ElementKind, which: 'start' | 'end', p: Point): ElementKind {
+  if (kind.kind === 'wall' || kind.kind === 'beam') return { ...kind, [which]: p };
+  return kind;
+}
+/** Snap anchor points of a kind (for endpoint-snap while dragging). */
+function anchorPoints(kind: ElementKind): Point[] {
+  if (kind.kind === 'wall' || kind.kind === 'beam') return [kind.start, kind.end];
+  if (kind.kind === 'column') return [kind.position];
+  if (kind.kind === 'floor') return kind.boundary;
+  return [];
+}
 
 function wasmBytes(): Uint8Array {
   const binary = atob(SANAD_WASM_BASE64);
@@ -93,13 +143,18 @@ export default function App(): JSX.Element {
   const rtl = lang === 'ar';
   const [response, setResponse] = useState<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [projectName, setProjectName] = useState('');
   const [tool, setTool] = useState<Tool>('wall');
   const [view, setView] = useState<PlanView>({ scale: 40, ox: 80, oy: 420 });
   const [cursor, setCursor] = useState<Point | null>(null);
   const [wallStart, setWallStart] = useState<Point | null>(null);
   const [floorPoints, setFloorPoints] = useState<Point[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  // SA-020 responsive shell: below 1100px the side panels become overlay
+  // drawers (closed by default) so the canvas always keeps the space.
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [propsOpen, setPropsOpen] = useState(false);
+  const suppressClickRef = useRef(false);
   const [hint, setHint] = useState<string | null>(null);
   const [savedLocally, setSavedLocally] = useState(false);
   // Shell state
@@ -342,11 +397,11 @@ export default function App(): JSX.Element {
   };
 
   const snap = useCallback(
-    (p: Point, shift: boolean): Point => {
+    (p: Point, shift: boolean, excludeId?: string, referenceOverride?: Point): Point => {
       const tol = 12 / view.scale;
       if (snapEndpoint) {
         for (const w of walls) {
-          if (w.kind.kind !== 'wall') continue;
+          if (w.kind.kind !== 'wall' || w.id === excludeId) continue;
           for (const end of [w.kind.start, w.kind.end]) {
             if (dist(p, end) <= tol) return { ...end };
           }
@@ -356,7 +411,7 @@ export default function App(): JSX.Element {
       let q = snapGrid
         ? { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }
         : { ...p };
-      const reference = wallStart ?? floorPoints[floorPoints.length - 1];
+      const reference = referenceOverride ?? wallStart ?? floorPoints[floorPoints.length - 1];
       if ((ortho || shift) && reference) {
         q =
           Math.abs(q.x - reference.x) >= Math.abs(q.y - reference.y)
@@ -433,23 +488,39 @@ export default function App(): JSX.Element {
     [dispatch, t],
   );
 
+  // SA-020: no start card — the app opens into the shell; project
+  // creation lives in File > New Project (name dialog), opening an
+  // existing .sanad.json in File > Open Project.
   const newProject = useCallback(() => {
     if (state?.initialized && !window.confirm(t.confirmNew)) return;
-    dispatch({ contract_version: 1, op: 'reset' });
-    window.localStorage.removeItem(STORAGE_KEY);
-    setSavedLocally(false);
-    setSelectedId(null);
-    setWallStart(null);
-    setFloorPoints([]);
-    setProjectName('');
-    setOpenViews([]);
-    setActiveViewId(null);
-  }, [dispatch, t, state?.initialized]);
+    setDialog('newProject');
+  }, [t, state?.initialized]);
+
+  const createProject = useCallback((name: string) => {
+    if (!name.trim()) return null; // never reset the current project for a blank name
+    if (state?.initialized) {
+      dispatch({ contract_version: 1, op: 'reset' });
+      window.localStorage.removeItem(STORAGE_KEY);
+      setSavedLocally(false);
+      setSelectedId(null);
+      setWallStart(null);
+      setFloorPoints([]);
+      setDrag(null);
+      setOpenViews([]);
+      setActiveViewId(null);
+    }
+    const res = execute({
+      type: 'CreateProject', id: crypto.randomUUID(), name,
+    });
+    if (res?.status === 'ok') createDefaults(res.state);
+    return res;
+  }, [dispatch, execute, createDefaults, state?.initialized]);
 
   const activateTool = useCallback((next: Tool) => {
     setTool(next);
     setWallStart(null);
     setFloorPoints([]);
+    setDrag(null);
     if (viewMode === '3d') {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
@@ -522,7 +593,7 @@ export default function App(): JSX.Element {
       if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInputRef.current?.click(); return; }
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
       if (e.key === 'Escape') {
-        setWallStart(null); setFloorPoints([]); setSelectedId(null);
+        setWallStart(null); setFloorPoints([]); setSelectedId(null); setDrag(null);
         setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
       } else if (e.key === 'Enter' && floorPoints.length >= 3) {
         e.preventDefault(); closeFloor();
@@ -620,11 +691,12 @@ export default function App(): JSX.Element {
   }
 
   function onPlanClick(e: React.MouseEvent): void {
+    if (suppressClickRef.current) { suppressClickRef.current = false; return; }
     if (!state?.initialized || panRef.current?.moved) return;
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
-    if (tool === 'select') {
+    if (tool === 'select' || tool === 'move' || tool === 'copy') {
       setSelectedId(hitTest(raw)?.id ?? null);
       return;
     }
@@ -679,13 +751,50 @@ export default function App(): JSX.Element {
     }
   }
 
-  function onMouseDown(e: React.MouseEvent): void {
+  function onMouseDown(e: React.PointerEvent): void {
     if (tool === 'pan' || e.button === 1 || spaceRef.current) {
       const { px, py } = eventPoint(e);
       panRef.current = { px, py, view, moved: false };
+      return;
+    }
+    // SA-020: drag editing with select/move/copy tools (left button).
+    if (e.button !== 0 || !state?.initialized) return;
+    if (tool !== 'select' && tool !== 'move' && tool !== 'copy') return;
+    const { px, py } = eventPoint(e);
+    const raw = toPlan(px, py);
+    setHint(null);
+    if (tool !== 'copy') {
+      // Endpoint handles first: nearest visible wall/beam endpoint.
+      const tol = Math.max(0.15, 10 / view.scale);
+      let best: { el: ElementState; which: 'start' | 'end'; d: number } | null = null;
+      for (const el of state.elements.filter(elementVisible)) {
+        if (el.kind.kind !== 'wall' && el.kind.kind !== 'beam') continue;
+        for (const which of ['start', 'end'] as const) {
+          const d = dist(raw, el.kind[which]);
+          if (d <= tol && (!best || d < best.d)) best = { el, which, d };
+        }
+      }
+      if (best) {
+        setSelectedId(best.el.id);
+        setDrag({
+          mode: 'endpoint', id: best.el.id, endpoint: best.which, startPlan: raw,
+          origKind: best.el.kind, previewKind: best.el.kind,
+          offset: { x: 0, y: 0 }, moved: false,
+        });
+        return;
+      }
+    }
+    const hit = hitTest(raw);
+    if (hit && hit.kind.kind !== 'generic') {
+      setSelectedId(hit.id);
+      setDrag({
+        mode: tool === 'copy' ? 'copy' : 'move', id: hit.id, startPlan: raw,
+        origKind: hit.kind, previewKind: hit.kind,
+        offset: { x: 0, y: 0 }, moved: false,
+      });
     }
   }
-  function onMouseMove(e: React.MouseEvent): void {
+  function onMouseMove(e: React.PointerEvent): void {
     const { px, py } = eventPoint(e);
     if (panRef.current) {
       const dx = px - panRef.current.px;
@@ -694,9 +803,79 @@ export default function App(): JSX.Element {
       setView({ ...panRef.current.view, ox: panRef.current.view.ox + dx, oy: panRef.current.view.oy + dy });
       return;
     }
-    setCursor(snap(toPlan(px, py), e.shiftKey));
+    const raw = toPlan(px, py);
+    if (drag && state) {
+      const movedPx = dist(raw, drag.startPlan) * view.scale;
+      if (drag.mode === 'endpoint' && drag.endpoint) {
+        const other = drag.origKind.kind === 'wall' || drag.origKind.kind === 'beam'
+          ? drag.origKind[drag.endpoint === 'start' ? 'end' : 'start'] : undefined;
+        const p = snap(raw, e.shiftKey, drag.id, other);
+        setDrag({
+          ...drag, moved: drag.moved || movedPx > 3,
+          previewKind: endpointKind(drag.origKind, drag.endpoint, p),
+          offset: { x: p.x - drag.startPlan.x, y: p.y - drag.startPlan.y },
+        });
+        setCursor(p);
+      } else {
+        // Body drag: snap the delta (0.1 m grid, ortho), then endpoint
+        // snap of the preview anchors onto other walls' endpoints.
+        let offset = { x: raw.x - drag.startPlan.x, y: raw.y - drag.startPlan.y };
+        if (ortho || e.shiftKey) {
+          offset = Math.abs(offset.x) >= Math.abs(offset.y)
+            ? { x: offset.x, y: 0 } : { x: 0, y: offset.y };
+        }
+        if (snapGrid) {
+          offset = {
+            x: Math.round(offset.x * 10) / 10,
+            y: Math.round(offset.y * 10) / 10,
+          };
+        }
+        if (snapEndpoint) {
+          const tol = 12 / view.scale;
+          const preview = translateKind(drag.origKind, offset, state.elements);
+          outer: for (const anchor of anchorPoints(preview)) {
+            for (const w of walls) {
+              if (w.kind.kind !== 'wall' || w.id === drag.id) continue;
+              for (const end of [w.kind.start, w.kind.end]) {
+                if (dist(anchor, end) <= tol) {
+                  offset = { x: offset.x + (end.x - anchor.x), y: offset.y + (end.y - anchor.y) };
+                  break outer;
+                }
+              }
+            }
+          }
+        }
+        offset = { x: round2(offset.x), y: round2(offset.y) };
+        setDrag({
+          ...drag, moved: drag.moved || movedPx > 3, offset,
+          previewKind: translateKind(drag.origKind, offset, state.elements),
+        });
+        setCursor(snap(raw, e.shiftKey));
+      }
+      return;
+    }
+    setCursor(snap(raw, e.shiftKey));
   }
   function onMouseUp(): void {
+    if (drag) {
+      const finished = drag;
+      setDrag(null);
+      if (finished.moved) {
+        suppressClickRef.current = true;
+        if (finished.mode === 'copy') {
+          const newId = crypto.randomUUID();
+          const res = execute({
+            type: 'CopyElement', source_id: finished.id, new_id: newId,
+            offset: finished.offset,
+          });
+          if (res?.status === 'ok') setSelectedId(newId);
+        } else {
+          // Invalid verdict: status bar shows the core message verbatim
+          // and rendering falls back to untouched core state (revert).
+          execute({ type: 'UpdateElement', id: finished.id, kind: finished.previewKind });
+        }
+      }
+    }
     const pan = panRef.current;
     setTimeout(() => { if (panRef.current === pan) panRef.current = null; }, 0);
   }
@@ -761,6 +940,21 @@ export default function App(): JSX.Element {
     return rows;
   }, [selected, typeById, levelById, t, s]);
 
+  // SA-020 render list: dragged element shows its preview kind; a copy
+  // drag adds a translucent ghost while the original stays in place.
+  const renderItems = useMemo(() => {
+    const items = (state?.elements ?? []).filter(elementVisible).map((el) => ({
+      el,
+      k: drag && drag.id === el.id && drag.mode !== 'copy' ? drag.previewKind : el.kind,
+      ghost: false,
+    }));
+    if (drag?.mode === 'copy') {
+      const source = state?.elements.find((e) => e.id === drag.id);
+      if (source) items.push({ el: source, k: drag.previewKind, ghost: true });
+    }
+    return items;
+  }, [state?.elements, elementVisible, drag]);
+
   const hasProject = Boolean(state?.initialized);
   const scalePreset = SCALE_PRESETS.reduce((best, preset) =>
     Math.abs(preset.px - view.scale) < Math.abs(best.px - view.scale) ? preset : best);
@@ -770,7 +964,7 @@ export default function App(): JSX.Element {
   const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   return (
-    <div className="flex h-screen flex-col bg-slate-100 text-slate-900" dir={rtl ? 'rtl' : 'ltr'}>
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900" dir={rtl ? 'rtl' : 'ltr'}>
       <input ref={fileInputRef} type="file" accept=".json,.sanad.json,application/json"
         className="hidden"
         onChange={(e) => {
@@ -780,12 +974,12 @@ export default function App(): JSX.Element {
         }} />
 
       {/* Title + quick-access bar */}
-      <header className="relative flex shrink-0 items-center gap-3 bg-slate-900 px-3 py-1.5 text-white">
-        <span className="flex items-center gap-2 font-semibold">
+      <header className="relative flex shrink-0 flex-nowrap items-center gap-3 overflow-hidden bg-slate-900 px-3 py-1.5 text-white max-[1100px]:gap-1.5 max-[1100px]:px-2">
+        <span className="flex shrink-0 items-center gap-2 font-semibold">
           <Icon name="logo" size={20} /> Sanad Arc{rtl ? ' — سند آرك' : ''}
         </span>
-        <span className="max-w-56 truncate text-sm text-slate-300">
-          {hasProject ? state!.name : s.startTitle}
+        <span className="max-w-56 truncate text-sm text-slate-300 max-[1100px]:max-w-20">
+          {hasProject ? state!.name : s.noProject}
         </span>
         <span className="mx-1 h-5 w-px bg-slate-700" />
         <div className="flex items-center gap-0.5" dir="ltr">
@@ -809,13 +1003,13 @@ export default function App(): JSX.Element {
             onClick={() => dispatchAction('redo')}><Icon name="redo" size={18} /></button>
         </div>
         <button type="button" onClick={() => setPaletteOpen(true)}
-          className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 md:flex">
+          className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
           <Icon name="search" size={15} /> {s.searchCommands}
         </button>
-        <span className={`ms-auto text-xs font-medium ${savedLocally ? 'text-emerald-300' : 'text-amber-300'}`}>
+        <span className={`ms-auto text-xs font-medium max-[1100px]:hidden ${savedLocally ? 'text-emerald-300' : 'text-amber-300'}`}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
         </span>
-        <div className="flex overflow-hidden rounded border border-slate-600 text-sm" dir="ltr">
+        <div className="ms-auto flex shrink-0 overflow-hidden rounded border border-slate-600 text-sm min-[1101px]:ms-0" dir="ltr">
           <button type="button" onClick={() => setLang('en')}
             className={`px-2.5 py-0.5 ${lang === 'en' ? 'bg-white text-slate-900' : 'text-slate-200'}`}>EN</button>
           <button type="button" onClick={() => setLang('ar')}
@@ -856,11 +1050,11 @@ export default function App(): JSX.Element {
       </div>
 
       {/* Options bar (contextual) */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px]">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px] max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
         <span className="font-medium text-slate-800">
           {viewMode === '3d' ? s.tools.view3d : t.toolsList[tool].label}
         </span>
-        <span className="text-slate-500">
+        <span className="text-slate-500 max-[1100px]:hidden">
           {viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint}
         </span>
         {hasProject && viewMode === '2d' && toolFamily && familyTypes.length > 0 && (
@@ -907,12 +1101,24 @@ export default function App(): JSX.Element {
       </div>
 
       {/* Main: browser | canvas | properties */}
-      <div className="flex min-h-0 flex-1">
-        <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
-          onSelect={setSelectedId} onOpenPlan={openPlan} onOpen3d={open3d}
-          activeLevelId={activeLevelId} viewMode={viewMode} />
+      <div className="relative flex min-h-0 flex-1">
+        {(browserOpen || propsOpen) && (
+          <button type="button" aria-label={s.close}
+            className="fixed inset-0 z-30 bg-slate-900/40 min-[1101px]:hidden"
+            onClick={() => { setBrowserOpen(false); setPropsOpen(false); }} />
+        )}
+        <div className={`flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:start-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
+          browserOpen ? 'max-[1100px]:translate-x-0'
+            : rtl ? 'max-[1100px]:translate-x-full' : 'max-[1100px]:-translate-x-full'
+        }`}>
+          <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
+            onSelect={setSelectedId}
+            onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
+            onOpen3d={() => { open3d(); setBrowserOpen(false); }}
+            activeLevelId={activeLevelId} viewMode={viewMode} />
+        </div>
 
-        <section className="flex min-w-0 flex-1 flex-col bg-white">
+        <section className="flex min-h-[200px] min-w-0 flex-1 flex-col bg-white">
           {/* View tabs */}
           <div className="flex shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-300 bg-slate-100 px-2 pt-1">
             {openViews.map((v) => (
@@ -951,44 +1157,16 @@ export default function App(): JSX.Element {
               <p className="p-6 text-sm text-slate-500">{t.loading}</p>
             )}
             {response && state && !state.initialized && (
-              <main className="mx-auto w-full max-w-xl px-6 py-10" dir={rtl ? 'rtl' : 'ltr'}>
-                <section className="rounded-lg border bg-white p-6 shadow-sm">
-                  <h2 className="mb-1 text-base font-semibold">{s.startTitle}</h2>
-                  <p className="mb-4 text-sm text-slate-500">{t.subtitle}</p>
-                  {(error || hint) && (
-                    <p className="mb-4 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700"
-                      role="alert" dir={error ? 'ltr' : undefined}>
-                      {error ?? hint}
-                    </p>
-                  )}
-                  <form onSubmit={(e) => {
-                    e.preventDefault();
-                    const res = execute({
-                      type: 'CreateProject', id: crypto.randomUUID(), name: projectName,
-                    });
-                    if (res?.status === 'ok') createDefaults(res.state);
-                  }}>
-                    <label className="mb-2 block text-sm font-medium" htmlFor="project-name">
-                      {t.projectName}
-                    </label>
-                    <div className="flex gap-2">
-                      <input id="project-name" className="flex-1 rounded border px-3 py-2"
-                        value={projectName} onChange={(e) => setProjectName(e.target.value)} />
-                      <button className="rounded bg-sky-700 px-4 py-2 font-medium text-white hover:bg-sky-800" type="submit">
-                        {t.createProject}
-                      </button>
-                    </div>
-                    <p className="mt-3 text-xs leading-relaxed text-slate-500">{t.defaultsNote}</p>
-                  </form>
-                  <div className="mt-4 border-t pt-4">
-                    <button type="button" className="rounded border px-4 py-2 text-sm hover:bg-slate-50"
-                      onClick={() => fileInputRef.current?.click()}>
-                      {t.importFile}
-                    </button>
-                    <p className="mt-2 text-xs text-slate-500">{t.importNote}</p>
-                  </div>
-                </section>
-              </main>
+              <div className="pointer-events-none flex h-full flex-col items-center justify-center gap-2 px-6 text-center"
+                dir={rtl ? 'rtl' : 'ltr'}>
+                <p className="text-sm text-slate-500">{s.emptyCanvasHint}</p>
+                {(error || hint) && (
+                  <p className="max-w-md rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700"
+                    role="alert" dir={error ? 'ltr' : undefined}>
+                    {error ?? hint}
+                  </p>
+                )}
+              </div>
             )}
 
             {hasProject && !activeView && (
@@ -1011,9 +1189,10 @@ export default function App(): JSX.Element {
 
             {hasProject && activeView && viewMode === '2d' && (
               <>
-                <svg ref={svgRef} className="h-full w-full cursor-crosshair bg-white"
-                  onClick={onPlanClick} onMouseDown={onMouseDown} onMouseMove={onMouseMove}
-                  onMouseUp={onMouseUp} onMouseLeave={() => setCursor(null)} onWheel={onWheel}>
+                <svg ref={svgRef} className="h-full w-full cursor-crosshair touch-none bg-white"
+                  onClick={onPlanClick} onPointerDown={onMouseDown} onPointerMove={onMouseMove}
+                  onPointerUp={onMouseUp} onPointerCancel={onMouseUp}
+                  onMouseLeave={() => setCursor(null)} onWheel={onWheel}>
                   {gridLines.map((l, i) => {
                     const a = toScreen(l.p1);
                     const b = toScreen(l.p2);
@@ -1044,13 +1223,13 @@ export default function App(): JSX.Element {
                     );
                   })}
 
-                  {(state?.elements ?? []).filter(elementVisible).map((el) => {
-                    const k = el.kind;
-                    const isSel = el.id === selectedId;
+                  {renderItems.map(({ el, k, ghost }) => {
+                    const isSel = !ghost && el.id === selectedId;
+                    const itemKey = ghost ? `${el.id}-copy-preview` : el.id;
                     if (k.kind === 'floor') {
                       const pts = k.boundary.map((p) => toScreen(p)).map((pt) => `${pt.x},${pt.y}`).join(' ');
                       return (
-                        <polygon key={el.id} points={pts} fill="#e2e8f0" fillOpacity={0.6}
+                        <polygon key={itemKey} points={pts} fill="#e2e8f0" fillOpacity={ghost ? 0.3 : 0.6}
                           stroke={isSel ? '#dc2626' : '#64748b'} strokeWidth={isSel ? 2 : 1} />
                       );
                     }
@@ -1060,10 +1239,10 @@ export default function App(): JSX.Element {
                       const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
                       const thicknessPx = k.kind === 'wall' ? Math.max(2, wallThickness(el) * view.scale) : 4;
                       return (
-                        <g key={el.id}>
+                        <g key={itemKey}>
                           <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
                             stroke={isSel ? '#dc2626' : k.kind === 'wall' ? '#1e293b' : '#0369a1'}
-                            strokeWidth={thicknessPx} strokeLinecap="square" />
+                            strokeWidth={thicknessPx} strokeLinecap="square" strokeOpacity={ghost ? 0.55 : 1} />
                           <text x={mid.x} y={mid.y - thicknessPx / 2 - 4} textAnchor="middle" fontSize={11} fill="#475569">
                             {fmt(dist(k.start, k.end))} m
                           </text>
@@ -1076,18 +1255,20 @@ export default function App(): JSX.Element {
                       const d = type && 'depth' in type.kind ? type.kind.depth : 0.3;
                       const c = toScreen(k.position);
                       return (
-                        <rect key={el.id}
+                        <rect key={itemKey}
                           x={c.x - (w * view.scale) / 2} y={c.y - (d * view.scale) / 2}
                           width={Math.max(4, w * view.scale)} height={Math.max(4, d * view.scale)}
-                          fill={isSel ? '#fecaca' : '#334155'} stroke={isSel ? '#dc2626' : '#0f172a'} />
+                          fill={isSel ? '#fecaca' : '#334155'} stroke={isSel ? '#dc2626' : '#0f172a'} opacity={ghost ? 0.55 : 1} />
                       );
                     }
                     if (k.kind === 'door' || k.kind === 'window') {
                       const host = state!.elements.find((e) => e.id === k.host_wall);
                       const type = typeById(k.type_id);
-                      if (host?.kind.kind !== 'wall' || !type || !('width' in type.kind)) return null;
-                      const a = host.kind.start;
-                      const b = host.kind.end;
+                      const hostKind = host && drag && drag.id === host.id && drag.mode !== 'copy'
+                        ? drag.previewKind : host?.kind;
+                      if (!host || hostKind?.kind !== 'wall' || !type || !('width' in type.kind)) return null;
+                      const a = hostKind.start;
+                      const b = hostKind.end;
                       const len = dist(a, b);
                       const ux = (b.x - a.x) / len;
                       const uy = (b.y - a.y) / len;
@@ -1098,7 +1279,7 @@ export default function App(): JSX.Element {
                       });
                       const gapPx = Math.max(3, wallThickness(host) * view.scale + 2);
                       return (
-                        <g key={el.id}>
+                        <g key={itemKey}>
                           <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} stroke="#ffffff" strokeWidth={gapPx} />
                           <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
                             stroke={isSel ? '#dc2626' : k.kind === 'door' ? '#b45309' : '#0284c7'}
@@ -1109,6 +1290,23 @@ export default function App(): JSX.Element {
                     return null;
                   })}
 
+                  {selected && (selected.kind.kind === 'wall' || selected.kind.kind === 'beam') &&
+                    (tool === 'select' || tool === 'move') && (() => {
+                      const k = drag && drag.id === selected.id && drag.mode !== 'copy'
+                        ? drag.previewKind : selected.kind;
+                      if (k.kind !== 'wall' && k.kind !== 'beam') return null;
+                      return (
+                        <g>
+                          {[k.start, k.end].map((pt, i) => {
+                            const c = toScreen(pt);
+                            return (
+                              <circle key={i} cx={c.x} cy={c.y} r={6} fill="#ffffff"
+                                stroke="#2563eb" strokeWidth={2} className="cursor-move" />
+                            );
+                          })}
+                        </g>
+                      );
+                    })()}
                   {floorPoints.length > 0 && (
                     <g>
                       <polyline
@@ -1146,23 +1344,44 @@ export default function App(): JSX.Element {
                   <span>{Math.round(view.scale)} px/m</span>
                   {wallStart && cursor && <span>{fmt(dist(wallStart, cursor))} m</span>}
                   {floorPoints.length > 0 && <span>floor: {floorPoints.length} pts</span>}
+                  {drag?.moved && (
+                    <span>{drag.mode} Δx {fmt(drag.offset.x)} m · Δy {fmt(drag.offset.y)} m</span>
+                  )}
                 </div>
               </>
             )}
           </div>
         </section>
 
+        <div className={`flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:end-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
+          propsOpen ? 'max-[1100px]:translate-x-0'
+            : rtl ? 'max-[1100px]:-translate-x-full' : 'max-[1100px]:translate-x-full'
+        }`}>
         <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
           selected={selected} infoRows={selectedInfo}
           onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
+          onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
           onRenameProject={(name) => execute({ type: 'RenameProject', name })}
           activeViewName={activeView ? viewName(activeView) : s.none}
           scaleLabel={scalePreset.label} />
+        </div>
       </div>
 
       {/* Status bar */}
-      <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200">
-        <span className={`min-w-0 max-w-[38%] truncate ${error ? 'text-red-300' : ''}`}
+      <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
+        <span className="flex gap-1 min-[1101px]:hidden">
+          <button type="button" aria-pressed={browserOpen}
+            onClick={() => { setBrowserOpen(!browserOpen); setPropsOpen(false); }}
+            className={`rounded px-2 py-0.5 ${browserOpen ? 'bg-sky-600 text-white' : 'bg-slate-700 text-slate-200'}`}>
+            {s.toggleBrowser}
+          </button>
+          <button type="button" aria-pressed={propsOpen}
+            onClick={() => { setPropsOpen(!propsOpen); setBrowserOpen(false); }}
+            className={`rounded px-2 py-0.5 ${propsOpen ? 'bg-sky-600 text-white' : 'bg-slate-700 text-slate-200'}`}>
+            {s.toggleProperties}
+          </button>
+        </span>
+        <span className={`min-w-0 max-w-[38%] truncate max-[1100px]:max-w-44 ${error ? 'text-red-300' : ''}`}
           role={error ? 'alert' : undefined} dir={error ? 'ltr' : undefined}
           title={error ?? hint ?? undefined}>
           {error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
@@ -1204,7 +1423,8 @@ export default function App(): JSX.Element {
         )}
       </footer>
 
-      <Dialogs kind={dialog} s={s} t={t} error={error} onClose={() => setDialog(null)} execute={execute} />
+      <Dialogs kind={dialog} s={s} t={t} error={error} onClose={() => setDialog(null)}
+        execute={execute} onCreateProject={createProject} />
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}
           onAction={dispatchAction} onClose={() => setPaletteOpen(false)} />

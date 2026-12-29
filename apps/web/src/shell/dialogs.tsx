@@ -7,7 +7,8 @@ import type { Strings } from '../i18n';
 import { Icon } from './icons';
 import { NO_PROJECT_ACTIONS, RIBBON } from './ribbonConfig';
 
-export type DialogKind = 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | null;
+export type DialogKind =
+  | 'about' | 'shortcuts' | 'level' | 'grid' | 'type' | 'material' | 'newProject' | null;
 
 function Modal({ title, closeLabel, onClose, children }: {
   title: string; closeLabel: string; onClose: () => void; children: React.ReactNode;
@@ -44,10 +45,12 @@ export interface DialogsProps {
   t: Strings;
   onClose: () => void;
   execute: (command: unknown) => { status: string } | null;
+  /** SA-020: File > New Project name dialog submission. */
+  onCreateProject: (name: string) => { status: string } | null;
   error: string | null;
 }
 
-export function Dialogs({ kind, s, t, onClose, execute, error }: DialogsProps): JSX.Element | null {
+export function Dialogs({ kind, s, t, onClose, execute, onCreateProject, error }: DialogsProps): JSX.Element | null {
   const [family, setFamily] = useState<Family>('wall');
   const [attempted, setAttempted] = useState(false);
   if (!kind) return null;
@@ -71,6 +74,33 @@ export function Dialogs({ kind, s, t, onClose, execute, error }: DialogsProps): 
             ))}
           </tbody>
         </table>
+      </Modal>
+    );
+  }
+  if (kind === 'newProject') {
+    return (
+      <Modal title={s.newProjectTitle} closeLabel={s.close} onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          const name = String(new FormData(e.currentTarget).get('name') ?? '');
+          const res = onCreateProject(name);
+          if (res?.status === 'ok') { setAttempted(false); onClose(); }
+          else setAttempted(true);
+        }}>
+          {attempted && error && (
+            <p className="mb-3 rounded border border-red-200 bg-red-50 p-2.5 text-sm text-red-700" role="alert" dir="ltr">{error}</p>
+          )}
+          <Field label={t.projectName}>
+            <input name="name" required pattern=".*\S.*" autoFocus className={inputCls} />
+          </Field>
+          <p className="mb-3 text-xs leading-relaxed text-slate-500">{t.defaultsNote}</p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" onClick={onClose}
+              className="rounded border border-slate-300 px-4 py-1.5 text-sm hover:bg-slate-100">{s.cancel}</button>
+            <button type="submit"
+              className="rounded bg-sky-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-sky-800">{s.create}</button>
+          </div>
+        </form>
       </Modal>
     );
   }

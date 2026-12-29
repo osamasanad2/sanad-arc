@@ -222,7 +222,7 @@ export default function View3D({
   }, [state, selectedId]);
 
   return (
-    <div className="relative h-full min-h-[540px] w-full" dir="ltr">
+    <div className="relative h-full min-h-[240px] w-full" dir="ltr">
       <div ref={mountRef} className="absolute inset-0" />
       <div className="pointer-events-none absolute bottom-3 left-3 rounded bg-white/90 px-3 py-1.5 text-xs text-slate-600 shadow">
         {hint}
