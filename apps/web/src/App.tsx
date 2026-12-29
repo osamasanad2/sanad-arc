@@ -3431,9 +3431,10 @@ export default function App(): JSX.Element {
       </div>
 
       {/* SA-068: dedicated empty sketch row directly below the ribbon.
-          In normal flow, so it pushes Modify/canvas down instead of
-          overlapping them (owner screenshot); the bar inside stays
-          horizontally under the active tool via sketchAnchorX. */}
+          In normal flow, so it never overlaps other commands (owner
+          screenshot); SA-069: it takes the Modify strip's place while
+          drawing. The bar inside stays horizontally under the active
+          tool via sketchAnchorX. */}
       {((tool === 'roof' || tool === 'floor' || tool === 'ceiling' || tool === 'wall')
         && viewMode !== '3d') && (
         <div className="relative shrink-0 overflow-x-clip border-b border-slate-300 bg-slate-100 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-900"
@@ -3477,7 +3478,13 @@ export default function App(): JSX.Element {
       )}
 
       {/* SA-032 Modify strip: full-length bar directly under the
-          ribbon, always visible (owner layout). */}
+          ribbon. SA-069 (owner-approved contextual behaviour, like
+          Revit): while a sketch/draw tool is active the Modify
+          strip hides and the sketch commands above take its place;
+          finishing/cancelling returns to Select, so Modify returns
+          automatically. */}
+      {!((tool === 'roof' || tool === 'floor' || tool === 'ceiling' || tool === 'wall')
+        && viewMode !== '3d') && (
       <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-300 bg-slate-100 px-2 py-1"
         role="toolbar" aria-label={s.modifyBar}>
         <span className="me-1 shrink-0 text-[12px] font-semibold uppercase tracking-wide text-slate-500">
@@ -3512,6 +3519,7 @@ export default function App(): JSX.Element {
           {s.selectedCount.replace('{n}', String(selectedIds.length))}
         </span>
       </div>
+      )}
 
       {/* SA-047 contextual bar: clicking an element shows its full
           contextual menu at top (edit/type/material/duplicate/modify/
