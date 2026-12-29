@@ -18,6 +18,7 @@ import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
 import { loadTalk, phrases, speak } from './shell/talking';
 import { decodeSanad, downloadSanad, encodeSanad } from './shell/sanadFormat';
+import { desktopOpenSanad, desktopSaveSanad, isDesktop, onDesktopMenu } from './shell/desktop';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
 import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
   studioDefinitionJson, defFromStudioJson,
@@ -1000,6 +1001,11 @@ export default function App(): JSX.Element {
   const exportFile = useCallback(async () => {
     if (!response?.project_json || !state) return;
     const text = await encodeSanad('project', JSON.parse(response.project_json));
+    // SA-059: native save dialog inside the Tauri desktop shell.
+    if (isDesktop()) {
+      await desktopSaveSanad(`${state.name || 'sanad-project'}.sanad`, text);
+      return;
+    }
     downloadSanad('project', state.name || 'sanad-project', text);
   }, [response, state]);
 
@@ -1015,11 +1021,11 @@ export default function App(): JSX.Element {
     URL.revokeObjectURL(url);
   }, [dispatch, state]);
 
-  const importFile = useCallback(
-    async (file: File) => {
+  const importText = useCallback(
+    async (text: string) => {
       try {
         // SA-057: .sanad envelope (checksum verified) or legacy .sanad.json.
-        const decoded = await decodeSanad(await file.text());
+        const decoded = await decodeSanad(text);
         if (!decoded.ok || (decoded.kind !== 'project' && decoded.kind !== 'legacy')) {
           setHint(t.hintInvalidFile);
           return;
@@ -1040,6 +1046,17 @@ export default function App(): JSX.Element {
     },
     [dispatch, t],
   );
+
+  // SA-059: File > Open uses the native dialog on desktop, the
+  // hidden file input in a browser.
+  const openProject = useCallback(async () => {
+    if (isDesktop()) {
+      const text = await desktopOpenSanad();
+      if (text !== null) await importText(text);
+      return;
+    }
+    fileInputRef.current?.click();
+  }, [importText]);
 
   // SA-020: no start card — the app opens into the shell; project
   // creation lives in File > New Project (name dialog), opening an
@@ -1528,7 +1545,7 @@ export default function App(): JSX.Element {
         else setHint(s.needProject);
         break;
       case 'new': newProject(); break;
-      case 'open': fileInputRef.current?.click(); break;
+      case 'open': void openProject(); break;
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
@@ -1623,7 +1640,7 @@ export default function App(): JSX.Element {
       case 'REDO': dispatch({ contract_version: 1, op: 'redo' }); break;
       case 'SAVE': saveNow(); break;
       case 'NEW': newProject(); break;
-      case 'OPEN': fileInputRef.current?.click(); break;
+      case 'OPEN': void openProject(); break;
       case 'IMPORT': case 'IFC': setImportOpen(true); break;
       case 'EXPORT': exportFile(); break;
       case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setLevelElevOpen(true); else setHint(s.needProject); break;
@@ -1664,6 +1681,17 @@ export default function App(): JSX.Element {
     }
   }, [state?.initialized, activateTool, deleteSelected, open3d, dispatchAction, dispatch,
     saveNow, newProject, exportFile, s, t]);
+
+  // SA-059: native desktop menu -> same actions as the ribbon.
+  useEffect(() => {
+    onDesktopMenu((id) => {
+      if (id === 'menu-open') void openProject();
+      else if (id === 'menu-save') void exportFile();
+      else if (id === 'menu-undo') dispatchAction('undo');
+      else if (id === 'menu-redo') dispatchAction('redo');
+      else if (id === 'menu-about') setHint('Sanad Arc — سند آرك · Desktop (Tauri 2)');
+    });
+  }, [openProject, exportFile, dispatchAction]);
 
   // SA-055 global command finish/cancel (AutoCAD/Revit): Enter or
   // double-click finishes the current command in every drawing tool
@@ -1717,7 +1745,7 @@ export default function App(): JSX.Element {
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); setPaletteOpen(true); return; }
       if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveNow(); return; }
-      if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInputRef.current?.click(); return; }
+      if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); void openProject(); return; }
       if (mod && e.key.toLowerCase() === 'n') { e.preventDefault(); newProject(); return; }
       // SA-034 keyboard: copy/paste/select-all/print. Input guard above
       // already returns for INPUT/TEXTAREA/SELECT (incl. command bar).
@@ -2812,7 +2840,7 @@ export default function App(): JSX.Element {
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
-          if (file) void importFile(file);
+          if (file) void file.text().then(importText);
           e.target.value = '';
         }} />
 

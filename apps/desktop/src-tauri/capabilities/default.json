@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Default capability for the Sanad Arc main window. File access goes through the two typed Rust commands (open_sanad_file / save_sanad_file) behind native dialogs; the web UI gets no broad filesystem permission.","identifier":"default","permissions":["core:default","dialog:default"],"windows":["main"]}
