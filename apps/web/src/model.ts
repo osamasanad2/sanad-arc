@@ -103,6 +103,24 @@ export type QuantityTotal = {
   value: number;
   unit: string;
 };
+/** SA-026 Design History (SEVC) summary from the core. */
+export type SevcCommitState = {
+  id: string; parents: string[]; author: string; timestamp_ms: number;
+  message: string; command_count: number; branches: string[]; tags: string[];
+};
+export type SevcState = {
+  current_branch: string; head: string | null; branches: string[];
+  tags: string[]; commits: SevcCommitState[]; pending_commands: number;
+};
+export type SevcDiffEntry = {
+  key: string; entity_kind: string; entity_id: string; name: string | null;
+  change: 'added' | 'removed' | 'modified';
+  fields: { path: string; before: unknown; after: unknown }[];
+};
+export type SevcConflict = {
+  key: string; entity_kind: string; entity_id: string; name: string | null;
+  reason: string; detail: string;
+};
 export type CoreResponse = {
   contract_version: number;
   status: 'ok' | 'invalid' | 'malformed' | 'unsupported_version';
@@ -112,6 +130,10 @@ export type CoreResponse = {
   takeoff_totals?: QuantityTotal[];
   project_json?: string | null;
   ifc?: string; // SA-022: present only on export_ifc responses
+  sevc?: SevcState; // SA-026 Design History summary
+  sevc_json?: string; // SA-026 serialized repository (local persistence)
+  sevc_diff?: { entries: SevcDiffEntry[] };
+  sevc_conflicts?: SevcConflict[];
   can_undo: boolean;
   can_redo: boolean;
 };

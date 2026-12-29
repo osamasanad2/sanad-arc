@@ -1,7 +1,9 @@
 //! Contract v1 (ADR-0006) JSON envelope over `sanad_core::history::CommandHistory`.
 //!
 //! Request:  `{ "contract_version": 1,
-//!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc",
+//!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc"|
+//!              "sevc_commit"|"sevc_branch"|"sevc_checkout"|"sevc_tag"|"sevc_rollback"|
+//!              "sevc_merge"|"sevc_diff"|"sevc_import",
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
@@ -25,6 +27,7 @@ use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::model::{ElementId, Project};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
+use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff};
 use sanad_core::units::{Length, Quantity};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +42,26 @@ struct Request {
     command: Option<CommandDto>,
     /// SA-018: serialized `Project` for `load_state` (local save / import).
     project: Option<serde_json::Value>,
+    /// SA-026 SEVC fields (additive): author/message/timestamp are
+    /// caller-supplied; the core never reads a clock.
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    timestamp_ms: Option<i64>,
+    /// Branch/tag name for sevc_branch/sevc_checkout/sevc_tag.
+    #[serde(default)]
+    name: Option<String>,
+    /// Revision (branch/tag/commit/prefix) for rollback/merge/diff/tag.
+    #[serde(default)]
+    target: Option<String>,
+    /// Second revision for sevc_diff (defaults to current head).
+    #[serde(default)]
+    from: Option<String>,
+    /// Serialized Repository for sevc_import (local persistence).
+    #[serde(default)]
+    sevc_json: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +374,28 @@ struct StateDto {
 }
 
 #[derive(Serialize)]
+struct SevcCommitDto {
+    id: String,
+    parents: Vec<String>,
+    author: String,
+    timestamp_ms: i64,
+    message: String,
+    command_count: usize,
+    branches: Vec<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SevcDto {
+    current_branch: String,
+    head: Option<String>,
+    branches: Vec<String>,
+    tags: Vec<String>,
+    commits: Vec<SevcCommitDto>,
+    pending_commands: usize,
+}
+
+#[derive(Serialize)]
 struct Response {
     contract_version: u32,
     status: &'static str,
@@ -369,6 +414,14 @@ struct Response {
     /// only on a successful `export_ifc` op.
     #[serde(skip_serializing_if = "Option::is_none")]
     ifc: Option<String>,
+    /// Additive within contract v1 (SA-026): Design History summary +
+    /// serialized repository for local persistence, on every response.
+    sevc: SevcDto,
+    sevc_json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sevc_diff: Option<SemanticDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sevc_conflicts: Option<Vec<MergeConflict>>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -377,6 +430,14 @@ struct Response {
 pub struct SessionCore {
     history: CommandHistory,
     revision: u64,
+    /// SA-026 Design History repository for the open project.
+    repo: Repository,
+    /// Commands executed since the last SEVC commit; attached to the
+    /// next commit as its audit batch.
+    pending: Vec<Command>,
+    /// One-shot diff/conflict payloads for the next response.
+    last_diff: Option<SemanticDiff>,
+    last_conflicts: Option<Vec<MergeConflict>>,
 }
 
 impl Default for SessionCore {
@@ -390,6 +451,10 @@ impl SessionCore {
         SessionCore {
             history: CommandHistory::new(),
             revision: 0,
+            repo: Repository::new(),
+            pending: Vec::new(),
+            last_diff: None,
+            last_conflicts: None,
         }
     }
 
@@ -411,10 +476,12 @@ impl SessionCore {
             "execute" => match request.command {
                 Some(dto) => {
                     let before = self.history.project().clone();
-                    match self.history.execute(&Command::from(dto)) {
+                    let command = Command::from(dto);
+                    match self.history.execute(&command) {
                         ValidationResult::Ok => {
                             if *self.history.project() != before {
                                 self.revision += 1;
+                                self.pending.push(command);
                             }
                             self.respond("ok", None)
                         }
@@ -445,6 +512,8 @@ impl SessionCore {
                 Some(value) => match serde_json::from_value::<Project>(value) {
                     Ok(project) => {
                         self.history.load(project);
+                        self.repo = Repository::new();
+                        self.pending.clear();
                         self.revision += 1;
                         self.respond("ok", None)
                     }
@@ -458,6 +527,8 @@ impl SessionCore {
             "reset" => {
                 if self.history.project().is_initialized() {
                     self.history.clear();
+                    self.repo = Repository::new();
+                    self.pending.clear();
                     self.revision += 1;
                 }
                 self.respond("ok", None)
@@ -468,7 +539,96 @@ impl SessionCore {
                 Ok(ifc) => self.respond_ifc("ok", None, Some(ifc)),
                 Err(e) => self.respond("invalid", Some(e.to_string())),
             },
+            op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
+        }
+    }
+
+    /// SA-026 Design History ops. State-changing ops (checkout /
+    /// rollback / merge / fast-forward) load the resulting project
+    /// through the same validated path as load_state and bump revision.
+    fn handle_sevc(&mut self, op: &str, request: &Request) -> String {
+        self.last_diff = None;
+        self.last_conflicts = None;
+        let author = request.author.clone().unwrap_or_else(|| "engineer".into());
+        let message = request.message.clone().unwrap_or_default();
+        let ts = request.timestamp_ms.unwrap_or(0);
+        let name = request.name.clone().unwrap_or_default();
+        let target = request.target.clone().unwrap_or_default();
+        let load_project = |core: &mut SessionCore, project: Project| {
+            core.history.load(project);
+            core.pending.clear();
+            core.revision += 1;
+        };
+        let result: Result<(), String> = (|| match op {
+            "sevc_commit" => {
+                let commands = std::mem::take(&mut self.pending);
+                match self.repo.commit(
+                    self.history.project(),
+                    &author,
+                    ts,
+                    &message,
+                    commands.clone(),
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        self.pending = commands;
+                        Err(e)
+                    }
+                }
+            }
+            "sevc_branch" => self
+                .repo
+                .create_branch(&name, request.from.as_deref(), &author, ts)
+                .map(|_| ()),
+            "sevc_checkout" => {
+                let project = self.repo.checkout_branch(&name, &author, ts)?;
+                load_project(self, project);
+                Ok(())
+            }
+            "sevc_tag" => self
+                .repo
+                .create_tag(&name, &target, &author, ts)
+                .map(|_| ()),
+            "sevc_rollback" => {
+                let (_, project) = self.repo.rollback(&target, &author, ts, &message)?;
+                load_project(self, project);
+                Ok(())
+            }
+            "sevc_merge" => match self.repo.merge(&target, &author, ts, &message)? {
+                MergeOutcome::Merged { project, .. }
+                | MergeOutcome::FastForward { project, .. } => {
+                    load_project(self, project);
+                    Ok(())
+                }
+                MergeOutcome::AlreadyUpToDate => Ok(()),
+                MergeOutcome::Conflicts(conflicts) => {
+                    self.last_conflicts = Some(conflicts);
+                    Err("sevc.merge_conflict: resolve the reported conflicts; no version was created".into())
+                }
+            },
+            "sevc_diff" => {
+                let from = request
+                    .from
+                    .clone()
+                    .unwrap_or_else(|| self.repo.current_branch().to_string());
+                self.last_diff = Some(self.repo.diff(&from, &target)?);
+                Ok(())
+            }
+            "sevc_import" => {
+                let json = request
+                    .sevc_json
+                    .clone()
+                    .ok_or_else(|| "sevc_import requires sevc_json".to_string())?;
+                self.repo =
+                    serde_json::from_str(&json).map_err(|e| format!("sevc.import_invalid: {e}"))?;
+                Ok(())
+            }
+            other => Err(format!("unknown op: {other}")),
+        })();
+        match result {
+            Ok(()) => self.respond("ok", None),
+            Err(message) => self.respond("invalid", Some(message)),
         }
     }
 
@@ -530,6 +690,43 @@ impl SessionCore {
                 .is_initialized()
                 .then(|| serde_json::to_string(project).unwrap_or_default()),
             ifc,
+            sevc: SevcDto {
+                current_branch: self.repo.current_branch().to_string(),
+                head: self.repo.head_commit().map(|c| c.id.clone()),
+                branches: self.repo.branches().keys().cloned().collect(),
+                tags: self.repo.tags().keys().cloned().collect(),
+                commits: self
+                    .repo
+                    .log()
+                    .iter()
+                    .map(|c| SevcCommitDto {
+                        id: c.id.clone(),
+                        parents: c.parents.clone(),
+                        author: c.author.clone(),
+                        timestamp_ms: c.timestamp_ms,
+                        message: c.message.clone(),
+                        command_count: c.commands.len(),
+                        branches: self
+                            .repo
+                            .branches()
+                            .iter()
+                            .filter(|(_, id)| *id == &c.id)
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                        tags: self
+                            .repo
+                            .tags()
+                            .iter()
+                            .filter(|(_, id)| *id == &c.id)
+                            .map(|(name, _)| name.clone())
+                            .collect(),
+                    })
+                    .collect(),
+                pending_commands: self.pending.len(),
+            },
+            sevc_json: serde_json::to_string(&self.repo).unwrap_or_default(),
+            sevc_diff: self.last_diff.clone(),
+            sevc_conflicts: self.last_conflicts.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1048,5 +1245,81 @@ mod tests {
         assert!(ifc.contains("FILE_SCHEMA(('IFC4'));"));
         assert!(ifc.contains("IFCPROJECT("));
         assert!(ifc.contains("'Tower'"));
+    }
+    #[test]
+    fn sevc_commit_branch_rollback_merge_conflict_flow() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let eid = "22222222-2222-4222-8222-222222222222";
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#),
+        );
+        exec(
+            &mut s,
+            format!(r#"{{"type":"AddElement","id":"{eid}","project_id":"{pid}","name":"Wall A"}}"#),
+        );
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"sanad","message":"v1","timestamp_ms":1000}"#));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["sevc"]["commits"].as_array().unwrap().len(), 1);
+        assert_eq!(r["sevc"]["commits"][0]["command_count"], 2);
+        assert_eq!(r["sevc"]["pending_commands"], 0);
+        let v1 = r["sevc"]["head"].as_str().unwrap().to_string();
+        // Branch, diverge on both sides, merge must conflict.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_branch","name":"elec","author":"omar","timestamp_ms":1100}"#));
+        assert_eq!(r["status"], "ok", "{r}");
+        exec(
+            &mut s,
+            format!(r#"{{"type":"RenameElement","id":"{eid}","name":"Wall main"}}"#),
+        );
+        parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"sanad","message":"main edit","timestamp_ms":1200}"#));
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_checkout","name":"elec","author":"omar","timestamp_ms":1300}"#));
+        assert_eq!(r["state"]["elements"][0]["name"], "Wall A");
+        exec(
+            &mut s,
+            format!(r#"{{"type":"RenameElement","id":"{eid}","name":"Wall elec"}}"#),
+        );
+        parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"omar","message":"elec edit","timestamp_ms":1400}"#));
+        parse(&s.handle(r#"{"contract_version":1,"op":"sevc_checkout","name":"main","author":"sanad","timestamp_ms":1500}"#));
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_merge","target":"elec","author":"sanad","timestamp_ms":1600}"#));
+        assert_eq!(r["status"], "invalid", "{r}");
+        assert_eq!(r["sevc_conflicts"][0]["reason"], "both_modified");
+        assert_eq!(r["state"]["elements"][0]["name"], "Wall main");
+        // Diff + rollback to v1 as a new version; history preserved.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_diff","from":"{v1}","target":"main"}}"#
+        )));
+        assert_eq!(r["sevc_diff"]["entries"][0]["fields"][0]["path"], "name");
+        let commits_before = r["sevc"]["commits"].as_array().unwrap().len();
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_rollback","target":"{v1}","author":"layla","timestamp_ms":1700}}"#
+        )));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["state"]["elements"][0]["name"], "Wall A");
+        assert_eq!(
+            r["sevc"]["commits"].as_array().unwrap().len(),
+            commits_before + 1
+        );
+        // Repository round-trips through import.
+        let repo_json = r["sevc_json"].as_str().unwrap().to_string();
+        let mut s2 = SessionCore::new();
+        let r = parse(
+            &s2.handle(
+                &serde_json::json!({
+                    "contract_version": 1, "op": "sevc_import", "sevc_json": repo_json,
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(
+            r["sevc"]["commits"].as_array().unwrap().len(),
+            commits_before + 1
+        );
     }
 }
