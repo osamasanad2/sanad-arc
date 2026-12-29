@@ -1,6 +1,8 @@
 //! SA-030 stairs/roofs/ramps/ceilings known-answers.
 
-use sanad_core::bim::{ElementKind, LevelId, Parameters, Point2, RoofShape, TypeId, TypeKind};
+use sanad_core::bim::{
+    ElementKind, LevelId, Parameters, Point2, RoofShape, StairShape, TypeId, TypeKind,
+};
 use sanad_core::command::{Command, ValidationResult};
 use sanad_core::history::CommandHistory;
 use sanad_core::model::ElementId;
@@ -120,6 +122,7 @@ fn stair_known_answer_and_railing() {
                 base_level: LevelId::new(uuid(L0)),
                 top_level: Some(LevelId::new(uuid(L1))),
                 unconnected_height: None,
+                shape: Default::default(),
             }
         ),
         ValidationResult::Ok
@@ -138,7 +141,7 @@ fn stair_known_answer_and_railing() {
         .iter()
         .flat_map(|s| [s[0].z, s[1].z])
         .fold(0.0, f64::max);
-    assert!((max_z - 3.9).abs() < 1e-9);
+    assert!((max_z - (17.0 / 6.0 + 0.9)).abs() < 1e-9);
     let lines = element_quantities(h.project(), ElementId::new(uuid(100)));
     let vol = lines.iter().find(|l| l.measure == Measure::Volume).unwrap();
     assert!((vol.value - 7.65).abs() < 1e-9);
@@ -159,6 +162,7 @@ fn stair_too_steep_rejected() {
             base_level: LevelId::new(uuid(L0)),
             top_level: Some(LevelId::new(uuid(L1))),
             unconnected_height: None,
+            shape: Default::default(),
         },
     ) {
         ValidationResult::Invalid(m) => assert!(m.starts_with("stair.tread_too_shallow"), "{m}"),
@@ -271,6 +275,7 @@ fn family_mismatch_and_copy() {
             base_level: LevelId::new(uuid(L0)),
             top_level: Some(LevelId::new(uuid(L1))),
             unconnected_height: None,
+            shape: Default::default(),
         },
     ) {
         ValidationResult::Invalid(m) => {
@@ -290,6 +295,7 @@ fn family_mismatch_and_copy() {
                 base_level: LevelId::new(uuid(L0)),
                 top_level: Some(LevelId::new(uuid(L1))),
                 unconnected_height: None,
+                shape: Default::default(),
             }
         ),
         ValidationResult::Ok
@@ -303,4 +309,75 @@ fn family_mismatch_and_copy() {
         },
     );
     assert_eq!(h.project().stairs_computed().len(), 2);
+}
+
+#[test]
+fn stair_shapes_all_seven_derive_treads() {
+    // SA-048 owner picker: straight, L, U, spiral, curved, scissor,
+    // winder — each derives treads/volume in the core.
+    let cases = [
+        (StairShape::Straight, 5.1),
+        (StairShape::LShape, 5.1),
+        (StairShape::UShape, 5.1),
+        (StairShape::Spiral, 3.4),
+        (StairShape::Curved, 4.0),
+        (StairShape::Scissor, 5.1),
+        (StairShape::Winder, 5.1),
+    ];
+    for (shape, run) in cases {
+        let mut h = setup();
+        assert_eq!(
+            add(
+                &mut h,
+                100,
+                "Stair",
+                ElementKind::Stair {
+                    type_id: TypeId::new(uuid(STAIR_T)),
+                    start: pt(0.0, 0.0),
+                    end: pt(run, 0.0),
+                    base_level: LevelId::new(uuid(L0)),
+                    top_level: Some(LevelId::new(uuid(L1))),
+                    unconnected_height: None,
+                    shape,
+                }
+            ),
+            ValidationResult::Ok,
+            "{shape:?}"
+        );
+        let c = &h.project().stairs_computed()[0];
+        assert_eq!(c.shape, shape);
+        let expected_treads = if shape == StairShape::Scissor {
+            c.tread_count * 2
+        } else {
+            c.tread_count
+        };
+        assert_eq!(c.treads.len() as u32, expected_treads, "{shape:?}");
+        assert!(c.volume_m3 > 0.0, "{shape:?}");
+        assert!(c.tread_depth_m >= 0.20, "{shape:?} {}", c.tread_depth_m);
+        let top_z = c.treads.iter().map(|t| t.z_top_m).fold(0.0, f64::max);
+        assert!((top_z - 17.0 / 6.0).abs() < 1e-9, "{shape:?} {top_z}");
+        match shape {
+            StairShape::LShape | StairShape::Winder => {
+                assert!(c.treads.last().unwrap().y > 2.0, "{shape:?}");
+            }
+            StairShape::UShape => {
+                assert!(c.treads.last().unwrap().x < 1.0, "returns back");
+                assert!(c.treads.last().unwrap().y > 0.5);
+            }
+            StairShape::Spiral => {
+                // Constant centreline radius around the diameter centre.
+                for t in &c.treads {
+                    let r = ((t.x - 1.7).powi(2) + t.y.powi(2)).sqrt();
+                    assert!((r - 1.2).abs() < 1e-9, "{r}");
+                }
+            }
+            StairShape::Scissor => {
+                assert!((c.volume_m3 - 15.3).abs() < 1e-9, "{}", c.volume_m3);
+            }
+            _ => {}
+        }
+        if shape == StairShape::Winder {
+            assert!(c.treads.iter().any(|t| t.width_m > 1.4), "winder fans");
+        }
+    }
 }

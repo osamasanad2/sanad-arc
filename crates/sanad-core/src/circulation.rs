@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::bim::{polygon_signed_area, ElementKind, Point2, RoofShape, TypeKind};
+use crate::bim::{polygon_signed_area, ElementKind, Point2, RoofShape, StairShape, TypeKind};
 use crate::model::{ElementId, Project};
 
 /// Target maximum riser height for the geometric subdivision (m).
@@ -41,6 +41,36 @@ pub fn stair_steps(total_rise: f64, run: f64) -> StairSteps {
     }
 }
 
+/// SA-048 one derived tread (core geometry; UI/IFC only render it).
+/// `angle_rad` is the walking direction; width is across it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct StairTread {
+    pub x: f64,
+    pub y: f64,
+    pub angle_rad: f64,
+    pub width_m: f64,
+    pub depth_m: f64,
+    /// Absolute elevation of the tread top.
+    pub z_top_m: f64,
+}
+
+/// Walking-path length for a shape given the two-click run and the
+/// type width. Tread depth is derived over this path.
+pub fn stair_path_length(shape: StairShape, run: f64, width: f64) -> f64 {
+    match shape {
+        StairShape::Straight | StairShape::LShape | StairShape::Winder | StairShape::Scissor => run,
+        StairShape::UShape => run + width + 0.1,
+        StairShape::Spiral => {
+            let centreline = (run / 2.0 - width / 2.0).max(0.3);
+            2.0 * std::f64::consts::PI * centreline
+        }
+        StairShape::Curved => {
+            let centreline = (run - width / 2.0).max(0.3);
+            std::f64::consts::FRAC_PI_2 * centreline
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StairComputed {
     pub element_id: ElementId,
@@ -53,6 +83,9 @@ pub struct StairComputed {
     pub tread_depth_m: f64,
     /// Stepped solid volume (sum of tread boxes), m3.
     pub volume_m3: f64,
+    /// SA-048 plan shape + derived treads (all shapes).
+    pub shape: StairShape,
+    pub treads: Vec<StairTread>,
     /// Railing placeholder geometry: posts (base->top pairs flattened
     /// as segments) and handrails on both sides, world coordinates.
     pub railing_segments: Vec<[Point3; 2]>,
@@ -101,6 +134,151 @@ fn perimeter(boundary: &[Point2]) -> f64 {
         .sum()
 }
 
+/// SA-048: derive tread boxes for every plan shape from the two-click
+/// placement (start = entry, end = direction + overall run).
+#[allow(clippy::too_many_arguments)]
+fn stair_treads(
+    shape: StairShape,
+    start: (f64, f64),
+    end: (f64, f64),
+    width: f64,
+    tread_count: u32,
+    tread_depth: f64,
+    riser_height: f64,
+    base_z: f64,
+) -> Vec<StairTread> {
+    let run = ((end.0 - start.0).powi(2) + (end.1 - start.1).powi(2)).sqrt();
+    let u = ((end.0 - start.0) / run, (end.1 - start.1) / run);
+    let n = (-u.1, u.0);
+    let at = |along: f64, side: f64| {
+        (
+            start.0 + u.0 * along + n.0 * side,
+            start.1 + u.1 * along + n.1 * side,
+        )
+    };
+    let angle = u.1.atan2(u.0);
+    let mut out = Vec::new();
+    let mut push = |x: f64, y: f64, angle_rad: f64, w: f64, i: u32| {
+        out.push(StairTread {
+            x,
+            y,
+            angle_rad,
+            width_m: w,
+            depth_m: tread_depth,
+            z_top_m: base_z + (i + 1) as f64 * riser_height,
+        });
+    };
+    // Sample a centreline polyline by arc length (L / U / winder).
+    let sample_polyline = |points: &[(f64, f64)], out: &mut Vec<StairTread>| {
+        let mut lengths = Vec::new();
+        let mut total = 0.0;
+        for pair in points.windows(2) {
+            let len = ((pair[1].0 - pair[0].0).powi(2) + (pair[1].1 - pair[0].1).powi(2)).sqrt();
+            lengths.push(len);
+            total += len;
+        }
+        for i in 0..tread_count {
+            let target = (i as f64 + 0.5) / tread_count as f64 * total;
+            let mut acc = 0.0;
+            let mut placed = false;
+            for (seg, len) in lengths.iter().enumerate() {
+                if target <= acc + len || seg == lengths.len() - 1 {
+                    let f = if *len > 0.0 {
+                        (target - acc) / len
+                    } else {
+                        0.0
+                    };
+                    let a = points[seg];
+                    let b = points[seg + 1];
+                    let corner = shape == StairShape::Winder
+                        && (target - total / 2.0).abs() < tread_depth * 1.6;
+                    out.push(StairTread {
+                        x: a.0 + (b.0 - a.0) * f,
+                        y: a.1 + (b.1 - a.1) * f,
+                        angle_rad: (b.1 - a.1).atan2(b.0 - a.0),
+                        // Winder treads fan wider at the corner.
+                        width_m: if corner { width * 1.45 } else { width },
+                        depth_m: tread_depth,
+                        z_top_m: base_z + (i + 1) as f64 * riser_height,
+                    });
+                    placed = true;
+                    break;
+                }
+                acc += len;
+            }
+            debug_assert!(placed);
+        }
+    };
+    match shape {
+        StairShape::Straight => {
+            for i in 0..tread_count {
+                let (x, y) = at((i as f64 + 0.5) * tread_depth, 0.0);
+                push(x, y, angle, width, i);
+            }
+        }
+        StairShape::LShape | StairShape::Winder => {
+            let corner = at(run / 2.0, 0.0);
+            let top = at(run / 2.0, run / 2.0);
+            sample_polyline(&[start, corner, top], &mut out);
+        }
+        StairShape::UShape => {
+            let off = width / 2.0 + 0.05;
+            let a = at(0.0, -off);
+            let b = at(run / 2.0, -off);
+            let c = at(run / 2.0, off);
+            let d = at(0.0, off);
+            sample_polyline(&[a, b, c, d], &mut out);
+        }
+        StairShape::Scissor => {
+            // Two interleaved flights: one rises start->end on the
+            // left, the other end->start on the right.
+            let off = width / 2.0 + 0.05;
+            for i in 0..tread_count {
+                let (x, y) = at((i as f64 + 0.5) * tread_depth, -off);
+                push(x, y, angle, width, i);
+            }
+            for i in 0..tread_count {
+                let (x, y) = at(run - (i as f64 + 0.5) * tread_depth, off);
+                push(x, y, angle + std::f64::consts::PI, width, i);
+            }
+        }
+        StairShape::Spiral => {
+            let centre = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
+            let radius = (run / 2.0 - width / 2.0).max(0.3);
+            let start_angle = (start.1 - centre.1).atan2(start.0 - centre.0);
+            for i in 0..tread_count {
+                let f = (i as f64 + 0.5) / tread_count as f64;
+                let a = start_angle + f * 2.0 * std::f64::consts::PI;
+                push(
+                    centre.0 + radius * a.cos(),
+                    centre.1 + radius * a.sin(),
+                    a + std::f64::consts::FRAC_PI_2,
+                    width,
+                    i,
+                );
+            }
+        }
+        StairShape::Curved => {
+            // Centre left of entry at radius = run; quarter turn.
+            let centre = at(0.0, run);
+            let radius = (run - width / 2.0).max(0.3);
+            let start_angle = (start.1 - centre.1).atan2(start.0 - centre.0);
+            for i in 0..tread_count {
+                let f = (i as f64 + 0.5) / tread_count as f64;
+                let a = start_angle + f * std::f64::consts::FRAC_PI_2;
+                push(
+                    centre.0 + radius * a.cos(),
+                    centre.1 + radius * a.sin(),
+                    a + std::f64::consts::FRAC_PI_2,
+                    width,
+                    i,
+                );
+            }
+        }
+    }
+    out
+}
+
 impl Project {
     pub fn stairs_computed(&self) -> Vec<StairComputed> {
         let mut out = Vec::new();
@@ -112,6 +290,7 @@ impl Project {
                 base_level,
                 top_level,
                 unconnected_height,
+                shape,
             } = element.kind()
             else {
                 continue;
@@ -125,37 +304,62 @@ impl Project {
             };
             let base_z = self.level(*base_level).map_or(0.0, |l| l.elevation.value());
             let run = start.distance_to(end);
-            let steps = stair_steps(rise, run);
-            let n = steps.riser_count as f64;
-            // Sum of tread boxes: widths x tread x riser*(1+..+n-1).
-            let volume = width * steps.tread_depth * steps.riser_height * n * (n - 1.0) / 2.0;
-            // Railing placeholders: posts every ~4 treads + ends, both
-            // sides, plus a sloped handrail segment per side.
-            let ux = (end.x.value() - start.x.value()) / run;
-            let uy = (end.y.value() - start.y.value()) / run;
-            let (nx, ny) = (-uy, ux);
+            let path = stair_path_length(*shape, run, width);
+            let steps = stair_steps(rise, path);
+            let treads = stair_treads(
+                *shape,
+                (start.x.value(), start.y.value()),
+                (end.x.value(), end.y.value()),
+                width,
+                steps.tread_count,
+                steps.tread_depth,
+                steps.riser_height,
+                base_z,
+            );
+            // Stepped solid volume: sum of tread boxes down to base.
+            let volume: f64 = treads
+                .iter()
+                .map(|t| t.width_m * t.depth_m * (t.z_top_m - base_z))
+                .sum();
+            // Railing placeholders along both tread edges: posts
+            // every ~4 treads plus handrail segments between them.
             let mut segments = Vec::new();
-            for side in [-1.0, 1.0] {
-                let offset = side * (width / 2.0 - 0.03);
-                let at = |along: f64, z: f64| Point3 {
-                    x: start.x.value() + ux * along + nx * offset,
-                    y: start.y.value() + uy * along + ny * offset,
-                    z,
-                };
-                let mut i = 0;
-                loop {
-                    let along = (i as f64 * steps.tread_depth).min(run);
-                    let tread_z = base_z + ((i + 1) as f64 * steps.riser_height).min(rise);
-                    segments.push([at(along, tread_z), at(along, tread_z + RAILING_HEIGHT_M)]);
-                    if i >= steps.tread_count {
-                        break;
+            let flight_len = if *shape == StairShape::Scissor {
+                steps.tread_count as usize
+            } else {
+                treads.len()
+            };
+            for flight in treads.chunks(flight_len.max(1)) {
+                for side in [-1.0, 1.0] {
+                    let mut prev_top: Option<Point3> = None;
+                    let mut i = 0;
+                    loop {
+                        if flight.is_empty() {
+                            break;
+                        }
+                        let tread = flight[i.min(flight.len() - 1)];
+                        let offset = side * (tread.width_m / 2.0 - 0.03);
+                        let (nx, ny) = (-tread.angle_rad.sin(), tread.angle_rad.cos());
+                        let base = Point3 {
+                            x: tread.x + nx * offset,
+                            y: tread.y + ny * offset,
+                            z: tread.z_top_m,
+                        };
+                        let top = Point3 {
+                            z: tread.z_top_m + RAILING_HEIGHT_M,
+                            ..base
+                        };
+                        segments.push([base, top]);
+                        if let Some(prev) = prev_top {
+                            segments.push([prev, top]);
+                        }
+                        prev_top = Some(top);
+                        if i >= flight.len() - 1 {
+                            break;
+                        }
+                        i = (i + 4).min(flight.len() - 1);
                     }
-                    i = (i + 4).min(steps.tread_count);
                 }
-                segments.push([
-                    at(0.0, base_z + steps.riser_height + RAILING_HEIGHT_M),
-                    at(run, base_z + rise + RAILING_HEIGHT_M),
-                ]);
             }
             out.push(StairComputed {
                 element_id: element.id(),
@@ -167,6 +371,8 @@ impl Project {
                 tread_count: steps.tread_count,
                 tread_depth_m: steps.tread_depth,
                 volume_m3: volume,
+                shape: *shape,
+                treads,
                 railing_segments: segments,
             });
         }

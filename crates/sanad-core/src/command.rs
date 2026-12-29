@@ -10,6 +10,7 @@ use crate::bim::{
 };
 use crate::components::catalog_entry;
 use crate::flow::{evaluate as evaluate_flow, FlowGeometry, FlowGraph};
+use crate::import::ImportPlan;
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
@@ -298,6 +299,14 @@ pub enum Command {
         id: TypeId,
         kind: TypeKind,
     },
+    /// Set/clear one type parameter (SA-047 studio definition edits).
+    /// Candidate validation re-checks the whole project, so an invalid
+    /// studio definition is rejected untouched.
+    SetTypeParameter {
+        type_id: TypeId,
+        key: String,
+        value: Option<crate::bim::ParameterValue>,
+    },
     /// Bake a Sanad Flow graph into real BIM elements (SA-037): the
     /// core evaluates the graph, then creates every terminal geometry
     /// item as a wall/component element in ONE command (one
@@ -313,6 +322,15 @@ pub enum Command {
         wall_type: Option<TypeId>,
         component_types: BTreeMap<String, TypeId>,
         name_prefix: String,
+    },
+    /// Import a parsed exchange file (SA-048 IFC/OBJ/glTF/STL/DXF/
+    /// FBX) as ONE atomic batch: levels/materials/types merge with
+    /// existing definitions by name (references remapped), elements
+    /// are added candidate-validated, and re-importing the same file
+    /// (deterministic ids) is an idempotent no-op. A partial
+    /// duplicate batch is rejected untouched.
+    ImportBatch {
+        plan: ImportPlan,
     },
 }
 
@@ -402,6 +420,269 @@ fn baked_flow_elements(
         built.push(Element::with_kind(*id, name, kind, parameters));
     }
     Ok(built)
+}
+
+/// Merge an import plan into a candidate project: existing
+/// levels/materials/types with the same name are reused (element and
+/// type references remapped), new definitions are added, then the
+/// imported elements. Returns the candidate and the remapped
+/// elements (for idempotent-replay comparison).
+fn import_candidate(
+    project: &Project,
+    plan: &ImportPlan,
+) -> Result<(Project, Vec<Element>), String> {
+    if !project.is_initialized() {
+        return Err("project.not_initialized: create a project before importing".into());
+    }
+    if plan.elements.is_empty() {
+        return Err("import.empty: import plan contains no elements".into());
+    }
+    let mut candidate = project.clone();
+    let mut level_map: std::collections::HashMap<LevelId, LevelId> = Default::default();
+    for level in &plan.levels {
+        if let Some(existing) = candidate
+            .levels()
+            .iter()
+            .find(|l| l.id == level.id || l.name.eq_ignore_ascii_case(level.name.trim()))
+        {
+            level_map.insert(level.id, existing.id);
+        } else {
+            candidate.add_level(level.clone());
+            level_map.insert(level.id, level.id);
+        }
+    }
+    let mut material_map: std::collections::HashMap<
+        crate::bim::MaterialId,
+        crate::bim::MaterialId,
+    > = Default::default();
+    for material in &plan.materials {
+        if let Some(existing) = candidate
+            .materials()
+            .iter()
+            .find(|m| m.id == material.id || m.name.eq_ignore_ascii_case(material.name.trim()))
+        {
+            material_map.insert(material.id, existing.id);
+        } else {
+            candidate.add_material(material.clone());
+            material_map.insert(material.id, material.id);
+        }
+    }
+    let mut type_map: std::collections::HashMap<TypeId, TypeId> = Default::default();
+    for element_type in &plan.types {
+        let mut kind = element_type.kind.clone();
+        if let Some(material_id) = kind.material_id() {
+            if let Some(mapped) = material_map.get(&material_id) {
+                kind.set_material_id(Some(*mapped));
+            }
+        }
+        if let Some(existing) = candidate.types().iter().find(|t| {
+            t.id == element_type.id
+                || (t.name.eq_ignore_ascii_case(element_type.name.trim())
+                    && t.kind.family() == kind.family())
+        }) {
+            type_map.insert(element_type.id, existing.id);
+        } else {
+            let mut merged = element_type.clone();
+            merged.kind = kind;
+            candidate.add_type(merged);
+            type_map.insert(element_type.id, element_type.id);
+        }
+    }
+    let remap_level = |id: LevelId| level_map.get(&id).copied().unwrap_or(id);
+    let remap_opt_level = |id: Option<LevelId>| id.map(remap_level);
+    let remap_type = |id: TypeId| type_map.get(&id).copied().unwrap_or(id);
+    let mut elements = Vec::with_capacity(plan.elements.len());
+    for imported in &plan.elements {
+        let kind = match &imported.kind {
+            ElementKind::Generic => ElementKind::Generic,
+            ElementKind::Wall {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+            } => ElementKind::Wall {
+                type_id: remap_type(*type_id),
+                start: *start,
+                end: *end,
+                base_level: remap_level(*base_level),
+                top_level: remap_opt_level(*top_level),
+                unconnected_height: *unconnected_height,
+            },
+            ElementKind::Floor {
+                type_id,
+                level,
+                boundary,
+            } => ElementKind::Floor {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                boundary: boundary.clone(),
+            },
+            ElementKind::Column {
+                type_id,
+                base_level,
+                top_level,
+                unconnected_height,
+                position,
+                rotation,
+            } => ElementKind::Column {
+                type_id: remap_type(*type_id),
+                base_level: remap_level(*base_level),
+                top_level: remap_opt_level(*top_level),
+                unconnected_height: *unconnected_height,
+                position: *position,
+                rotation: *rotation,
+            },
+            ElementKind::Beam {
+                type_id,
+                level,
+                start,
+                end,
+                elevation_offset,
+            } => ElementKind::Beam {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                start: *start,
+                end: *end,
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Door {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            } => ElementKind::Door {
+                type_id: remap_type(*type_id),
+                host_wall: *host_wall,
+                offset_along_wall: *offset_along_wall,
+            },
+            ElementKind::Window {
+                type_id,
+                host_wall,
+                offset_along_wall,
+            } => ElementKind::Window {
+                type_id: remap_type(*type_id),
+                host_wall: *host_wall,
+                offset_along_wall: *offset_along_wall,
+            },
+            ElementKind::Room {
+                level,
+                location,
+                upper_limit,
+                limit_offset,
+                boundary_location,
+            } => ElementKind::Room {
+                level: remap_level(*level),
+                location: *location,
+                upper_limit: remap_opt_level(*upper_limit),
+                limit_offset: *limit_offset,
+                boundary_location: *boundary_location,
+            },
+            ElementKind::RoomSeparator { level, start, end } => ElementKind::RoomSeparator {
+                level: remap_level(*level),
+                start: *start,
+                end: *end,
+            },
+            ElementKind::Stair {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+                shape,
+            } => ElementKind::Stair {
+                type_id: remap_type(*type_id),
+                start: *start,
+                end: *end,
+                base_level: remap_level(*base_level),
+                top_level: remap_opt_level(*top_level),
+                unconnected_height: *unconnected_height,
+                shape: *shape,
+            },
+            ElementKind::Roof {
+                type_id,
+                level,
+                boundary,
+                shape,
+                pitch,
+                elevation_offset,
+            } => ElementKind::Roof {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                boundary: boundary.clone(),
+                shape: *shape,
+                pitch: *pitch,
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Ramp {
+                type_id,
+                start,
+                end,
+                base_level,
+                top_level,
+                unconnected_height,
+            } => ElementKind::Ramp {
+                type_id: remap_type(*type_id),
+                start: *start,
+                end: *end,
+                base_level: remap_level(*base_level),
+                top_level: remap_opt_level(*top_level),
+                unconnected_height: *unconnected_height,
+            },
+            ElementKind::Ceiling {
+                type_id,
+                level,
+                boundary,
+                elevation_offset,
+            } => ElementKind::Ceiling {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                boundary: boundary.clone(),
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Component {
+                type_id,
+                level,
+                position,
+                rotation,
+                elevation_offset,
+            } => ElementKind::Component {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                position: *position,
+                rotation: *rotation,
+                elevation_offset: *elevation_offset,
+            },
+            ElementKind::Mesh {
+                type_id,
+                level,
+                vertices,
+                faces,
+            } => ElementKind::Mesh {
+                type_id: remap_type(*type_id),
+                level: remap_opt_level(*level),
+                vertices: vertices.clone(),
+                faces: faces.clone(),
+            },
+            ElementKind::Discipline {
+                type_id,
+                level,
+                shape,
+            } => ElementKind::Discipline {
+                type_id: remap_type(*type_id),
+                level: remap_level(*level),
+                shape: shape.clone(),
+            },
+        };
+        elements.push(Element::with_kind(
+            imported.id,
+            imported.name.clone(),
+            kind,
+            imported.parameters.clone(),
+        ));
+    }
+    Ok((candidate, elements))
 }
 
 fn invalid(message: String) -> ValidationResult {
@@ -598,6 +879,7 @@ fn copied_element(
             base_level,
             top_level,
             unconnected_height,
+            shape,
         } => ElementKind::Stair {
             type_id: *type_id,
             start: shift(start)?,
@@ -605,6 +887,7 @@ fn copied_element(
             base_level: *base_level,
             top_level: *top_level,
             unconnected_height: *unconnected_height,
+            shape: *shape,
         },
         ElementKind::Roof {
             type_id,
@@ -947,6 +1230,7 @@ fn copied_to_level(
                 end,
                 top_level,
                 unconnected_height,
+                shape,
                 ..
             } => {
                 let (top_level, unconnected_height) = span(*top_level, *unconnected_height);
@@ -957,6 +1241,7 @@ fn copied_to_level(
                     base_level: target_level,
                     top_level,
                     unconnected_height,
+                    shape: *shape,
                 }
             }
             ElementKind::Roof {
@@ -1160,6 +1445,7 @@ fn transform_kind(
             base_level,
             top_level,
             unconnected_height,
+            shape,
         } => ElementKind::Stair {
             type_id: *type_id,
             start: point(*start)?,
@@ -1167,6 +1453,7 @@ fn transform_kind(
             base_level: *base_level,
             top_level: *top_level,
             unconnected_height: *unconnected_height,
+            shape: *shape,
         },
         ElementKind::Roof {
             type_id,
@@ -2290,6 +2577,41 @@ impl Command {
                     }
                 })
             }
+            Command::ImportBatch { plan } => {
+                let (mut candidate, elements) = match import_candidate(project, plan) {
+                    Ok(pair) => pair,
+                    Err(message) => return invalid(message),
+                };
+                let present = elements
+                    .iter()
+                    .filter(|el| project.elements().iter().any(|e| e.id() == el.id()))
+                    .count();
+                if present == elements.len() {
+                    let identical = elements
+                        .iter()
+                        .all(|el| project.elements().iter().any(|e| e == el));
+                    return if identical {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(
+                            "id.duplicate: import ids already exist with different data; rename or delete the earlier import first"
+                                .into(),
+                        )
+                    };
+                }
+                if present > 0 {
+                    return invalid(
+                        "id.duplicate: some import ids already exist; batch not applied".into(),
+                    );
+                }
+                for element in elements {
+                    candidate.add_element(element);
+                }
+                match candidate.validate() {
+                    Ok(()) => ValidationResult::Ok,
+                    Err(message) => invalid(message),
+                }
+            }
             Command::UpdateTypeKind { id, kind } => {
                 if !project.is_initialized() {
                     return invalid("project.not_initialized: project not initialized".into());
@@ -2304,6 +2626,25 @@ impl Command {
                 let id = *id;
                 validate_candidate(project, |c| {
                     c.replace_type_kind(id, kind);
+                })
+            }
+            Command::SetTypeParameter {
+                type_id,
+                key,
+                value,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if key.trim().is_empty() {
+                    return invalid("parameter.key_empty: parameter key is empty".into());
+                }
+                if !project.types().iter().any(|t| t.id == *type_id) {
+                    return invalid("type.not_found: type not found".into());
+                }
+                let (type_id, key, value) = (*type_id, key.clone(), value.clone());
+                validate_candidate(project, |c| {
+                    c.set_type_parameter(type_id, key, value);
                 })
             }
         }
@@ -2830,8 +3171,31 @@ impl CommandBus {
                 }
                 ValidationResult::Ok
             }
+            Command::ImportBatch { plan } => {
+                let (mut candidate, elements) = import_candidate(project, plan)
+                    .expect("validation guaranteed the import merges");
+                if elements
+                    .iter()
+                    .all(|el| project.elements().iter().any(|e| e.id() == el.id()))
+                {
+                    return ValidationResult::Ok; // idempotent re-import
+                }
+                for element in elements {
+                    candidate.add_element(element);
+                }
+                *project = candidate;
+                ValidationResult::Ok
+            }
             Command::UpdateTypeKind { id, kind } => {
                 project.replace_type_kind(*id, kind.clone());
+                ValidationResult::Ok
+            }
+            Command::SetTypeParameter {
+                type_id,
+                key,
+                value,
+            } => {
+                project.set_type_parameter(*type_id, key.clone(), value.clone());
                 ValidationResult::Ok
             }
         }

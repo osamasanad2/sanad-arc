@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::bim::{ElementKind, Point2, TypeKind};
+use crate::bim::{ElementKind, ParameterValue, Parameters, Point2, TypeKind};
 use crate::model::{ElementId, Project};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,10 +111,189 @@ pub fn catalog_entry(key: &str) -> Option<ComponentCatalogEntry> {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ComponentPart {
-    pub shape: &'static str, // box | cylinder | sphere
-    pub center: [f64; 3],    // local metres, origin at footprint centre/base
+    pub shape: String,    // box|cylinder|sphere|cone|torus|wedge|wheel|prism|lathe
+    pub center: [f64; 3], // local metres, origin at footprint centre/base
     pub size: [f64; 3],
-    pub role: &'static str,
+    pub role: String,
+    /// SA-047 studio part rotation, radians XYZ (empty = none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotation: Vec<f64>,
+    /// SA-047 studio part colour override (#rrggbb).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// SA-047 prism footprint / lathe profile, normalised pairs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile: Vec<[f64; 2]>,
+}
+
+impl ComponentPart {
+    fn simple(shape: &str, center: [f64; 3], size: [f64; 3], role: &str) -> Self {
+        Self {
+            shape: shape.into(),
+            center,
+            size,
+            role: role.into(),
+            rotation: Vec::new(),
+            color: None,
+            profile: Vec::new(),
+        }
+    }
+}
+
+/// SA-047 Create Component studio definition, stored as JSON text in the
+/// type parameter `studio_definition`. Part centre/size are fractions of
+/// the type width/depth/height (centre x/y in -0.5..0.5 footprint space,
+/// z from base 0), so width/depth/height stay parametric exactly like
+/// catalog components. The core validates and derives parts; the UI
+/// never invents instance geometry.
+pub const STUDIO_DEFINITION_PARAM: &str = "studio_definition";
+pub const CUSTOM_COMPONENT_PREFIX: &str = "custom:";
+pub const STUDIO_SHAPES: &[&str] = &[
+    "box", "cylinder", "sphere", "cone", "torus", "wedge", "wheel", "prism", "lathe",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioDefinition {
+    pub category: String,
+    pub parts: Vec<ComponentPart>, // normalised fractions, unscaled
+}
+
+pub fn is_custom_component(key: &str) -> bool {
+    key.starts_with(CUSTOM_COMPONENT_PREFIX) && key.len() > CUSTOM_COMPONENT_PREFIX.len()
+}
+
+fn def_err(msg: &str) -> String {
+    format!("type.component_definition_invalid: {msg}")
+}
+
+/// Parse + validate a studio definition. Stable error prefix on failure.
+pub fn parse_studio_definition(text: &str) -> Result<StudioDefinition, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| def_err(&format!("not JSON ({e})")))?;
+    if v.get("version").and_then(|x| x.as_u64()) != Some(1) {
+        return Err(def_err("version must be 1"));
+    }
+    let category = v
+        .get("category")
+        .and_then(|x| x.as_str())
+        .filter(|c| !c.trim().is_empty() && c.len() <= 60)
+        .unwrap_or("Custom")
+        .to_string();
+    let raw = v
+        .get("parts")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| def_err("parts must be an array"))?;
+    if raw.is_empty() || raw.len() > 500 {
+        return Err(def_err("parts must contain 1..=500 entries"));
+    }
+    let triple = |p: &serde_json::Value, k: &str| -> Result<[f64; 3], String> {
+        let a = p
+            .get(k)
+            .and_then(|x| x.as_array())
+            .ok_or_else(|| def_err(&format!("part {k} must be [x,y,z]")))?;
+        if a.len() != 3 {
+            return Err(def_err(&format!("part {k} must have 3 numbers")));
+        }
+        let mut out = [0.0; 3];
+        for (i, n) in a.iter().enumerate() {
+            out[i] = n
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| def_err(&format!("part {k} must be finite numbers")))?;
+        }
+        Ok(out)
+    };
+    let mut parts = Vec::new();
+    for p in raw {
+        let shape = p.get("shape").and_then(|x| x.as_str()).unwrap_or("");
+        if !STUDIO_SHAPES.contains(&shape) {
+            return Err(def_err(&format!("unknown part shape '{shape}'")));
+        }
+        let center = triple(p, "center")?;
+        let size = triple(p, "size")?;
+        if size.iter().any(|x| *x <= 0.0 || *x > 4.0) || center.iter().any(|x| x.abs() > 4.0) {
+            return Err(def_err("part size must be in (0,4] and centre within 4"));
+        }
+        let role = p
+            .get("role")
+            .and_then(|x| x.as_str())
+            .filter(|r| !r.is_empty() && r.len() <= 40)
+            .unwrap_or("fabric")
+            .to_string();
+        let rotation = match p.get("rotation") {
+            None => Vec::new(),
+            Some(_) => triple(p, "rotation")?.to_vec(),
+        };
+        let color = match p.get("color").and_then(|x| x.as_str()) {
+            None => None,
+            Some(c)
+                if c.len() == 7
+                    && c.starts_with('#')
+                    && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) =>
+            {
+                Some(c.to_string())
+            }
+            Some(_) => return Err(def_err("part color must be #rrggbb")),
+        };
+        let mut profile = Vec::new();
+        if let Some(prof) = p.get("profile") {
+            let arr = prof
+                .as_array()
+                .ok_or_else(|| def_err("profile must be an array"))?;
+            if arr.len() > 128 {
+                return Err(def_err("profile exceeds 128 points"));
+            }
+            for pt in arr {
+                let a = pt
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| def_err("profile points must be [x,y]"))?;
+                let x = a[0].as_f64().filter(|x| x.is_finite());
+                let y = a[1].as_f64().filter(|x| x.is_finite());
+                match (x, y) {
+                    (Some(x), Some(y)) if x.abs() <= 4.0 && y.abs() <= 4.0 => profile.push([x, y]),
+                    _ => return Err(def_err("profile points must be finite within 4")),
+                }
+            }
+        }
+        if (shape == "prism" && profile.len() < 3) || (shape == "lathe" && profile.len() < 2) {
+            return Err(def_err("prism needs >=3 and lathe >=2 profile points"));
+        }
+        parts.push(ComponentPart {
+            shape: shape.into(),
+            center,
+            size,
+            role,
+            rotation,
+            color,
+            profile,
+        });
+    }
+    Ok(StudioDefinition { category, parts })
+}
+
+pub fn studio_definition_of(parameters: &Parameters) -> Option<Result<StudioDefinition, String>> {
+    match parameters.get(STUDIO_DEFINITION_PARAM) {
+        Some(ParameterValue::Text(text)) => Some(parse_studio_definition(text)),
+        Some(_) => Some(Err(def_err("studio_definition must be text"))),
+        None => None,
+    }
+}
+
+/// Scale a validated studio definition to type dimensions (metres).
+pub fn studio_parts(def: &StudioDefinition, w: f64, d: f64, h: f64) -> Vec<ComponentPart> {
+    def.parts
+        .iter()
+        .map(|p| ComponentPart {
+            shape: p.shape.clone(),
+            center: [p.center[0] * w, p.center[1] * d, p.center[2] * h],
+            size: [p.size[0] * w, p.size[1] * d, p.size[2] * h],
+            role: p.role.clone(),
+            rotation: p.rotation.clone(),
+            color: p.color.clone(),
+            profile: p.profile.clone(),
+        })
+        .collect()
 }
 
 fn bx(
@@ -130,12 +309,12 @@ fn bx(
     sz: f64,
     role: &'static str,
 ) {
-    parts.push(ComponentPart {
-        shape: "box",
-        center: [cx * w, cy * d, cz * h],
-        size: [sx * w, sy * d, sz * h],
+    parts.push(ComponentPart::simple(
+        "box",
+        [cx * w, cy * d, cz * h],
+        [sx * w, sy * d, sz * h],
         role,
-    });
+    ));
 }
 fn cyl(
     parts: &mut Vec<ComponentPart>,
@@ -149,12 +328,12 @@ fn cyl(
     sz: f64,
     role: &'static str,
 ) {
-    parts.push(ComponentPart {
-        shape: "cylinder",
-        center: [cx * w, cy * d, cz * h],
-        size: [r * w.min(d), r * w.min(d), sz * h],
+    parts.push(ComponentPart::simple(
+        "cylinder",
+        [cx * w, cy * d, cz * h],
+        [r * w.min(d), r * w.min(d), sz * h],
         role,
-    });
+    ));
 }
 fn sph(
     parts: &mut Vec<ComponentPart>,
@@ -169,12 +348,12 @@ fn sph(
     sz: f64,
     role: &'static str,
 ) {
-    parts.push(ComponentPart {
-        shape: "sphere",
-        center: [cx * w, cy * d, cz * h],
-        size: [sx * w, sy * d, sz * h],
+    parts.push(ComponentPart::simple(
+        "sphere",
+        [cx * w, cy * d, cz * h],
+        [sx * w, sy * d, sz * h],
         role,
-    });
+    ));
 }
 
 /// Deterministic low-poly parts scaled to the type dimensions.
@@ -239,12 +418,12 @@ pub fn component_parts(key: &str, w: f64, d: f64, h: f64) -> Vec<ComponentPart> 
             bx(&mut p, w, d, h, -0.05, 0.0, 0.78, 0.52, 0.86, 0.42, "glass");
             for (x, y) in [(-0.34, -0.48), (0.34, -0.48), (-0.34, 0.48), (0.34, 0.48)] {
                 // wheels: cylinder axis across car (UI rotates cylinder to Y)
-                p.push(ComponentPart {
-                    shape: "wheel",
-                    center: [x * w, y * d, 0.22 * h],
-                    size: [0.16 * w, 0.1 * d, 0.44 * h],
-                    role: "dark",
-                });
+                p.push(ComponentPart::simple(
+                    "wheel",
+                    [x * w, y * d, 0.22 * h],
+                    [0.16 * w, 0.1 * d, 0.44 * h],
+                    "dark",
+                ));
             }
         }
         "tree" | "plant" => {
@@ -346,16 +525,20 @@ impl Project {
             else {
                 continue;
             };
-            let Some(TypeKind::Component {
+            let Some(element_type) = self.type_by_id(*type_id) else {
+                continue;
+            };
+            let TypeKind::Component {
                 component,
                 width,
                 depth,
                 height,
                 ..
-            }) = self.type_by_id(*type_id).map(|t| &t.kind)
+            } = &element_type.kind
             else {
                 continue;
             };
+            let studio = studio_definition_of(&element_type.parameters).and_then(|r| r.ok());
             let (w, d, h) = (width.value(), depth.value(), height.value());
             let (sin, cos) = rotation.value().sin_cos();
             let footprint = [
@@ -376,8 +559,10 @@ impl Project {
             out.push(ComponentComputed {
                 element_id: element.id(),
                 key: component.clone(),
-                category: catalog_entry(component)
-                    .map(|c| c.category.to_string())
+                category: studio
+                    .as_ref()
+                    .map(|d| d.category.clone())
+                    .or_else(|| catalog_entry(component).map(|c| c.category.to_string()))
                     .unwrap_or_else(|| "Component".into()),
                 width_m: w,
                 depth_m: d,
@@ -385,7 +570,10 @@ impl Project {
                 footprint_area_m2: w * d,
                 volume_m3: w * d * h,
                 footprint,
-                parts: component_parts(component, w, d, h),
+                parts: match &studio {
+                    Some(def) => studio_parts(def, w, d, h),
+                    None => component_parts(component, w, d, h),
+                },
             });
         }
         out
@@ -505,5 +693,116 @@ mod tests {
         };
         assert!(matches!(CommandBus::apply(&bad, &mut project),
             ValidationResult::Invalid(m) if m.contains("type.component_unknown")));
+    }
+
+    #[test]
+    fn studio_custom_component_scales_and_reedits() {
+        use crate::bim::{
+            ElementKind, LevelId, ParameterValue, Parameters, Point2, TypeId, TypeKind,
+        };
+        use crate::command::{Command, CommandBus, ValidationResult};
+        use crate::model::ElementId;
+        use crate::units::{Angle, Length, Quantity};
+        use uuid::Uuid;
+        let u = |n: u128| Uuid::from_u128(n);
+        let len = |v: f64| Quantity::<Length>::try_new(v).unwrap();
+        let def = r##"{"version":1,"category":"Furniture","parts":[
+          {"shape":"box","center":[0,0,0.25],"size":[1,0.9,0.5],"role":"fabric","color":"#336699"},
+          {"shape":"cylinder","center":[-0.4,0.4,0.05],"size":[0.05,0.05,0.1],"role":"dark"},
+          {"shape":"prism","center":[0,0,0.8],"size":[0.8,0.6,0.2],"role":"accent",
+           "profile":[[-0.5,-0.5],[0.5,-0.5],[0,0.5]]}]}"##;
+        // Parser known answers + rejections.
+        let parsed = parse_studio_definition(def).unwrap();
+        assert_eq!(parsed.parts.len(), 3);
+        assert!(parse_studio_definition("{}")
+            .unwrap_err()
+            .contains("type.component_definition_invalid"));
+        assert!(parse_studio_definition(
+            r#"{"version":1,"parts":[{"shape":"blob","center":[0,0,0],"size":[1,1,1]}]}"#
+        )
+        .unwrap_err()
+        .contains("unknown part shape"));
+        let mut project = Project::empty();
+        macro_rules! apply {
+            ($c:expr) => {
+                assert_eq!(CommandBus::apply(&$c, &mut project), ValidationResult::Ok)
+            };
+        }
+        apply!(Command::CreateProject {
+            id: u(1),
+            name: "P".into()
+        });
+        apply!(Command::CreateLevel {
+            id: LevelId::new(u(10)),
+            name: "L0".into(),
+            elevation: len(0.0)
+        });
+        let mut params = Parameters::new();
+        params.insert(
+            STUDIO_DEFINITION_PARAM.into(),
+            ParameterValue::Text(def.into()),
+        );
+        apply!(Command::CreateType {
+            id: TypeId::new(u(40)),
+            name: "My Sofa".into(),
+            kind: TypeKind::Component {
+                component: "custom:my-sofa".into(),
+                width: len(2.0),
+                depth: len(1.0),
+                height: len(1.0),
+                material_id: None
+            },
+            parameters: params
+        });
+        apply!(Command::AddBimElement {
+            id: ElementId::new(u(100)),
+            name: "My Sofa".into(),
+            kind: ElementKind::Component {
+                type_id: TypeId::new(u(40)),
+                level: LevelId::new(u(10)),
+                position: Point2::new(0.0, 0.0).unwrap(),
+                rotation: Quantity::<Angle>::try_new(0.0).unwrap(),
+                elevation_offset: len(0.0)
+            },
+            parameters: Parameters::new()
+        });
+        let computed = project.components_computed();
+        assert_eq!(computed[0].category, "Furniture");
+        assert_eq!(computed[0].parts.len(), 3);
+        // Normalised box scales to type W/D/H: 2 x 0.9 x 0.5 m.
+        assert!((computed[0].parts[0].size[0] - 2.0).abs() < 1e-9);
+        assert!((computed[0].parts[0].size[1] - 0.9).abs() < 1e-9);
+        assert_eq!(computed[0].parts[0].color.as_deref(), Some("#336699"));
+        // Re-edit definition via SetTypeParameter; invalid edit rejected.
+        let def2 = def.replace("\"box\"", "\"sphere\"");
+        apply!(Command::SetTypeParameter {
+            type_id: TypeId::new(u(40)),
+            key: STUDIO_DEFINITION_PARAM.into(),
+            value: Some(ParameterValue::Text(def2))
+        });
+        assert_eq!(project.components_computed()[0].parts[0].shape, "sphere");
+        let bad = Command::SetTypeParameter {
+            type_id: TypeId::new(u(40)),
+            key: STUDIO_DEFINITION_PARAM.into(),
+            value: Some(ParameterValue::Text("{}".into())),
+        };
+        assert!(matches!(CommandBus::apply(&bad, &mut project),
+            ValidationResult::Invalid(m) if m.contains("component_definition")));
+        assert_eq!(project.components_computed()[0].parts[0].shape, "sphere");
+        // Custom key without definition is rejected at creation.
+        let orphan = Command::CreateType {
+            id: TypeId::new(u(41)),
+            name: "X".into(),
+            kind: TypeKind::Component {
+                component: "custom:x".into(),
+                width: len(1.0),
+                depth: len(1.0),
+                height: len(1.0),
+                material_id: None,
+            },
+            parameters: Parameters::new(),
+        };
+        assert!(matches!(CommandBus::apply(&orphan, &mut project),
+            ValidationResult::Invalid(m) if m.contains("component_definition_missing")));
     }
 }

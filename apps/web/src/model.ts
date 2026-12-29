@@ -2,6 +2,13 @@
 // response DTOs only; the Rust core remains the source of truth.
 
 export type Point = { x: number; y: number };
+/** SA-048 stair plan shapes (core-derived treads per shape). */
+export type StairShape = 'straight' | 'l_shape' | 'u_shape' | 'spiral'
+  | 'curved' | 'scissor' | 'winder';
+export type StairTreadState = {
+  x: number; y: number; angle_rad: number; width_m: number;
+  depth_m: number; z_top_m: number;
+};
 export type ElementKind =
   | { kind: 'generic' }
   | {
@@ -35,7 +42,10 @@ export type ElementKind =
   | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
       limit_offset: number; boundary_location: 'finish_face' | 'centerline' }
   | { kind: 'room_separator'; level: string; start: Point; end: Point }
-  | { kind: 'stair' | 'ramp'; type_id: string; start: Point; end: Point;
+  | { kind: 'stair'; type_id: string; start: Point; end: Point;
+      base_level: string; top_level: string | null; unconnected_height: number | null;
+      shape?: StairShape }
+  | { kind: 'ramp'; type_id: string; start: Point; end: Point;
       base_level: string; top_level: string | null; unconnected_height: number | null }
   | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
@@ -118,6 +128,7 @@ export type StairComputedState = {
   element_id: string; total_rise_m: number; run_m: number; width_m: number;
   riser_count: number; riser_height_m: number; tread_count: number;
   tread_depth_m: number; volume_m3: number; railing_segments: [Point3, Point3][];
+  shape?: StairShape; treads?: StairTreadState[];
 };
 export type RoofComputedState = {
   element_id: string; shape: 'flat' | 'gable' | 'hip'; pitch_rad: number;
@@ -164,13 +175,16 @@ export type ProjectState = {
   meshes?: MeshComputedState[];
   discipline_catalog?: DisciplineCatalogEntry[];
   disciplines?: DisciplineComputedState[];
+  warnings?: { code: string; severity: string; element_id: string;
+    element_name: string; message: string }[];
 };
 export type ComponentCatalogEntry = {
   key: string; name: string; category: string; width_m: number; depth_m: number;
   height_m: number; elevation_offset_m: number; symbol: string;
 };
 export type ComponentPart = { shape: string; center: [number, number, number];
-  size: [number, number, number]; role: string };
+  size: [number, number, number]; role: string;
+  rotation?: number[]; color?: string; profile?: [number, number][] };
 export type ComponentComputedState = {
   element_id: string; key: string; category: string; width_m: number;
   depth_m: number; height_m: number; footprint_area_m2: number; volume_m3: number;
@@ -241,8 +255,23 @@ export type CoreResponse = {
   schedule_table?: ScheduleTable;
   /** SA-038 linear-elastic analysis report (analysis_run only). */
   analysis?: AnalysisReport;
+  /** SA-048 import report (import_file only). */
+  import_report?: ImportReport;
   can_undo: boolean;
   can_redo: boolean;
+};
+/** SA-048 core import report: mapped counts + unmapped + guidance. */
+export type ImportReport = {
+  format: string;
+  source_name: string;
+  element_count: number;
+  level_count: number;
+  type_count: number;
+  material_count: number;
+  by_kind: Record<string, number>;
+  unmapped: { entity: string; name: string; reason: string }[];
+  warnings: string[];
+  guidance: string[];
 };
 /** SA-037 Sanad Flow graph (core-evaluated; UI only edits layout). */
 export type FlowNodeKind =

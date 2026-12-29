@@ -5,6 +5,9 @@
 // mood-board PNG export drawn from real model data.
 import { useMemo, useState } from 'react';
 import type { ComponentCatalogEntry, CoreResponse } from '../model';
+import { loadCustomLibrary, type CustomComponentDef } from './ComponentStudio';
+import { proceduralVariants, variantDefinition, PROCEDURAL_CATEGORIES }
+  from './proceduralCatalog';
 
 export type PanelMode = 'library' | 'interior';
 type Execute = (command: Record<string, unknown>) => void;
@@ -23,7 +26,7 @@ const paramText = (v: unknown): string | null =>
     ? String((v as { value: unknown }).value) : null;
 
 export default function ComponentsPanel({ response, lang, mode, initialCategory,
-  selectedId, execute, onPlace, onClose }: {
+  selectedId, execute, onPlace, onCreate, onEditCustom, onPlaceCustom, onClose }: {
   response: CoreResponse | null;
   lang: string;
   mode: PanelMode;
@@ -31,6 +34,9 @@ export default function ComponentsPanel({ response, lang, mode, initialCategory,
   selectedId: string | null;
   execute: Execute;
   onPlace: (entry: ComponentCatalogEntry, rotationDeg: number) => void;
+  onCreate: () => void;
+  onEditCustom: (def: CustomComponentDef) => void;
+  onPlaceCustom: (def: CustomComponentDef, rotationDeg: number) => void;
   onClose: () => void;
 }) {
   const ar = lang === 'ar';
@@ -38,6 +44,17 @@ export default function ComponentsPanel({ response, lang, mode, initialCategory,
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState(initialCategory ?? 'All');
   const [rotation, setRotation] = useState(0);
+  const [source, setSource] = useState<'catalog' | 'custom' | 'procedural'>('catalog');
+  const [shownCount, setShownCount] = useState(60);
+  const custom = useMemo(() => loadCustomLibrary(), []);
+  // Thousands of variants, generated lazily only when that tab opens.
+  const variants = useMemo(
+    () => (source === 'procedural' ? proceduralVariants() : []), [source]);
+  const variantShown = useMemo(() => variants.filter((v) =>
+    (category === 'All' || v.category === category) &&
+    (v.name.toLowerCase().includes(query.toLowerCase()) ||
+     v.family.toLowerCase().includes(query.toLowerCase()))),
+  [variants, category, query]);
   const state = response?.state;
   const catalog = state?.component_catalog ?? [];
   const categories = useMemo(
@@ -129,6 +146,27 @@ export default function ComponentsPanel({ response, lang, mode, initialCategory,
         {tab === 'library' ? (
           <>
             <div className="mb-3 flex flex-wrap items-center gap-2">
+              <button type="button" onClick={onCreate}
+                className="rounded-full bg-emerald-600 px-4 py-2 font-bold text-white shadow">
+                + {ar ? 'إنشاء مكون' : 'Create Component'}
+              </button>
+              {(['catalog', 'custom', 'procedural'] as const).map((src) => (
+                <button key={src} type="button" aria-pressed={source === src}
+                  className={`rounded-full px-3 py-1.5 text-sm font-semibold ${source === src ? 'bg-cyan-600 text-white' : 'bg-slate-200 dark:bg-slate-700'}`}
+                  onClick={() => { setSource(src); setCategory('All'); setShownCount(60); }}>
+                  {src === 'catalog' ? (ar ? 'الكتالوج' : 'Catalog')
+                    : src === 'custom' ? `${ar ? 'مكوناتي' : 'My Components'} (${custom.length})`
+                    : (ar ? 'آلاف المتغيرات' : 'Thousands of variants')}
+                </button>
+              ))}
+              {source === 'procedural' && (
+                <span className="text-sm font-bold text-cyan-700 dark:text-cyan-300">
+                  {variantShown.length.toLocaleString()} / {variants.length.toLocaleString()}
+                  {' '}{ar ? 'مكون' : 'components'}
+                </span>
+              )}
+            </div>
+            <div className="mb-3 flex flex-wrap items-center gap-2">
               <input value={query} onChange={(e) => setQuery(e.target.value)}
                 placeholder={ar ? 'بحث…' : 'Search components…'}
                 className="min-w-40 flex-1 rounded-lg border px-3 py-2 dark:bg-slate-800" />
@@ -139,12 +177,13 @@ export default function ComponentsPanel({ response, lang, mode, initialCategory,
               </label>
             </div>
             <div className="mb-3 flex flex-wrap gap-1.5">
-              {categories.map((c) => (
+              {(source === 'procedural' ? ['All', ...PROCEDURAL_CATEGORIES] : categories).map((c) => (
                 <button key={c} type="button" aria-pressed={category === c}
                   className={`rounded-full px-3 py-1 text-sm ${category === c ? 'bg-cyan-600 text-white' : 'bg-slate-200 dark:bg-slate-700'}`}
                   onClick={() => setCategory(c)}>{c}</button>
               ))}
             </div>
+            {source === 'catalog' && (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
               {shown.map((entry) => (
                 <button key={entry.key} type="button"
@@ -161,6 +200,64 @@ export default function ComponentsPanel({ response, lang, mode, initialCategory,
                 </button>
               ))}
             </div>
+            )}
+            {source === 'custom' && (
+              custom.length ? (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {custom.filter((d) => d.name.toLowerCase().includes(query.toLowerCase()))
+                  .map((def) => (
+                  <div key={def.key} className="rounded-xl border p-3 dark:border-slate-700">
+                    <div className="font-bold">{def.name}</div>
+                    <div className="text-xs opacity-70">{def.category} · {def.parts.length} {ar ? 'جزء' : 'parts'}</div>
+                    <div className="mt-1 text-xs">
+                      {def.width.toFixed(2)} × {def.depth.toFixed(2)} × {def.height.toFixed(2)} m
+                    </div>
+                    <div className="mt-2 flex gap-1.5">
+                      <button type="button" className="rounded-full bg-cyan-600 px-3 py-1 text-xs font-bold text-white"
+                        onClick={() => onPlaceCustom(def, rotation)}>{ar ? 'وضع' : 'Place'}</button>
+                      <button type="button" className="rounded-full bg-slate-200 px-3 py-1 text-xs font-bold dark:bg-slate-700"
+                        onClick={() => onEditCustom(def)}>{ar ? 'تحرير' : 'Edit'}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              ) : (
+                <p className="text-sm opacity-70">
+                  {ar ? 'لا مكونات خاصة بعد — أنشئ أول مكون في الاستوديو.'
+                    : 'No custom components yet — create your first in the studio.'}
+                </p>
+              )
+            )}
+            {source === 'procedural' && (
+              <>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {variantShown.slice(0, shownCount).map((v) => (
+                  <div key={v.id} className="rounded-xl border p-3 dark:border-slate-700">
+                    <div className="flex items-center gap-2">
+                      <span className="h-4 w-4 shrink-0 rounded border" style={{ background: v.color }} />
+                      <div className="truncate font-bold">{v.name}</div>
+                    </div>
+                    <div className="text-xs opacity-70">{v.category} · {v.style}</div>
+                    <div className="mt-1 text-xs">{v.width} × {v.depth} × {v.height} m</div>
+                    <div className="mt-2 flex gap-1.5">
+                      <button type="button" className="rounded-full bg-cyan-600 px-3 py-1 text-xs font-bold text-white"
+                        onClick={() => onPlaceCustom(variantDefinition(v), rotation)}>
+                        {ar ? 'وضع' : 'Place'}</button>
+                      <button type="button" className="rounded-full bg-slate-200 px-3 py-1 text-xs font-bold dark:bg-slate-700"
+                        onClick={() => onEditCustom(variantDefinition(v))}>
+                        {ar ? 'تحرير' : 'Edit'}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {variantShown.length > shownCount && (
+                <button type="button" className="mt-3 w-full rounded-full bg-slate-200 py-2 font-semibold dark:bg-slate-700"
+                  onClick={() => setShownCount((n) => n + 120)}>
+                  {ar ? 'عرض المزيد' : 'Show more'} ({(variantShown.length - shownCount).toLocaleString()})
+                </button>
+              )}
+              </>
+            )}
             <p className="mt-3 text-xs opacity-70">
               {ar
                 ? 'الأبعاد بارامترية من نوع المكون؛ انسخ ودوّر بأدوات Modify.'

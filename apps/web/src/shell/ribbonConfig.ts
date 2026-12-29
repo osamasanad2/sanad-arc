@@ -55,7 +55,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'file', panels: [{ id: 'project', tools: [
     live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
     live('save', 'save', 'save', 'Ctrl+S'), live('export', 'export', 'export'), live('exportIfc', 'export', 'exportIfc'),
-    live('import', 'import', 'open'),
+    live('import', 'import', 'import:open'),
   ] }] },
   { id: 'edit', panels: [
     { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
@@ -92,6 +92,7 @@ export const RIBBON: RibbonTab[] = [
       live('roof', 'roof', 'tool:roof', 'RF'),
       live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'ramp', 'tool:ramp', 'RP'),
       live('ceiling', 'ceiling', 'tool:ceiling', 'CE'), live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
     ] },
     { id: 'mesh', tools: [
       live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
@@ -106,6 +107,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'interior', panels: [
     { id: 'components', tools: [
       live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
       live('furniture', 'sofa', 'components:Furniture'),
       live('curtains', 'curtain', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),
@@ -124,6 +126,7 @@ export const RIBBON: RibbonTab[] = [
   { id: 'componentsTab', panels: [
     { id: 'components', tools: [
       live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('createComponent', 'add', 'studio:open', 'STUDIO'),
       live('furniture', 'sofa', 'components:Furniture'),
       live('curtains', 'curtain', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),
@@ -256,7 +259,7 @@ export const RIBBON: RibbonTab[] = [
       planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
-      planned('importIfc', 'import', 'M10')] },
+      live('importIfc', 'import', 'import:open')] },
   ] },
   { id: 'window', panels: [{ id: 'windows', tools: [
     live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),

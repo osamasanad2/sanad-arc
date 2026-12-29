@@ -16,6 +16,9 @@ import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import AiPanel from './shell/AiPanel';
 import ComponentsPanel, { type PanelMode } from './shell/ComponentsPanel';
+import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
+  studioDefinitionJson, defFromStudioJson,
+  type CustomComponentDef } from './shell/ComponentStudio';
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import FlowPanel from './shell/FlowPanel';
 import LevelElevationPanel from './shell/LevelElevationPanel';
@@ -24,6 +27,8 @@ import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
+import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
+import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
@@ -37,6 +42,7 @@ import {
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
   type ProjectState, type RefPointState, type Tool, type ViewDef, type AnalysisOverlay,
+  type StairShape,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -274,6 +280,7 @@ export default function App(): JSX.Element {
   const [response, setResponse] = useState<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>('wall');
+  const [stairShape, setStairShape] = useState<StairShape>('straight');
   const [view, setView] = useState<PlanView>({ scale: 40, ox: 80, oy: 420 });
   const [cursor, setCursor] = useState<Point | null>(null);
   const [wallStart, setWallStart] = useState<Point | null>(null);
@@ -348,6 +355,7 @@ export default function App(): JSX.Element {
   const [envOpen, setEnvOpen] = useState(false);
   const [levelElevOpen, setLevelElevOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   // SA-044 double-click inline rename target (2D / 3D / browser).
   const [renameTarget, setRenameTarget] = useState<
     { id: string; name: string; x: number; y: number } | null>(null);
@@ -362,7 +370,12 @@ export default function App(): JSX.Element {
     { mode: PanelMode; category?: string } | null>(null);
   const clipboardRef = useRef<string[]>([]);
   const [pendingComponent, setPendingComponent] = useState<
-    { entry: ComponentCatalogEntry; rotationDeg: number } | null>(null);
+    { entry: ComponentCatalogEntry; rotationDeg: number;
+      custom?: CustomComponentDef } | null>(null);
+  // SA-047 Create Component studio (null = closed).
+  const [studioInitial, setStudioInitial] = useState<CustomComponentDef | null>(null);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [warningsOpen, setWarningsOpen] = useState(false);
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
   const [disciplinePoints, setDisciplinePoints] = useState<Point[]>([]);
@@ -375,6 +388,9 @@ export default function App(): JSX.Element {
   const [snapEndpoint, setSnapEndpoint] = useState(true);
   const [snapGrid, setSnapGrid] = useState(true);
   const [ortho, setOrtho] = useState(false);
+  // SA-047 strong snap marker (type + label) shown at the cursor.
+  const [snapInfo, setSnapInfo] = useState<
+    { point: Point; kind: string; label: string } | null>(null);
   const [showAllLevels, setShowAllLevels] = useState(true);
   const [typeChoice, setTypeChoice] = useState<Partial<Record<Family, string>>>({});
   const [baseLevelId, setBaseLevelId] = useState<string | null>(null);
@@ -683,31 +699,134 @@ export default function App(): JSX.Element {
     return { px: e.clientX - (rect?.left ?? 0), py: e.clientY - (rect?.top ?? 0) };
   };
 
+  // SA-047 strong magnetic snap: endpoint / midpoint / intersection /
+  // center / perpendicular / tangent / grid, with marker + label;
+  // Ortho (F8) locks H/V, otherwise polar tracking snaps to 15°.
   const snap = useCallback(
     (p: Point, shift: boolean, excludeId?: string, referenceOverride?: Point): Point => {
-      const tol = 12 / view.scale;
+      const tol = 16 / view.scale;
+      const reference = referenceOverride ?? wallStart ?? floorPoints[floorPoints.length - 1];
+      const found = (point: Point, kind: string, label: string): Point => {
+        setSnapInfo({ point, kind, label });
+        return point;
+      };
       if (snapEndpoint) {
+        type Cand = { point: Point; kind: string; label: string; prio: number };
+        const cands: Cand[] = [];
+        const segs: [Point, Point][] = [];
         for (const w of walls) {
           if (w.kind.kind !== 'wall' || w.id === excludeId) continue;
-          for (const end of [w.kind.start, w.kind.end]) {
-            if (dist(p, end) <= tol) return { ...end };
+          const { start, end } = w.kind;
+          segs.push([start, end]);
+          cands.push({ point: start, kind: 'endpoint', label: 'Endpoint', prio: 0 });
+          cands.push({ point: end, kind: 'endpoint', label: 'Endpoint', prio: 0 });
+          cands.push({ point: { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 },
+            kind: 'midpoint', label: 'Midpoint', prio: 1 });
+          if (reference) {
+            const dx = end.x - start.x, dy = end.y - start.y;
+            const len2 = dx * dx + dy * dy;
+            if (len2 > 0) {
+              const t = ((reference.x - start.x) * dx + (reference.y - start.y) * dy) / len2;
+              if (t > 0.02 && t < 0.98) {
+                cands.push({ point: { x: start.x + t * dx, y: start.y + t * dy },
+                  kind: 'perpendicular', label: 'Perpendicular', prio: 3 });
+              }
+            }
           }
         }
-        if (floorPoints.length > 0 && dist(p, floorPoints[0]) <= tol) return { ...floorPoints[0] };
+        for (let i = 0; i < segs.length; i++) {
+          for (let j = i + 1; j < segs.length; j++) {
+            const [a, b] = segs[i]; const [c, d] = segs[j];
+            const den = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x);
+            if (Math.abs(den) < 1e-9) continue;
+            const t = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / den;
+            const u = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / den;
+            if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
+              cands.push({ point: { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) },
+                kind: 'intersection', label: 'Intersection', prio: 0 });
+            }
+          }
+        }
+        for (const el of state?.elements ?? []) {
+          const k = el.kind;
+          if (k.kind === 'column' || k.kind === 'component' || k.kind === 'room') {
+            const c = k.kind === 'room' ? k.location : k.position;
+            cands.push({ point: c, kind: 'center', label: 'Center', prio: 1 });
+            if (reference && k.kind !== 'room') {
+              // Tangent point on the element's circumscribed circle.
+              const ty = state?.types.find((x) => x.id === k.type_id);
+              const wdt = ty && (ty.kind.family === 'column' || ty.kind.family === 'component')
+                ? ty.kind.width : 0.3;
+              const r = wdt / 2;
+              const vx = c.x - reference.x, vy = c.y - reference.y;
+              const dc = Math.hypot(vx, vy);
+              if (dc > r) {
+                const base = Math.atan2(vy, vx);
+                const off = Math.acos(Math.min(1, r / dc));
+                for (const sgn of [1, -1]) {
+                  const ang = base + sgn * (Math.PI / 2 - Math.asin(Math.min(1, r / dc))) + (sgn > 0 ? 0 : 0);
+                  void off;
+                  cands.push({ point: { x: c.x + r * Math.cos(ang), y: c.y + r * Math.sin(ang) },
+                    kind: 'tangent', label: 'Tangent', prio: 3 });
+                }
+              }
+            }
+          }
+        }
+        for (const g of state?.grids ?? []) {
+          if (g.axis.axis === 'vertical') {
+            cands.push({ point: { x: g.axis.x, y: p.y }, kind: 'grid',
+              label: `Grid ${g.name}`, prio: 2 });
+          } else {
+            cands.push({ point: { x: p.x, y: g.axis.y }, kind: 'grid',
+              label: `Grid ${g.name}`, prio: 2 });
+          }
+          for (const g2 of state?.grids ?? []) {
+            if (g.axis.axis === 'vertical' && g2.axis.axis === 'horizontal') {
+              cands.push({ point: { x: g.axis.x, y: g2.axis.y }, kind: 'intersection',
+                label: `Grid ${g.name}×${g2.name}`, prio: 1 });
+            }
+          }
+        }
+        if (floorPoints.length > 0) {
+          cands.push({ point: floorPoints[0], kind: 'endpoint', label: 'Close', prio: 0 });
+        }
+        const hits = cands
+          .map((c) => ({ ...c, d: dist(p, c.point) }))
+          .filter((c) => c.d <= tol)
+          .sort((a, b) => a.prio - b.prio || a.d - b.d);
+        if (hits.length) return found({ ...hits[0].point }, hits[0].kind, hits[0].label);
       }
       let q = snapGrid
         ? { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }
         : { ...p };
-      const reference = referenceOverride ?? wallStart ?? floorPoints[floorPoints.length - 1];
-      if ((ortho || shift) && reference) {
-        q =
-          Math.abs(q.x - reference.x) >= Math.abs(q.y - reference.y)
-            ? { x: q.x, y: reference.y }
-            : { x: reference.x, y: q.y };
+      if (reference && (ortho || shift)) {
+        q = Math.abs(q.x - reference.x) >= Math.abs(q.y - reference.y)
+          ? { x: q.x, y: reference.y } : { x: reference.x, y: q.y };
+        return found(q, 'ortho', q.y === reference.y ? 'Ortho H (F8)' : 'Ortho V (F8)');
       }
+      if (reference) {
+        // Polar tracking: snap direction to 15° increments.
+        const dx = q.x - reference.x, dy = q.y - reference.y;
+        const len = Math.hypot(dx, dy);
+        if (len > tol) {
+          const step = Math.PI / 12;
+          const ang = Math.round(Math.atan2(dy, dx) / step) * step;
+          const snapped = { x: reference.x + len * Math.cos(ang),
+            y: reference.y + len * Math.sin(ang) };
+          if (dist(q, snapped) <= tol) {
+            const deg = Math.round(ang * 180 / Math.PI);
+            return found(snapped, 'polar', `Polar ${deg}°`);
+          }
+        }
+      }
+      if (snapGrid && (q.x !== p.x || q.y !== p.y)) {
+        return found(q, 'grid', 'Grid 0.1 m');
+      }
+      setSnapInfo(null);
       return q;
     },
-    [walls, view.scale, ortho, wallStart, floorPoints, snapEndpoint, snapGrid],
+    [walls, state, view.scale, ortho, wallStart, floorPoints, snapEndpoint, snapGrid],
   );
 
   const deleteSelected = useCallback(() => {
@@ -1213,6 +1332,37 @@ export default function App(): JSX.Element {
       y: modifyOpts.moveDistance * Math.sin(a), z: modifyOpts.moveZ });
   }, [selectionIdsNow, modifyOpts, edit3dMove, s]);
 
+  // SA-048: import an exchange file through the core (IFC/OBJ/glTF/
+  // GLB/STL/DXF/ASCII FBX). Proprietary files return export guidance
+  // from the core. Imported items are editable model elements.
+  const importExchangeFile = useCallback(async (
+    file: File, unitScale: number, yUp: boolean,
+  ): Promise<ImportOutcome> => {
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    if (!state?.initialized) {
+      const name = file.name.replace(/\.[^.]+$/, '') || 'Imported project';
+      const res = execute({ type: 'CreateProject', id: crypto.randomUUID(), name });
+      if (res?.status !== 'ok') return { error: res?.message ?? 'Create project first.' };
+      createDefaults(res.state);
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const res = dispatch({
+      contract_version: 1, op: 'import_file', import_format: ext,
+      file_name: file.name, content_base64: btoa(binary),
+      unit_scale: unitScale, y_up: yUp,
+      target_level: activeLevelId ?? baseLevelId ?? undefined,
+    });
+    if (res?.status === 'ok') {
+      open3d();
+      return { report: res.import_report };
+    }
+    return { error: res?.message ?? 'Import failed.' };
+  }, [state?.initialized, execute, createDefaults, dispatch, activeLevelId, baseLevelId, open3d]);
+
   const activateTool = useCallback((next: Tool) => {
     setTool(next);
     setWallStart(null);
@@ -1270,6 +1420,7 @@ export default function App(): JSX.Element {
       activateTool('discipline');
       return;
     }
+    if (action === 'studio:open') { setStudioInitial(null); setStudioOpen(true); return; }
     if (action.startsWith('components:')) {
       const cat = action.slice(11);
       setComponentsPanel({ mode: 'library', category: cat === 'open' ? undefined : cat });
@@ -1314,6 +1465,7 @@ export default function App(): JSX.Element {
       case 'save': saveNow(); break;
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
+      case 'import:open': setImportOpen(true); setFileMenuOpen(false); break;
       case 'sevc:open': setHistoryOpen(true); break;
       case 'ai:open': setAiMode('ask'); break;
       case 'ai:propose': setAiMode('propose'); break;
@@ -1386,6 +1538,7 @@ export default function App(): JSX.Element {
       case 'SAVE': saveNow(); break;
       case 'NEW': newProject(); break;
       case 'OPEN': fileInputRef.current?.click(); break;
+      case 'IMPORT': case 'IFC': setImportOpen(true); break;
       case 'EXPORT': exportFile(); break;
       case 'LV': case 'LEVEL': if (Boolean(state?.initialized)) setLevelElevOpen(true); else setHint(s.needProject); break;
       case 'UNITS': setDialog('units'); break;
@@ -1398,6 +1551,8 @@ export default function App(): JSX.Element {
       case 'DU': dispatchAction('discipline:duct_rectangular'); break;
       case 'PI': dispatchAction('discipline:pipe'); break;
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
+      case 'STUDIO': case 'CREATECOMPONENT': case 'CREATE':
+        setStudioInitial(null); setStudioOpen(true); break;
       case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
@@ -1424,6 +1579,7 @@ export default function App(): JSX.Element {
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
       if (e.code === 'Space') spaceRef.current = e.type === 'keydown';
       if (e.type !== 'keydown') return;
+      if (e.key === 'F8') { e.preventDefault(); setOrtho((v) => !v); return; }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); setPaletteOpen(true); return; }
       if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveNow(); return; }
@@ -1945,7 +2101,9 @@ export default function App(): JSX.Element {
         const typeId = crypto.randomUUID();
         const res = execute({ type: 'CreateType', id: typeId, name: entry.name,
           kind: { family: 'component', component: entry.key, width: entry.width_m,
-            depth: entry.depth_m, height: entry.height_m, material_id: null } });
+            depth: entry.depth_m, height: entry.height_m, material_id: null },
+          ...(pendingComponent.custom ? { parameters: { studio_definition:
+            { value_type: 'text', value: studioDefinitionJson(pendingComponent.custom) } } } : {}) });
         if (res?.status !== 'ok') return;
         type = { id: typeId, name: entry.name,
           kind: { family: 'component', component: entry.key, width: entry.width_m,
@@ -2041,8 +2199,11 @@ export default function App(): JSX.Element {
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(),
         name: tool === 'stair' ? 'Stair' : 'Ramp',
-        kind: { kind: tool, type_id: chosenType(tool)!.id, start: wallStart, end: p,
-          base_level: baseId, top_level: topId, unconnected_height: null },
+        kind: tool === 'stair'
+          ? { kind: 'stair', type_id: chosenType(tool)!.id, start: wallStart, end: p,
+              base_level: baseId, top_level: topId, unconnected_height: null, shape: stairShape }
+          : { kind: 'ramp', type_id: chosenType(tool)!.id, start: wallStart, end: p,
+              base_level: baseId, top_level: topId, unconnected_height: null },
       });
       if (res?.status === 'ok') setWallStart(null);
     } else if (tool === 'floor' || tool === 'roof' || tool === 'ceiling') {
@@ -2373,6 +2534,8 @@ export default function App(): JSX.Element {
     }
     if (k.kind === 'stair') {
       const c = (state?.stairs ?? []).find((x) => x.element_id === selected.id);
+      const shapeDef = STAIR_SHAPES.find((sh) => sh.key === (k.shape ?? 'straight'));
+      if (shapeDef) rows.push([t.props.shape, rtl ? shapeDef.ar : shapeDef.en]);
       if (c) {
         rows.push([t.props.rise, uLen(c.total_rise_m)]);
         rows.push([t.props.run, uLen(c.run_m)]);
@@ -2472,7 +2635,8 @@ export default function App(): JSX.Element {
   const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   return (
-    <div className={`${dark ? 'dark ' : ''}theme-${theme} flex h-[100dvh] flex-col overflow-hidden bg-slate-100 text-slate-900`} dir={rtl ? 'rtl' : 'ltr'}>
+    <div className={`${dark ? 'dark ' : ''}theme-${theme} flex h-[100dvh] flex-col overflow-hidden text-slate-900`}
+      style={{ background: 'var(--sa-bg)' }} dir={rtl ? 'rtl' : 'ltr'}>
       <input ref={fileInputRef} type="file" accept=".json,.sanad.json,application/json"
         className="hidden"
         onChange={(e) => {
@@ -2636,8 +2800,111 @@ export default function App(): JSX.Element {
         </span>
       </div>
 
+      {/* SA-047 contextual bar: clicking an element shows its full
+          contextual menu at top (edit/type/material/duplicate/modify/
+          analysis/clash/history), plus the warnings banner. */}
+      {hasProject && selected && (
+        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2 py-1"
+          role="toolbar" aria-label={selected.name}
+          style={{ background: 'var(--sa-accent-soft)', borderColor: 'var(--sa-border)',
+            color: 'var(--sa-text)' }}>
+          <span className="me-1 shrink-0 rounded-full px-2.5 py-0.5 text-[12px] font-bold text-white"
+            style={{ background: 'var(--sa-accent)' }}>
+            {t.kinds?.[selected.kind.kind] ?? selected.kind.kind} · {selected.name}
+          </span>
+          {([
+            [lang === 'ar' ? 'تحرير / خصائص' : 'Edit / Properties',
+              () => setPropsOpen(true)],
+            [lang === 'ar' ? 'النوع' : 'Type', () => setPropsOpen(true)],
+            [lang === 'ar' ? 'الخامة' : 'Material',
+              () => dispatchAction('materials:open')],
+            [lang === 'ar' ? 'تكرار' : 'Duplicate',
+              () => duplicateElements([selected.id])],
+            [s.tools.rotate, () => setModifyPanel('rotate')],
+            [s.tools.mirror, () => { activateTool('mirror'); setModifyPanel('mirror'); }],
+            [s.tools.array, () => setModifyPanel('array')],
+            [s.tools.delete, () => deleteSelected()],
+            [lang === 'ar' ? 'تحليل' : 'Analysis',
+              () => dispatchAction('analysis:open')],
+            [lang === 'ar' ? 'تعارضات' : 'Clash',
+              () => dispatchAction('clash:open')],
+            [s.tools.designHistory, () => setHistoryOpen(true)],
+          ] as [string, () => void][]).map(([label, onClick]) => (
+            <button key={label} type="button" onClick={onClick}
+              className="shrink-0 rounded-full bg-white/70 px-2.5 py-1 text-[12.5px] font-semibold shadow-sm hover:bg-white dark:bg-slate-800/80">
+              {label}
+            </button>
+          ))}
+          {selected.kind.kind === 'component' && (() => {
+            const ty = state?.types.find((x) => x.id ===
+              (selected.kind as { type_id: string }).type_id);
+            const defJson = ty?.parameters?.studio_definition as
+              { value?: string } | undefined;
+            if (!ty || ty.kind.family !== 'component' || !defJson?.value) return null;
+            const kind = ty.kind;
+            return (
+              <button type="button"
+                className="shrink-0 rounded-full bg-emerald-600 px-2.5 py-1 text-[12.5px] font-bold text-white shadow-sm"
+                onClick={() => {
+                  const def = defFromStudioJson(kind.component, ty.name,
+                    kind.width, kind.depth, kind.height, defJson.value!);
+                  if (def) { setStudioInitial(def); setStudioOpen(true); }
+                }}>
+                {lang === 'ar' ? 'تحرير في الاستوديو' : 'Edit in Studio'}
+              </button>
+            );
+          })()}
+        </div>
+      )}
+      {hasProject && (state?.warnings?.length ?? 0) > 0 && (
+        <div className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-[13px] text-amber-900">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-bold">
+              ⚠ {state!.warnings!.length} {lang === 'ar' ? 'تحذير هندسي' : 'engineering warning(s)'}
+            </span>
+            <span className="min-w-0 flex-1 truncate">{state!.warnings![0].message}</span>
+            <button type="button" className="rounded-full bg-amber-200 px-2.5 py-0.5 font-semibold"
+              onClick={() => setWarningsOpen(!warningsOpen)}>
+              {warningsOpen ? (lang === 'ar' ? 'إخفاء' : 'Hide')
+                : (lang === 'ar' ? 'عرض الكل' : 'Show all')}
+            </button>
+            <button type="button" disabled={!response?.can_undo}
+              className="rounded-full bg-amber-600 px-2.5 py-0.5 font-semibold text-white disabled:opacity-40"
+              onClick={() => dispatchAction('undo')}>
+              {lang === 'ar' ? 'تراجع عن آخر عملية' : 'Undo last operation'}
+            </button>
+          </div>
+          {warningsOpen && (
+            <ul className="mt-1.5 max-h-40 space-y-1 overflow-auto">
+              {state!.warnings!.map((w, i) => (
+                <li key={`${w.code}-${w.element_id}-${i}`} className="flex items-center">
+                  <button type="button"
+                    className="w-full rounded-lg bg-white/70 px-2.5 py-1 text-start hover:bg-white"
+                    onClick={() => { setSelection([w.element_id]); setPropsOpen(true); }}>
+                    <b>{w.element_name}</b> · {w.message}
+                    <span className="ms-2 font-mono text-[11px] opacity-60">{w.code}</span>
+                  </button>
+                  {w.code === 'element.duplicate' && (
+                    <button type="button"
+                      className="ms-2 shrink-0 rounded-full bg-red-600 px-2.5 py-1 text-xs font-bold text-white"
+                      onClick={() => execute({ type: 'DeleteElement', id: w.element_id })}>
+                      {lang === 'ar' ? 'حذف المكرر' : 'Delete duplicate'}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
       {/* SA-042 Modify options: floating panel under the Modify strip
           (AutoCAD/Revit style), EN/AR, works in 2D and 3D. */}
+      {tool === 'stair' && hasProject && (
+        <div className="relative z-20 mx-2 mt-1.5 shrink-0 overflow-x-auto rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 shadow-xl backdrop-blur">
+          <StairShapePicker value={stairShape} rtl={rtl} onChange={setStairShape} />
+        </div>
+      )}
       {modifyPanel && hasProject && (
         <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
           role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
@@ -3195,21 +3462,38 @@ export default function App(): JSX.Element {
                         .map((pt) => `${pt.x},${pt.y}`).join(' ');
                       const computed = k.kind === 'stair' && !ghost
                         ? (state!.stairs ?? []).find((c) => c.element_id === el.id) : undefined;
-                      const treads = computed
-                        ? Array.from({ length: computed.tread_count }, (_, i) => {
-                            const a = corner((i + 1) * computed.tread_depth_m, 1);
-                            const b = corner((i + 1) * computed.tread_depth_m, -1);
-                            return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
-                              stroke="#475569" strokeWidth={0.8} />;
-                          }) : [];
+                      const treads = computed?.treads?.length
+                        ? computed.treads.map((tread, i) => {
+                            const dx = Math.cos(tread.angle_rad) * tread.depth_m / 2;
+                            const dy = Math.sin(tread.angle_rad) * tread.depth_m / 2;
+                            const nx2 = -Math.sin(tread.angle_rad) * tread.width_m / 2;
+                            const ny2 = Math.cos(tread.angle_rad) * tread.width_m / 2;
+                            const pts = [
+                              { x: tread.x - dx + nx2, y: tread.y - dy + ny2 },
+                              { x: tread.x + dx + nx2, y: tread.y + dy + ny2 },
+                              { x: tread.x + dx - nx2, y: tread.y + dy - ny2 },
+                              { x: tread.x - dx - nx2, y: tread.y - dy - ny2 },
+                            ].map((pt) => { const sc = toScreen(pt); return `${sc.x},${sc.y}`; }).join(' ');
+                            return <polygon key={i} points={pts} fill="#fed7aa" fillOpacity={0.75}
+                              stroke="#475569" strokeWidth={0.7} />;
+                          })
+                        : computed
+                          ? Array.from({ length: computed.tread_count }, (_, i) => {
+                              const a = corner((i + 1) * computed.tread_depth_m, 1);
+                              const b = corner((i + 1) * computed.tread_depth_m, -1);
+                              return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                                stroke="#475569" strokeWidth={0.8} />;
+                            }) : [];
                       const a0 = toScreen(k.start);
                       const a1 = toScreen(k.end);
                       const color = isSel ? '#dc2626' : k.kind === 'stair' ? '#7c2d12' : '#166534';
                       return (
                         <g key={itemKey} opacity={ghost ? 0.55 : 1}>
-                          <polygon points={outline}
-                            fill={k.kind === 'stair' ? '#fed7aa' : '#bbf7d0'} fillOpacity={0.65}
-                            stroke={color} strokeWidth={isSel ? 2 : 1.2} />
+                          {!(computed?.treads?.length) && (
+                            <polygon points={outline}
+                              fill={k.kind === 'stair' ? '#fed7aa' : '#bbf7d0'} fillOpacity={0.65}
+                              stroke={color} strokeWidth={isSel ? 2 : 1.2} />
+                          )}
                           {treads}
                           <line x1={a0.x} y1={a0.y} x2={a1.x} y2={a1.y}
                             stroke={color} strokeWidth={1.4} />
@@ -3594,6 +3878,37 @@ export default function App(): JSX.Element {
                   {cursor && !wallStart && floorPoints.length === 0 && (
                     <circle {...circleProps(toScreen(cursor))} r={3} fill="none" stroke="#2563eb" />
                   )}
+                  {snapInfo && (() => {
+                    const c = toScreen(snapInfo.point);
+                    const r = 9;
+                    const stroke = '#d97706';
+                    return (
+                      <g pointerEvents="none">
+                        {snapInfo.kind === 'endpoint' && (
+                          <rect x={c.x - r} y={c.y - r} width={2 * r} height={2 * r}
+                            fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {snapInfo.kind === 'midpoint' && (
+                          <polygon points={`${c.x},${c.y - r} ${c.x - r},${c.y + r} ${c.x + r},${c.y + r}`}
+                            fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {snapInfo.kind === 'intersection' && (
+                          <path d={`M ${c.x - r} ${c.y - r} L ${c.x + r} ${c.y + r} M ${c.x + r} ${c.y - r} L ${c.x - r} ${c.y + r}`}
+                            stroke={stroke} strokeWidth={2} />)}
+                        {snapInfo.kind === 'center' && (
+                          <circle cx={c.x} cy={c.y} r={r} fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {(snapInfo.kind === 'perpendicular' || snapInfo.kind === 'ortho') && (
+                          <path d={`M ${c.x - r} ${c.y + r} L ${c.x - r} ${c.y - r} L ${c.x + r} ${c.y - r}`}
+                            fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {(snapInfo.kind === 'tangent' || snapInfo.kind === 'polar' || snapInfo.kind === 'grid') && (
+                          <circle cx={c.x} cy={c.y} r={r} fill="none" stroke={stroke}
+                            strokeWidth={2} strokeDasharray="4 3" />)}
+                        <rect x={c.x + 12} y={c.y - 22} width={snapInfo.label.length * 7 + 12}
+                          height={18} rx={9} fill="#92400e" />
+                        <text x={c.x + 18} y={c.y - 9} fontSize={11} fontWeight="bold" fill="#fff">
+                          {snapInfo.label}
+                        </text>
+                      </g>
+                    );
+                  })()}
                   {selectionBox && (() => {
                     const crossing = selectionBox.px < selectionBox.startPx;
                     return (
@@ -3769,6 +4084,18 @@ export default function App(): JSX.Element {
         <ComponentsPanel response={response} lang={lang} mode={componentsPanel.mode}
           initialCategory={componentsPanel.category} selectedId={selectedId}
           execute={execute}
+          onCreate={() => { setComponentsPanel(null); setStudioInitial(null); setStudioOpen(true); }}
+          onEditCustom={(def) => { setComponentsPanel(null); setStudioInitial(def); setStudioOpen(true); }}
+          onPlaceCustom={(def, rotationDeg) => {
+            setPendingComponent({ rotationDeg, custom: def, entry: {
+              key: def.key, name: def.name, category: def.category,
+              width_m: def.width, depth_m: def.depth, height_m: def.height,
+              elevation_offset_m: 0, symbol: 'custom' } });
+            setComponentsPanel(null);
+            dispatchAction('view:2d');
+            activateTool('component');
+            setHint(def.name);
+          }}
           onPlace={(entry, rotationDeg) => {
             setPendingComponent({ entry, rotationDeg });
             setComponentsPanel(null);
@@ -3778,6 +4105,44 @@ export default function App(): JSX.Element {
           }}
           onClose={() => setComponentsPanel(null)} />
       )}
+      {studioOpen && (
+        <ComponentStudio lang={lang} initial={studioInitial}
+          onClose={() => setStudioOpen(false)}
+          onSave={(def, place) => {
+            const lib = loadCustomLibrary().filter((d) => d.key !== def.key);
+            saveCustomLibrary([...lib, def]);
+            // Into the project too: create the type, or re-edit its
+            // definition + dimensions through the Command Bus.
+            if (state?.initialized) {
+              const existing = state.types.find((ty) => ty.kind.family === 'component'
+                && ty.kind.component === def.key);
+              if (existing && existing.kind.family === 'component') {
+                execute({ type: 'SetTypeParameter', type_id: existing.id,
+                  key: 'studio_definition',
+                  value: { value_type: 'text', value: studioDefinitionJson(def) } });
+                execute({ type: 'UpdateTypeKind', id: existing.id,
+                  kind: { ...existing.kind, width: def.width, depth: def.depth,
+                    height: def.height } });
+              } else {
+                execute({ type: 'CreateType', id: crypto.randomUUID(), name: def.name,
+                  kind: { family: 'component', component: def.key, width: def.width,
+                    depth: def.depth, height: def.height, material_id: null },
+                  parameters: { studio_definition:
+                    { value_type: 'text', value: studioDefinitionJson(def) } } });
+              }
+            }
+            setStudioOpen(false);
+            if (place) {
+              setPendingComponent({ rotationDeg: 0, custom: def, entry: {
+                key: def.key, name: def.name, category: def.category,
+                width_m: def.width, depth_m: def.depth, height_m: def.height,
+                elevation_offset_m: 0, symbol: 'custom' } });
+              dispatchAction('view:2d');
+              activateTool('component');
+              setHint(def.name);
+            }
+          }} />
+      )}
       {renameTarget && (
         <InlineRename key={renameTarget.id} initial={renameTarget.name}
           x={renameTarget.x} y={renameTarget.y} label={t.rename}
@@ -3786,6 +4151,9 @@ export default function App(): JSX.Element {
             setRenameTarget(null);
           }}
           onCancel={() => setRenameTarget(null)} />
+      )}
+      {importOpen && (
+        <ImportPanel rtl={rtl} onClose={() => setImportOpen(false)} onImport={importExchangeFile} />
       )}
       {materialsOpen && state && (
         <MaterialsPanel lang={lang} state={state} execute={execute}

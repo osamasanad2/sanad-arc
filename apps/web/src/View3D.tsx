@@ -47,7 +47,8 @@ type ElementKind =
       limit_offset: number; boundary_location: string }
   | { kind: 'room_separator'; level: string; start: Point; end: Point }
   | { kind: 'stair' | 'ramp'; type_id: string; start: Point; end: Point;
-      base_level: string; top_level: string | null; unconnected_height: number | null }
+      base_level: string; top_level: string | null; unconnected_height: number | null;
+      shape?: string }
   | { kind: 'roof'; type_id: string; level: string; boundary: Point[];
       shape: 'flat' | 'gable' | 'hip'; pitch: number; elevation_offset: number }
   | { kind: 'ceiling'; type_id: string; level: string; boundary: Point[];
@@ -91,13 +92,17 @@ export type View3DState = {
   stairs?: {
     element_id: string; riser_count: number; riser_height_m: number;
     tread_count: number; tread_depth_m: number; width_m: number;
+    shape?: string;
+    treads?: { x: number; y: number; angle_rad: number; width_m: number;
+      depth_m: number; z_top_m: number }[];
     railing_segments: [{ x: number; y: number; z: number },
                         { x: number; y: number; z: number }][];
   }[];
   roofs?: { element_id: string; ridge_height_m: number }[];
   components?: { element_id: string; key: string;
     parts: { shape: string; center: [number, number, number];
-      size: [number, number, number]; role: string }[] }[];
+      size: [number, number, number]; role: string; rotation?: number[];
+      color?: string; profile?: [number, number][] }[] }[];
   meshes?: { element_id: string; edges: [number, number][] }[];
   disciplines?: { element_id: string; discipline: string; item: string;
     footprint: Point[]; terrain_triangles: [number, number, number][] }[];
@@ -1980,7 +1985,18 @@ function buildModel(
       group.position.set(k.start.x, baseY, -k.start.y);
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
       model.add(group);
-      if (computed) {
+      if (computed?.treads?.length) {
+        // SA-048: core-derived treads for every shape (world coords).
+        for (const tread of computed.treads) {
+          const h = Math.max(tread.z_top_m - baseY, 0.01);
+          const treadGroup = new THREE.Group();
+          treadGroup.position.set(tread.x, baseY, -tread.y);
+          treadGroup.rotation.y = tread.angle_rad;
+          model.add(treadGroup);
+          box(treadGroup, el.id, 'stair', selected, tread.depth_m, h, tread.width_m,
+            0, h / 2, 0);
+        }
+      } else if (computed) {
         for (let i = 0; i < computed.tread_count; i++) {
           const h = (i + 1) * computed.riser_height_m;
           box(group, el.id, 'stair', selected, computed.tread_depth_m, h, computed.width_m,
@@ -2091,23 +2107,54 @@ function buildModel(
         const [cx, cy, cz] = part.center;
         const [sx, sy, sz] = part.size;
         let mesh: THREE.Mesh;
-        if (part.shape === 'cylinder' || part.shape === 'wheel') {
+        const partMat = material(part.role, selected);
+        if (part.color) partMat.color.set(part.color);
+        if (part.shape === 'cone') {
+          mesh = new THREE.Mesh(
+            new THREE.ConeGeometry(Math.max(sx, sy) / 2, sz, 20), partMat);
+        } else if (part.shape === 'torus') {
+          mesh = new THREE.Mesh(
+            new THREE.TorusGeometry(Math.max(sx, sy) / 2 - sz / 4, sz / 4, 12, 28), partMat);
+          mesh.rotation.x = Math.PI / 2;
+        } else if (part.shape === 'wedge') {
+          const g = new THREE.BufferGeometry();
+          const v = [[-sx/2,-sz/2,-sy/2],[sx/2,-sz/2,-sy/2],[sx/2,-sz/2,sy/2],
+            [-sx/2,-sz/2,sy/2],[-sx/2,sz/2,-sy/2],[sx/2,sz/2,-sy/2]];
+          const idx = [0,1,2,0,2,3, 0,4,5,0,5,1, 3,2,5,3,5,4, 0,3,4, 1,5,2];
+          g.setAttribute('position', new THREE.Float32BufferAttribute(
+            idx.flatMap((i) => v[i]), 3));
+          g.computeVertexNormals();
+          mesh = new THREE.Mesh(g, partMat);
+        } else if (part.shape === 'prism' && part.profile?.length) {
+          const shape = new THREE.Shape(part.profile.map(
+            ([px, py]) => new THREE.Vector2(px * sx, py * sy)));
+          const g = new THREE.ExtrudeGeometry(shape, { depth: sz, bevelEnabled: false });
+          g.translate(0, 0, -sz / 2); g.rotateX(-Math.PI / 2);
+          mesh = new THREE.Mesh(g, partMat);
+        } else if (part.shape === 'lathe' && part.profile?.length) {
+          const pts = part.profile.map(([r, y]) =>
+            new THREE.Vector2(Math.max(0.001, r * sx / 2), (y - 0.5) * sz));
+          mesh = new THREE.Mesh(new THREE.LatheGeometry(pts, 24), partMat);
+        } else if (part.shape === 'cylinder' || part.shape === 'wheel') {
           const radius = part.shape === 'wheel' ? sz / 2 : Math.max(sx, sy) / 2;
           const height = part.shape === 'wheel' ? sy : sz;
           mesh = new THREE.Mesh(
             new THREE.CylinderGeometry(radius, radius, height, 18),
-            material(part.role, selected));
+            partMat);
           if (part.shape === 'wheel') mesh.rotation.x = Math.PI / 2;
         } else if (part.shape === 'sphere') {
-          mesh = new THREE.Mesh(new THREE.SphereGeometry(0.5, 18, 14),
-            material(part.role, selected));
+          mesh = new THREE.Mesh(new THREE.SphereGeometry(0.5, 18, 14), partMat);
           mesh.scale.set(sx, sz, sy);
         } else {
-          mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sz, sy),
-            material(part.role, selected));
+          mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sz, sy), partMat);
         }
         // Local plan (x right, y depth) -> three (x, up, -y).
         mesh.position.set(cx, cz, -cy);
+        if (part.rotation?.length === 3) {
+          mesh.rotation.x += part.rotation[0];
+          mesh.rotation.z += -part.rotation[1];
+          mesh.rotation.y += part.rotation[2];
+        }
         mesh.castShadow = part.role !== 'glass';
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;
