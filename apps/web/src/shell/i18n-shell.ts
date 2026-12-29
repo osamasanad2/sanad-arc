@@ -7,7 +7,7 @@ export const SHELL = {
     tabs: {
       file: 'File', edit: 'Edit', architecture: 'Architecture', structure: 'Structure',
       civil: 'Civil', infrastructure: 'Infrastructure', electrical: 'Electrical',
-      mechanical: 'Mechanical', plumbing: 'Plumbing', interior: 'Interior Design', componentsTab: 'Components', annotate: 'Annotate', view: 'View',
+      mechanical: 'Mechanical', plumbing: 'Plumbing', interior: 'Interior Design', componentsTab: 'Components', environment: 'Environment', annotate: 'Annotate', view: 'View',
       window: 'Window', manage: 'Manage', ai: 'AI', help: 'Help',
     },
     panels: {
@@ -19,7 +19,7 @@ export const SHELL = {
       dimension: 'Dimension', detail: 'Detail', create: 'Create', graphics: 'Visibility',
       windows: 'Windows', types: 'Types & Materials', settings: 'Settings', data: 'Data',
       ifc: 'IFC', assistant: 'Assistant', checks: 'Checks', help: 'Help', render: 'Render', camera: 'Camera',
-      components: 'Sanad Components', finishes: 'Finishes', palette: 'Color Palette', mesh: 'Mesh',
+      components: 'Sanad Components', climate: 'Climate & Sun', landscape: 'Landscape', finishes: 'Finishes', palette: 'Color Palette', mesh: 'Mesh',
     },
     tools: {
       new: 'New Project', open: 'Open Project…', save: 'Save', export: 'Export', import: 'Import',
@@ -38,7 +38,7 @@ export const SHELL = {
       loadCalc: 'Load Calculation', shortCircuit: 'Short Circuit', duct: 'Duct',
       ductFitting: 'Duct Fitting', airTerminal: 'Air Terminal', mechEquipment: 'Equipment',
       heatingLoad: 'Heating/Cooling Load', pipe: 'Pipe', pipeFitting: 'Pipe Fitting',
-      fixture: 'Fixture', plumbEquipment: 'Equipment', dimAligned: 'Aligned',
+      fixture: 'Fixture', plumbEquipment: 'Equipment', ductRound: 'Round Duct', valve: 'Valve', manhole: 'Manhole', dimAligned: 'Aligned',
       dimLinear: 'Linear', dimAngular: 'Angular', text: 'Text', tag: 'Tag',
       keynote: 'Keynote', detailLine: 'Detail Line', view2d: 'Floor Plan', view3d: '3D View',
       elevation: 'Elevation', section: 'Section', schedule: 'Schedule', sheet: 'Sheet',
@@ -54,7 +54,7 @@ export const SHELL = {
       copyFloor: 'Copy Floor', array: 'Array', trim: 'Trim/Extend', align: 'Align', offset: 'Offset', add: 'Add',
       componentsTool: 'Components', furniture: 'Furniture', curtains: 'Curtains',
       interiorLighting: 'Lighting', ceilingDesign: 'Ceiling Design', wallPaint: 'Wall Paint',
-      floorFinish: 'Floor Finish', moodBoard: 'Mood Board', paletteTool: 'Room Palette',
+      floorFinish: 'Floor Finish', moodBoard: 'Mood Board', paletteTool: 'Room Palette', sunTool: 'Sun & Shadows', terrainTool: 'Terrain', landscapeTool: 'Trees & Landscape', northTool: 'True North', weatherTool: 'Sky & Weather',
     },
     planned: 'Planned — {milestone}. Not implemented yet; no command exists in the core.',
     needProject: 'Create or open a project first.',
@@ -136,7 +136,7 @@ export const SHELL = {
     tabs: {
       file: 'ملف', edit: 'تحرير', architecture: 'معماري', structure: 'إنشائي',
       civil: 'مدني', infrastructure: 'بنية تحتية', electrical: 'كهرباء',
-      mechanical: 'ميكانيكا', plumbing: 'صحي', interior: 'تصميم داخلي', componentsTab: 'المكونات', annotate: 'توثيق', view: 'عرض',
+      mechanical: 'ميكانيكا', plumbing: 'صحي', interior: 'تصميم داخلي', componentsTab: 'المكونات', environment: 'البيئة', annotate: 'توثيق', view: 'عرض',
       window: 'نافذة', manage: 'إدارة', ai: 'ذكاء اصطناعي', help: 'مساعدة',
     },
     panels: {
@@ -148,7 +148,7 @@ export const SHELL = {
       dimension: 'أبعاد', detail: 'تفاصيل', create: 'إنشاء', graphics: 'الإظهار',
       windows: 'النوافذ', types: 'الأنواع والمواد', settings: 'إعدادات', data: 'بيانات',
       ifc: 'IFC', assistant: 'المساعد', checks: 'فحوصات', help: 'مساعدة', render: 'التصيير', camera: 'الكاميرا',
-      components: 'مكونات سند', finishes: 'التشطيبات', palette: 'لوحة الألوان', mesh: 'المش',
+      components: 'مكونات سند', climate: 'المناخ والشمس', landscape: 'الطبيعة', finishes: 'التشطيبات', palette: 'لوحة الألوان', mesh: 'المش',
     },
     tools: {
       new: 'مشروع جديد', open: 'فتح مشروع…', save: 'حفظ', export: 'تصدير', import: 'استيراد',
@@ -167,7 +167,7 @@ export const SHELL = {
       loadCalc: 'حساب أحمال', shortCircuit: 'قصر الدائرة', duct: 'دكت',
       ductFitting: 'وصلة دكت', airTerminal: 'مخرج هواء', mechEquipment: 'معدات',
       heatingLoad: 'أحمال حرارية', pipe: 'ماسورة', pipeFitting: 'وصلة مواسير',
-      fixture: 'جهاز صحي', plumbEquipment: 'معدات', dimAligned: 'بعد محاذي',
+      fixture: 'جهاز صحي', plumbEquipment: 'معدات', ductRound: 'دكت دائري', valve: 'محبس', manhole: 'منهل', dimAligned: 'بعد محاذي',
       dimLinear: 'بعد خطي', dimAngular: 'بعد زاوي', text: 'نص', tag: 'وسم',
       keynote: 'ملاحظة', detailLine: 'خط تفصيلي', view2d: 'مسقط', view3d: 'عرض 3D',
       elevation: 'واجهة', section: 'قطاع', schedule: 'جدول', sheet: 'لوحة',
@@ -183,7 +183,7 @@ export const SHELL = {
       copyFloor: 'نسخ طابق', array: 'مصفوفة', trim: 'قص/مد', align: 'محاذاة', offset: 'إزاحة موازية', add: 'إضافة',
       componentsTool: 'المكونات', furniture: 'أثاث', curtains: 'ستائر',
       interiorLighting: 'إضاءة', ceilingDesign: 'تصميم سقف', wallPaint: 'دهان جدران',
-      floorFinish: 'تشطيب أرضية', moodBoard: 'لوحة مزاج', paletteTool: 'لوحة الغرفة',
+      floorFinish: 'تشطيب أرضية', moodBoard: 'لوحة مزاج', paletteTool: 'لوحة الغرفة', sunTool: 'الشمس والظلال', terrainTool: 'التضاريس', landscapeTool: 'أشجار وطبيعة', northTool: 'الشمال الحقيقي', weatherTool: 'السماء والطقس',
     },
     planned: 'مخطط — {milestone}. غير منفذ بعد؛ لا أمر له في النواة.',
     needProject: 'أنشئ أو افتح مشروعًا أولًا.',

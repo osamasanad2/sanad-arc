@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::bim::{ElementKind, LevelId, Point2};
+use crate::bim::{DisciplineShape, ElementKind, LevelId, Point2};
 use crate::model::{ElementId, Project};
 use crate::units::{Length, Quantity};
 
@@ -103,6 +103,11 @@ impl Project {
                 | ElementKind::RoomSeparator { start, .. }
                 | ElementKind::Stair { start, .. }
                 | ElementKind::Ramp { start, .. } => Some(*start),
+                ElementKind::Discipline { shape, .. } => match shape {
+                    DisciplineShape::Segment { start, .. } => Some(*start),
+                    DisciplineShape::Point { position, .. } => Some(*position),
+                    _ => None,
+                },
                 _ => None,
             },
             RefPoint::ElementEnd { element_id } => match self.element(*element_id)?.kind() {
@@ -111,6 +116,11 @@ impl Project {
                 | ElementKind::RoomSeparator { end, .. }
                 | ElementKind::Stair { end, .. }
                 | ElementKind::Ramp { end, .. } => Some(*end),
+                ElementKind::Discipline { shape, .. } => match shape {
+                    DisciplineShape::Segment { end, .. } => Some(*end),
+                    DisciplineShape::Point { position, .. } => Some(*position),
+                    _ => None,
+                },
                 _ => None,
             },
             RefPoint::ElementCenter { element_id } => {
@@ -181,6 +191,27 @@ impl Project {
                             vertices.iter().map(|v| v.y.value()).sum::<f64>() / n,
                         )
                     }
+                    ElementKind::Discipline { shape, .. } => match shape {
+                        DisciplineShape::Segment { start, end, .. } => point(
+                            (start.x.value() + end.x.value()) / 2.0,
+                            (start.y.value() + end.y.value()) / 2.0,
+                        ),
+                        DisciplineShape::Point { position, .. } => Some(*position),
+                        DisciplineShape::Polygon { boundary, .. } => {
+                            let n = boundary.len() as f64;
+                            point(
+                                boundary.iter().map(|p| p.x.value()).sum::<f64>() / n,
+                                boundary.iter().map(|p| p.y.value()).sum::<f64>() / n,
+                            )
+                        }
+                        DisciplineShape::Terrain { points } => {
+                            let n = points.len() as f64;
+                            point(
+                                points.iter().map(|p| p.position.x.value()).sum::<f64>() / n,
+                                points.iter().map(|p| p.position.y.value()).sum::<f64>() / n,
+                            )
+                        }
+                    },
                     ElementKind::Generic => None,
                 }
             }

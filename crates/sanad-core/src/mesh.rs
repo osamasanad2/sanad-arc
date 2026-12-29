@@ -66,6 +66,15 @@ pub enum MeshPrimitive {
         height: f64,
         segments: u32,
     },
+    /// SA-036 toposurface: deterministic height field over a grid.
+    Terrain {
+        origin: MeshVertex,
+        width: f64,
+        depth: f64,
+        segments: u32,
+        amplitude: f64,
+        seed: u32,
+    },
 }
 
 /// Sub-object selection mode (3ds Max / Rhino selection levels).
@@ -488,6 +497,40 @@ pub fn build_primitive(
             }
             faces.push((0..n).rev().map(|i| i as u32).collect()); // bottom cap
             faces.push((0..n).map(|i| (n + i) as u32).collect()); // top cap
+            Ok((vertices, faces))
+        }
+        MeshPrimitive::Terrain {
+            origin,
+            width,
+            depth,
+            segments,
+            amplitude,
+            seed,
+        } => {
+            let (w, d) = (positive("width", width)?, positive("depth", depth)?);
+            if !(1..=64).contains(&segments) || !amplitude.is_finite() || amplitude < 0.0 {
+                return Err(err(
+                    "mesh.primitive_invalid",
+                    format!("terrain segments 1..=64, amplitude >= 0"),
+                ));
+            }
+            let o = origin.to_array();
+            let n = segments as usize;
+            let mut vertices = Vec::new();
+            for j in 0..=n {
+                for i in 0..=n {
+                    let (x, y) = (w * i as f64 / n as f64, d * j as f64 / n as f64);
+                    let z = crate::environment::terrain_height(x, y, amplitude, seed);
+                    vertices.push(v(o[0] + x, o[1] + y, o[2] + z)?);
+                }
+            }
+            let mut faces = Vec::new();
+            for j in 0..n {
+                for i in 0..n {
+                    let a = (j * (n + 1) + i) as u32;
+                    faces.push(vec![a, a + 1, a + (n + 2) as u32, a + (n + 1) as u32]);
+                }
+            }
             Ok((vertices, faces))
         }
     }

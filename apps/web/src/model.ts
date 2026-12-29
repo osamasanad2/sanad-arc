@@ -44,7 +44,13 @@ export type ElementKind =
   | { kind: 'component'; type_id: string; level: string; position: Point;
       rotation: number; elevation_offset: number }
   | { kind: 'mesh'; type_id: string; level: string | null;
-      vertices: Point3[]; faces: number[][] };
+      vertices: Point3[]; faces: number[][] }
+  | { kind: 'discipline'; type_id: string; level: string; shape: DisciplineShape };
+export type DisciplineShape =
+  | { shape: 'segment'; start: Point; end: Point; start_offset: number; end_offset: number }
+  | { shape: 'point'; position: Point; rotation: number; elevation_offset: number }
+  | { shape: 'polygon'; boundary: Point[]; elevation_offset: number }
+  | { shape: 'terrain'; points: { position: Point; elevation_offset: number }[] };
 export type ElementState = {
   id: string;
   name: string;
@@ -73,7 +79,9 @@ export type TypeKind =
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
   | { family: 'component'; component: string; width: number; depth: number;
       height: number; material_id: string | null }
-  | { family: 'mesh'; material_id: string | null };
+  | { family: 'mesh'; material_id: string | null }
+  | { family: 'discipline'; discipline: string; item: string; width: number;
+      depth: number; height: number; diameter: number | null; material_id: string | null };
 export type TypeState = { id: string; name: string; kind: TypeKind };
 export type Family = TypeKind['family'];
 export type RefPointState =
@@ -148,6 +156,8 @@ export type ProjectState = {
   component_catalog?: ComponentCatalogEntry[];
   components?: ComponentComputedState[];
   meshes?: MeshComputedState[];
+  discipline_catalog?: DisciplineCatalogEntry[];
+  disciplines?: DisciplineComputedState[];
 };
 export type ComponentCatalogEntry = {
   key: string; name: string; category: string; width_m: number; depth_m: number;
@@ -159,6 +169,16 @@ export type ComponentComputedState = {
   element_id: string; key: string; category: string; width_m: number;
   depth_m: number; height_m: number; footprint_area_m2: number; volume_m3: number;
   footprint: Point[]; parts: ComponentPart[];
+};
+export type DisciplineCatalogEntry = {
+  key: string; name: string; discipline: string; item: string; shape_kind: string;
+  width_m: number; depth_m: number; height_m: number; diameter_m: number | null;
+  elevation_offset_m: number; default_parameters: [string, string][];
+};
+export type DisciplineComputedState = {
+  element_id: string; discipline: string; item: string; shape_kind: string;
+  length_m: number | null; area_m2: number | null; volume_m3: number | null;
+  count: number; footprint: Point[]; terrain_triangles: [number, number, number][];
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -206,6 +226,8 @@ export type CoreResponse = {
     takeoff_totals_before: QuantityTotal[];
     takeoff_totals_after: QuantityTotal[];
   };
+  sun?: { azimuth_deg: number; altitude_deg: number; declination_deg: number;
+    hour_angle_deg: number; is_day: boolean } | null;
   can_undo: boolean;
   can_redo: boolean;
 };
@@ -213,7 +235,7 @@ export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
   | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim' | 'component'
-  | 'meshBox' | 'meshPlane' | 'meshCylinder';
+  | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'discipline';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

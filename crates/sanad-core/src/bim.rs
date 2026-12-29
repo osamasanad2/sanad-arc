@@ -201,6 +201,177 @@ pub enum TypeKind {
     },
     /// SA-033 editable mesh type; geometry lives on the instance.
     Mesh { material_id: Option<MaterialId> },
+    /// SA-035 discipline element type (MEP/civil/infra/structure).
+    /// `width/depth/height` are the item's parametric size; round items
+    /// (conduit/duct/pipe) use `diameter` (width mirrors it in UI).
+    Discipline {
+        discipline: Discipline,
+        item: DisciplineItem,
+        width: Quantity<Length>,
+        depth: Quantity<Length>,
+        height: Quantity<Length>,
+        #[serde(default)]
+        diameter: Option<Quantity<Length>>,
+        material_id: Option<MaterialId>,
+    },
+}
+
+/// SA-035 engineering discipline owning a discipline element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Discipline {
+    Electrical,
+    Mechanical,
+    Plumbing,
+    Civil,
+    Infrastructure,
+    Structure,
+}
+
+impl Discipline {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Discipline::Electrical => "electrical",
+            Discipline::Mechanical => "mechanical",
+            Discipline::Plumbing => "plumbing",
+            Discipline::Civil => "civil",
+            Discipline::Infrastructure => "infrastructure",
+            Discipline::Structure => "structure",
+        }
+    }
+}
+
+/// SA-035 discipline item kinds activated in this slice. Analytical
+/// design (loads, sizing, code checks) is NOT included: sizes are
+/// user/catalog parameters and quantities are pure geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisciplineItem {
+    CableTray,
+    Conduit,
+    ElectricalPanel,
+    ElectricalDevice,
+    DuctRectangular,
+    DuctRound,
+    MechanicalEquipment,
+    Pipe,
+    PlumbingFixture,
+    Valve,
+    Road,
+    Terrain,
+    NetworkPipe,
+    Manhole,
+    Foundation,
+    Brace,
+    TrussMember,
+    Rebar,
+}
+
+impl DisciplineItem {
+    pub fn tag(&self) -> &'static str {
+        use DisciplineItem::*;
+        match self {
+            CableTray => "cable_tray",
+            Conduit => "conduit",
+            ElectricalPanel => "electrical_panel",
+            ElectricalDevice => "electrical_device",
+            DuctRectangular => "duct_rectangular",
+            DuctRound => "duct_round",
+            MechanicalEquipment => "mechanical_equipment",
+            Pipe => "pipe",
+            PlumbingFixture => "plumbing_fixture",
+            Valve => "valve",
+            Road => "road",
+            Terrain => "terrain",
+            NetworkPipe => "network_pipe",
+            Manhole => "manhole",
+            Foundation => "foundation",
+            Brace => "brace",
+            TrussMember => "truss_member",
+            Rebar => "rebar",
+        }
+    }
+    pub fn discipline(&self) -> Discipline {
+        use DisciplineItem::*;
+        match self {
+            CableTray | Conduit | ElectricalPanel | ElectricalDevice => Discipline::Electrical,
+            DuctRectangular | DuctRound | MechanicalEquipment => Discipline::Mechanical,
+            Pipe | PlumbingFixture | Valve => Discipline::Plumbing,
+            Road | Terrain => Discipline::Civil,
+            NetworkPipe | Manhole => Discipline::Infrastructure,
+            Foundation | Brace | TrussMember | Rebar => Discipline::Structure,
+        }
+    }
+    /// Placement geometry this item accepts.
+    pub fn shape_kind(&self) -> &'static str {
+        use DisciplineItem::*;
+        match self {
+            CableTray | Conduit | DuctRectangular | DuctRound | Pipe | Road | NetworkPipe
+            | Brace | TrussMember | Rebar => "segment",
+            ElectricalPanel | ElectricalDevice | MechanicalEquipment | PlumbingFixture | Valve
+            | Manhole => "point",
+            Foundation => "polygon",
+            Terrain => "terrain",
+        }
+    }
+    pub fn is_round(&self) -> bool {
+        matches!(
+            self,
+            DisciplineItem::Conduit
+                | DisciplineItem::DuctRound
+                | DisciplineItem::Pipe
+                | DisciplineItem::NetworkPipe
+                | DisciplineItem::Manhole
+                | DisciplineItem::Rebar
+        )
+    }
+}
+
+/// A terrain sample point (plan + elevation offset from its level).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TerrainPoint {
+    pub position: Point2,
+    pub elevation_offset: Quantity<Length>,
+}
+
+/// SA-035 placement geometry for a discipline element.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum DisciplineShape {
+    Segment {
+        start: Point2,
+        end: Point2,
+        #[serde(default)]
+        start_offset: Quantity<Length>,
+        #[serde(default)]
+        end_offset: Quantity<Length>,
+    },
+    Point {
+        position: Point2,
+        #[serde(default)]
+        rotation: Quantity<Angle>,
+        #[serde(default)]
+        elevation_offset: Quantity<Length>,
+    },
+    Polygon {
+        boundary: Vec<Point2>,
+        #[serde(default)]
+        elevation_offset: Quantity<Length>,
+    },
+    Terrain {
+        points: Vec<TerrainPoint>,
+    },
+}
+
+impl DisciplineShape {
+    pub fn shape_kind(&self) -> &'static str {
+        match self {
+            DisciplineShape::Segment { .. } => "segment",
+            DisciplineShape::Point { .. } => "point",
+            DisciplineShape::Polygon { .. } => "polygon",
+            DisciplineShape::Terrain { .. } => "terrain",
+        }
+    }
 }
 
 /// SA-030 roof form over a footprint polygon.
@@ -229,6 +400,7 @@ impl TypeKind {
             TypeKind::Ceiling { .. } => "ceiling",
             TypeKind::Component { .. } => "component",
             TypeKind::Mesh { .. } => "mesh",
+            TypeKind::Discipline { .. } => "discipline",
         }
     }
 
@@ -242,8 +414,9 @@ impl TypeKind {
             | TypeKind::Roof { material_id, .. }
             | TypeKind::Ramp { material_id, .. }
             | TypeKind::Ceiling { material_id, .. }
-            | TypeKind::Component { material_id, .. } => *material_id,
-            TypeKind::Mesh { material_id } => *material_id,
+            | TypeKind::Component { material_id, .. }
+            | TypeKind::Mesh { material_id }
+            | TypeKind::Discipline { material_id, .. } => *material_id,
             TypeKind::Door { .. } | TypeKind::Window { .. } => None,
         }
     }
@@ -391,6 +564,12 @@ pub enum ElementKind {
         vertices: Vec<crate::mesh::MeshVertex>,
         faces: Vec<Vec<u32>>,
     },
+    /// SA-035 placed discipline element (see [`DisciplineItem`]).
+    Discipline {
+        type_id: TypeId,
+        level: LevelId,
+        shape: DisciplineShape,
+    },
 }
 
 impl ElementKind {
@@ -412,6 +591,7 @@ impl ElementKind {
             ElementKind::Ceiling { .. } => "ceiling",
             ElementKind::Component { .. } => "component",
             ElementKind::Mesh { .. } => "mesh",
+            ElementKind::Discipline { .. } => "discipline",
         }
     }
 
@@ -432,6 +612,7 @@ impl ElementKind {
             | ElementKind::Ceiling { type_id, .. }
             | ElementKind::Component { type_id, .. }
             | ElementKind::Mesh { type_id, .. } => Some(*type_id),
+            ElementKind::Discipline { type_id, .. } => Some(*type_id),
         }
     }
 
@@ -454,8 +635,9 @@ impl ElementKind {
             | ElementKind::Roof { type_id, .. }
             | ElementKind::Ramp { type_id, .. }
             | ElementKind::Ceiling { type_id, .. }
-            | ElementKind::Component { type_id, .. } => *type_id = new_type_id,
-            ElementKind::Mesh { type_id, .. } => *type_id = new_type_id,
+            | ElementKind::Component { type_id, .. }
+            | ElementKind::Mesh { type_id, .. }
+            | ElementKind::Discipline { type_id, .. } => *type_id = new_type_id,
         }
         Some(kind)
     }
@@ -783,6 +965,41 @@ impl Project {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.depth_invalid", "depth", *depth)?;
                     check_positive("type.height_invalid", "height", *height)?;
+                }
+                TypeKind::Discipline {
+                    discipline,
+                    item,
+                    width,
+                    depth,
+                    height,
+                    diameter,
+                    ..
+                } => {
+                    if item.discipline() != *discipline {
+                        return Err(err(
+                            "type.discipline_mismatch",
+                            format!(
+                                "item {} belongs to {}, not {}",
+                                item.tag(),
+                                item.discipline().tag(),
+                                discipline.tag()
+                            ),
+                        ));
+                    }
+                    check_positive("type.width_invalid", "width", *width)?;
+                    check_positive("type.depth_invalid", "depth", *depth)?;
+                    check_positive("type.height_invalid", "height", *height)?;
+                    if item.is_round() {
+                        match diameter {
+                            Some(d) => check_positive("type.diameter_invalid", "diameter", *d)?,
+                            None => {
+                                return Err(err(
+                                    "type.diameter_missing",
+                                    format!("round item {} needs a diameter", item.tag()),
+                                ))
+                            }
+                        }
+                    }
                 }
                 TypeKind::Door { width, height } => {
                     check_positive("type.width_invalid", "width", *width)?;
@@ -1240,6 +1457,99 @@ impl Project {
                     self.require_level("mesh.level_not_found", *level)?;
                 }
                 crate::mesh::validate_mesh(vertices, faces)
+            }
+            ElementKind::Discipline {
+                type_id,
+                level,
+                shape,
+            } => {
+                let element_type =
+                    self.require_type("discipline.type_not_found", *type_id, "discipline")?;
+                self.require_level("discipline.level_not_found", *level)?;
+                let item = match element_type.kind {
+                    TypeKind::Discipline { item, .. } => item,
+                    _ => unreachable!("family checked above"),
+                };
+                if shape.shape_kind() != item.shape_kind() {
+                    return Err(err(
+                        "discipline.shape_mismatch",
+                        format!(
+                            "item {} needs {} placement, got {}",
+                            item.tag(),
+                            item.shape_kind(),
+                            shape.shape_kind()
+                        ),
+                    ));
+                }
+                match shape {
+                    DisciplineShape::Segment {
+                        start,
+                        end,
+                        start_offset,
+                        end_offset,
+                    } => {
+                        if start.distance_to(end) < 0.01 {
+                            return Err(err(
+                                "discipline.too_short",
+                                "segment length must be >= 0.01 m",
+                            ));
+                        }
+                        if !start_offset.is_finite() || !end_offset.is_finite() {
+                            return Err(err(
+                                "discipline.offset_not_finite",
+                                "segment offsets must be finite",
+                            ));
+                        }
+                    }
+                    DisciplineShape::Point {
+                        position,
+                        rotation,
+                        elevation_offset,
+                    } => {
+                        if !position.x.is_finite()
+                            || !position.y.is_finite()
+                            || !rotation.is_finite()
+                            || !elevation_offset.is_finite()
+                        {
+                            return Err(err(
+                                "discipline.not_finite",
+                                "position/rotation/offset must be finite",
+                            ));
+                        }
+                    }
+                    DisciplineShape::Polygon {
+                        boundary,
+                        elevation_offset,
+                    } => {
+                        self.validate_polygon("discipline", boundary)?;
+                        if !elevation_offset.is_finite() {
+                            return Err(err(
+                                "discipline.offset_not_finite",
+                                "offset must be finite",
+                            ));
+                        }
+                    }
+                    DisciplineShape::Terrain { points } => {
+                        if points.len() < 3 {
+                            return Err(err(
+                                "discipline.terrain_too_few_points",
+                                format!("terrain needs >= 3 points, got {}", points.len()),
+                            ));
+                        }
+                        for p in points {
+                            if !p.position.x.is_finite()
+                                || !p.position.y.is_finite()
+                                || !p.elevation_offset.is_finite()
+                            {
+                                return Err(err(
+                                    "discipline.terrain_not_finite",
+                                    "terrain points must be finite",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
             }
         }
     }

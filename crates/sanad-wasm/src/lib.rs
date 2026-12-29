@@ -24,6 +24,7 @@ use sanad_core::bim::{
 use sanad_core::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
 use sanad_core::command::{Command, CopyToLevelItem, ValidationResult};
 use sanad_core::components::{component_catalog, ComponentCatalogEntry, ComponentComputed};
+use sanad_core::disciplines::{discipline_catalog, DisciplineCatalogEntry, DisciplineComputed};
 use sanad_core::history::CommandHistory;
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
@@ -68,6 +69,15 @@ struct Request {
     /// Serialized Repository for sevc_import (local persistence).
     #[serde(default)]
     sevc_json: Option<String>,
+    /// SA-036 environment sun query inputs.
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+    #[serde(default)]
+    day_of_year: Option<u32>,
+    #[serde(default)]
+    hour_utc: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -545,6 +555,9 @@ struct StateDto {
     components: Vec<ComponentComputed>,
     /// SA-033 derived mesh values, edges and manifold warnings.
     meshes: Vec<MeshComputed>,
+    /// SA-035 discipline catalog + computed instances.
+    discipline_catalog: Vec<DisciplineCatalogEntry>,
+    disciplines: Vec<DisciplineComputed>,
 }
 
 #[derive(Serialize)]
@@ -600,6 +613,8 @@ struct Response {
     /// present only on `dry_run` responses. Nothing was applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     ai_preview: Option<AiPreviewDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sun: Option<sanad_core::environment::SunPosition>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -636,6 +651,7 @@ pub struct SessionCore {
     last_conflicts: Option<Vec<MergeConflict>>,
     /// One-shot SA-028 proposal preview for the next response.
     last_preview: Option<AiPreviewDto>,
+    last_sun: Option<sanad_core::environment::SunPosition>,
 }
 
 impl Default for SessionCore {
@@ -654,6 +670,7 @@ impl SessionCore {
             last_diff: None,
             last_conflicts: None,
             last_preview: None,
+            last_sun: None,
         }
     }
 
@@ -780,6 +797,20 @@ impl SessionCore {
                     response
                 }
                 None => self.respond("malformed", Some("dry_run requires commands".into())),
+            },
+            "sun_position" => match sanad_core::environment::sun_position(
+                request.latitude.unwrap_or(30.04),
+                request.longitude.unwrap_or(31.24),
+                request.day_of_year.unwrap_or(80),
+                request.hour_utc.unwrap_or(10.0),
+            ) {
+                Ok(sun) => {
+                    self.last_sun = Some(sun);
+                    let r = self.respond("ok", None);
+                    self.last_sun = None;
+                    r
+                }
+                Err(e) => self.respond("invalid", Some(e)),
             },
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
@@ -931,6 +962,8 @@ impl SessionCore {
                 component_catalog: component_catalog(),
                 components: project.components_computed(),
                 meshes: project.meshes_computed(),
+                discipline_catalog: discipline_catalog(),
+                disciplines: project.disciplines_computed(),
                 room_tags: project.room_tags().to_vec(),
             },
             takeoff: project_takeoff(project),
@@ -977,6 +1010,7 @@ impl SessionCore {
             sevc_diff: self.last_diff.clone(),
             sevc_conflicts: self.last_conflicts.clone(),
             ai_preview: self.last_preview.clone(),
+            sun: self.last_sun,
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
