@@ -16,6 +16,7 @@ pub mod import_ifc;
 pub mod joins;
 pub mod mesh;
 pub mod model;
+pub mod planning;
 pub mod quantities;
 pub mod rooms;
 pub mod sevc;

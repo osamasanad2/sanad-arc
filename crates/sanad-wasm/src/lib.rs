@@ -33,6 +33,7 @@ use sanad_core::import::{decode_base64, parse_import, ImportOptions, ImportRepor
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
 use sanad_core::model::{ElementId, Project};
+use sanad_core::planning::{planning_report, PlanningInput, PlanningReport};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
 use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff};
@@ -90,6 +91,8 @@ struct Request {
     /// SA-038 analysis inputs (read-only op; nothing mutates).
     #[serde(default)]
     analysis: Option<AnalysisInput>,
+    #[serde(default)]
+    planning: Option<PlanningInput>,
     #[serde(default)]
     longitude: Option<f64>,
     #[serde(default)]
@@ -744,6 +747,9 @@ struct Response {
     /// warnings, guidance).
     #[serde(skip_serializing_if = "Option::is_none")]
     import_report: Option<ImportReport>,
+    /// SA-051 cost/schedule/simulation report (planning_report only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planning: Option<PlanningReport>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -787,6 +793,7 @@ pub struct SessionCore {
     last_schedule: Option<ScheduleTable>,
     last_analysis: Option<AnalysisReport>,
     last_import_report: Option<ImportReport>,
+    last_planning: Option<PlanningReport>,
 }
 
 impl Default for SessionCore {
@@ -812,6 +819,7 @@ impl SessionCore {
             last_schedule: None,
             last_analysis: None,
             last_import_report: None,
+            last_planning: None,
         }
     }
 
@@ -1014,6 +1022,18 @@ impl SessionCore {
                 },
                 None => self.respond("malformed", Some("analysis_run requires analysis".into())),
             },
+            "planning_report" => {
+                let input = request.planning.clone().unwrap_or_default();
+                match planning_report(self.history.project(), &input) {
+                    Ok(report) => {
+                        self.last_planning = Some(report);
+                        let r = self.respond("ok", None);
+                        self.last_planning = None;
+                        r
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                }
+            }
             // SA-048: import an exchange file (IFC/OBJ/glTF/GLB/STL/
             // DXF/ASCII FBX) as one atomic ImportBatch command on the
             // Command Bus (one history/SEVC batch, idempotent
@@ -1267,6 +1287,7 @@ impl SessionCore {
             schedule_table: self.last_schedule.clone(),
             analysis: self.last_analysis.clone(),
             import_report: self.last_import_report.clone(),
+            planning: self.last_planning.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };

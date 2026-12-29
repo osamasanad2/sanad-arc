@@ -244,7 +244,7 @@ export const RIBBON: RibbonTab[] = [
   ] },
   { id: 'flowTab', panels: [
     { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
-    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH')] },
+    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH'), live('planningTool', 'schedule', 'planning:open', 'COST')] },
     { id: 'documentation', tools: [
       live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
       live('elevation', 'elevation', 'sheets:elevation'),
