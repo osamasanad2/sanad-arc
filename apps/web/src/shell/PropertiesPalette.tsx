@@ -201,16 +201,6 @@ export default function PropertiesPalette(p: Props): JSX.Element {
             onChange={(e) => updType({ ...tk, [key]: e.target.checked })} />
           {key.replace('_', ' ')}</label>);
     }
-    if (k.kind === 'stair') {
-      const lvl = (label: string, value: string | null, key: 'base_level' | 'top_level') => (
-        <label key={key} className="block"><span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">{label}</span>
-          <select value={value ?? ''} className={inputCls}
-            onChange={(e) => updKind({ ...k, [key]: e.target.value || null })}>
-            {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-          </select></label>);
-      F(lvl(s.baseLevel, k.base_level, 'base_level'));
-      F(lvl(s.topLevel, k.top_level, 'top_level'));
-    }
     if (tk.family === 'wall' && /curtain/i.test(type.name)) {
       const param = (key: string, dflt: number) => {
         const v = (type.parameters as Record<string, { value?: unknown }> | undefined)?.[key]?.value;
@@ -224,10 +214,86 @@ export default function PropertiesPalette(p: Props): JSX.Element {
       F(<NumField key="transom" label="Transom spacing" metres={param('transom_spacing', 1.2)}
         onCommit={(v) => setParam('transom_spacing', v)} />);
     }
-    if (k.kind === 'room') {
-      F(<NumField key="loff" label={s.limitOffset ?? 'Limit offset'} metres={k.limit_offset}
-        onCommit={(v) => updKind({ ...k, limit_offset: v })} />);
+  }
+
+  // SA-056 smart Properties: every element shows its Level; changing
+  // it moves the element there via core MoveElementToLevel (span top
+  // shifts, hosted openings move their host wall). Base/top
+  // constraint + offset where the kind carries them.
+  const sortedLevels = [...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation);
+  const levelOptions = sortedLevels.map((l) => (
+    <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>
+  ));
+  const moveToLevel = (target: string) => {
+    if (selected && target) {
+      p.onExecute({ type: 'MoveElementToLevel', id: selected.id, target_level: target });
     }
+  };
+  const levelSelect = (label: string, value: string | null, onChange: (v: string) => void,
+    extra?: JSX.Element) => (
+    <label className="block">
+      <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">{label}</span>
+      <select value={value ?? ''} aria-label={label} className={inputCls}
+        onChange={(e) => onChange(e.target.value)}>
+        {extra}
+        {levelOptions}
+      </select>
+    </label>
+  );
+  let constraints: JSX.Element | null = null;
+  if (selected) {
+    const k = selected.kind;
+    const rows: JSX.Element[] = [];
+    const spanKind = k.kind === 'wall' || k.kind === 'column'
+      || k.kind === 'stair' || k.kind === 'ramp';
+    if (k.kind === 'generic') {
+      rows.push(<p key="none" className="text-[12.5px] text-slate-500">{s.noLevelHint}</p>);
+    } else if (spanKind) {
+      rows.push(<div key="base">{levelSelect(s.baseLevel, k.base_level, moveToLevel)}</div>);
+      const height = k.top_level
+        ? levelElev(k.top_level) - levelElev(k.base_level)
+        : (k.unconnected_height ?? 0);
+      rows.push(<div key="top">{levelSelect(s.topLevel, k.top_level, (v) => {
+        if (!v) updKind({ ...k, top_level: null, unconnected_height: height });
+        else updKind({ ...k, top_level: v, unconnected_height: null });
+      }, <option value="">{s.unconnected} · {height.toFixed(2)} m</option>)}</div>);
+    } else if (k.kind === 'door' || k.kind === 'window') {
+      const host = (state?.elements ?? []).find((e) => e.id === k.host_wall);
+      const hostLevel = host?.kind.kind === 'wall' ? host.kind.base_level : null;
+      rows.push(<div key="lvl">{levelSelect(s.level, hostLevel, moveToLevel)}</div>);
+      rows.push(<p key="hint" className="col-span-2 text-[11px] text-slate-400">{s.hostedLevelHint}</p>);
+    } else if (k.kind === 'room') {
+      rows.push(<div key="lvl">{levelSelect(s.level, k.level, moveToLevel)}</div>);
+      rows.push(<div key="upper">{levelSelect(s.upperLimit, k.upper_limit, (v) => {
+        updKind({ ...k, upper_limit: v || null });
+      }, <option value="">{s.unconnected}</option>)}</div>);
+      rows.push(<NumField key="loff" label={s.limitOffset} metres={k.limit_offset}
+        onCommit={(v) => updKind({ ...k, limit_offset: v })} />);
+    } else if (k.kind === 'mesh') {
+      rows.push(<div key="lvl">{levelSelect(s.level, k.level, moveToLevel,
+        k.level ? undefined : <option value="">{s.assignLevel}</option>)}</div>);
+    } else {
+      const ownLevel = (k as { level: string }).level;
+      rows.push(<div key="lvl">{levelSelect(s.level, ownLevel, moveToLevel)}</div>);
+      if (k.kind === 'discipline') {
+        const shape = k.shape;
+        const off = shape.shape === 'segment' ? shape.start_offset
+          : shape.shape === 'terrain' ? null : shape.elevation_offset;
+        if (off !== null) {
+          rows.push(<NumField key="eoff" label={s.elevationOffset} metres={off}
+            onCommit={(v) => p.onExecute({ type: 'MoveElementToLevel',
+              id: selected.id, target_level: ownLevel, elevation_offset: v })} />);
+        }
+      }
+    }
+    constraints = (
+      <Group title={s.constraints}>
+        <div className="grid grid-cols-2 gap-2.5">{rows}</div>
+        {k.kind !== 'generic' && (
+          <p className="mt-2 text-[11px] text-slate-400">{s.levelMoveHint}</p>
+        )}
+      </Group>
+    );
   }
 
   return (
@@ -370,6 +436,8 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                   </>
                 )}
               </Group>
+
+              {constraints}
 
               {fields.length > 0 && (
                 <Group title={s.dimensions ?? 'Dimensions'}>

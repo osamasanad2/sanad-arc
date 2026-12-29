@@ -402,7 +402,9 @@ export default function App(): JSX.Element {
   // SA-047 strong snap marker (type + label) shown at the cursor.
   const [snapInfo, setSnapInfo] = useState<
     { point: Point; kind: string; label: string } | null>(null);
-  const [showAllLevels, setShowAllLevels] = useState(true);
+  // SA-056: plan shows the active level solid, other levels ghosted
+  // (underlay); All levels makes every level solid/selectable.
+  const [showAllLevels, setShowAllLevels] = useState(false);
   const [typeChoice, setTypeChoice] = useState<Partial<Record<Family, string>>>({});
   const [baseLevelId, setBaseLevelId] = useState<string | null>(null);
   const [topLevelId, setTopLevelId] = useState<string | null>(null);
@@ -655,6 +657,17 @@ export default function App(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [defaults, state?.levels]);
 
+  // SA-056: drawing defaults follow the active plan level — a slab
+  // (or wall/stair/…) drawn in the L4 plan belongs to L4, not Site/L0.
+  useEffect(() => {
+    if (!activeLevelId || !state?.levels.some((l) => l.id === activeLevelId)) return;
+    setBaseLevelId(activeLevelId);
+    const levels = [...state.levels].sort((a, b) => a.elevation - b.elevation);
+    const cur = levels.find((l) => l.id === activeLevelId);
+    const above = cur && levels.find((l) => l.elevation > cur.elevation + 0.01);
+    if (above) setTopLevelId(above.id);
+  }, [activeLevelId, state?.levels]);
+
   const openPlan = useCallback((levelId: string) => {
     const id = `plan:${levelId}`;
     setOpenViews((prev) => (prev.some((v) => v.id === id)
@@ -882,9 +895,9 @@ export default function App(): JSX.Element {
     // the top level (gable 30° default), ceiling hangs 0.3 m below it.
     const family = tool === 'roof' ? 'roof' : tool === 'ceiling' ? 'ceiling' : 'floor';
     const polyType = chosenType(family);
-    const levelId = family === 'floor'
-      ? (baseLevelId ?? defaults?.l0?.id)
-      : (topLevelId ?? defaults?.l1?.id);
+    // SA-056: slab/roof/ceiling are created on the active plan level
+    // (any storey), falling back to the chosen base level in 3D.
+    const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
     const boundary = floorPoints.filter((pt, i) => i === 0
       || Math.hypot(pt.x - floorPoints[i - 1].x, pt.y - floorPoints[i - 1].y) > 1e-6);
     if (boundary.length < 3) { setHint('Sketch needs at least 3 points — keep clicking, then Enter / Finish.'); return; }
@@ -901,9 +914,9 @@ export default function App(): JSX.Element {
       name: family === 'floor' ? 'Floor' : family === 'roof' ? 'Roof' : 'Ceiling', kind,
     });
     if (res?.status === 'ok') { setFloorPoints([]); setSketchWallIds([]);
-      setHint(`${family} created ✓`); }
+      setHint(`${family} created on ${levelById(levelId)?.name ?? ''} ✓`); }
     else setHint(res?.message ?? 'Could not create — check sketch is a simple closed boundary.');
-  }, [floorPoints, chosenType, baseLevelId, topLevelId, defaults, execute, tool, definesSlope, roofSlopeDeg, t]);
+  }, [floorPoints, chosenType, activeLevelId, baseLevelId, defaults, execute, tool, definesSlope, roofSlopeDeg, t, levelById]);
 
   const autoBoundaryFromWalls = useCallback(() => {
     // Chain wall endpoints into a closed loop (Revit pick-walls).
@@ -2302,7 +2315,7 @@ export default function App(): JSX.Element {
       if (!wallStart) { setWallStart(p); return; }
       const res = execute({
         type: 'AddBimElement', id: crypto.randomUUID(), name: 'Beam',
-        kind: { kind: 'beam', type_id: chosenType('beam')!.id, level: topId,
+        kind: { kind: 'beam', type_id: chosenType('beam')!.id, level: baseId,
           start: wallStart, end: p, elevation_offset: 0 },
       });
       if (res?.status === 'ok') setWallStart(null);
@@ -2763,17 +2776,25 @@ export default function App(): JSX.Element {
   // SA-020 render list: dragged element shows its preview kind; a copy
   // drag adds a translucent ghost while the original stays in place.
   const renderItems = useMemo(() => {
-    const items = (state?.elements ?? []).filter(elementVisible).map((el) => ({
-      el,
-      k: drag && drag.id === el.id && drag.mode !== 'copy' ? drag.previewKind : el.kind,
-      ghost: false,
-    }));
+    // SA-056: other levels render ghosted as an underlay (not
+    // selectable — hit-testing still uses elementVisible).
+    const items = (state?.elements ?? [])
+      .filter((el) => {
+        const cat = categoryOf(el);
+        return !cat || visibility[cat];
+      })
+      .map((el) => ({
+        el,
+        k: drag && drag.id === el.id && drag.mode !== 'copy' ? drag.previewKind : el.kind,
+        ghost: !elementVisible(el),
+      }))
+      .sort((a, b) => Number(b.ghost) - Number(a.ghost));
     if (drag?.mode === 'copy') {
       const source = state?.elements.find((e) => e.id === drag.id);
       if (source) items.push({ el: source, k: drag.previewKind, ghost: true });
     }
     return items;
-  }, [state?.elements, elementVisible, drag]);
+  }, [state?.elements, elementVisible, drag, visibility]);
 
   const hasProject = Boolean(state?.initialized);
   const scalePreset = SCALE_PRESETS.reduce((best, preset) =>
@@ -3082,12 +3103,12 @@ export default function App(): JSX.Element {
             <label className="flex items-center gap-1 text-[12px] font-semibold">{s.baseLevel}
               <select value={base?.id ?? ''} onChange={(e) => setBaseLevelId(e.target.value)}
                 className="rounded border border-slate-300 px-1 py-0.5">
-                {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+                {[...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation).map((l) => <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>)}
               </select></label>
             <label className="flex items-center gap-1 text-[12px] font-semibold">{s.topLevel}
               <select value={top?.id ?? ''} onChange={(e) => setTopLevelId(e.target.value)}
                 className="rounded border border-slate-300 px-1 py-0.5">
-                {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+                {[...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation).map((l) => <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>)}
               </select></label>
             {tk && num(lang === 'ar' ? 'العرض' : 'Width', tk.width, 'width')}
             {tk && num(lang === 'ar' ? 'القائمة' : 'Riser', desired, 'desired_riser_height', '0.005')}
@@ -3326,21 +3347,32 @@ export default function App(): JSX.Element {
             </select>
           </label>
         )}
-        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'floor' || tool === 'room' || tool === 'roomSeparator') && (
+        {hasProject && viewMode === '2d' && (
+          <label className="flex items-center gap-1.5 rounded-lg border-2 border-cyan-600 bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-900">
+            <span>{s.activeLevel}:</span>
+            <select value={activeLevelId ?? ''} aria-label={s.activeLevel}
+              onChange={(e) => openPlan(e.target.value)}
+              className="rounded border border-cyan-300 bg-white px-1.5 py-0.5 font-bold">
+              {[...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation)
+                .map((l) => <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>)}
+            </select>
+          </label>
+        )}
+        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'floor' || tool === 'roof' || tool === 'ceiling' || tool === 'beam' || tool === 'stair' || tool === 'ramp' || tool === 'room' || tool === 'roomSeparator') && (
           <label className="flex items-center gap-1.5">
             <span className="text-slate-500">{s.baseLevel}:</span>
             <select value={baseLevelId ?? ''} onChange={(e) => setBaseLevelId(e.target.value)}
               className="rounded border border-slate-300 bg-white px-1.5 py-0.5">
-              {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              {[...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation).map((l) => <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>)}
             </select>
           </label>
         )}
-        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'beam') && (
+        {hasProject && viewMode === '2d' && (tool === 'wall' || tool === 'column' || tool === 'stair' || tool === 'ramp') && (
           <label className="flex items-center gap-1.5">
             <span className="text-slate-500">{s.topLevel}:</span>
             <select value={topLevelId ?? ''} onChange={(e) => setTopLevelId(e.target.value)}
               className="rounded border border-slate-300 bg-white px-1.5 py-0.5">
-              {(state?.levels ?? []).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              {[...(state?.levels ?? [])].sort((a, b) => a.elevation - b.elevation).map((l) => <option key={l.id} value={l.id}>{l.name} · {l.elevation.toFixed(2)} m</option>)}
             </select>
           </label>
         )}
@@ -3430,7 +3462,7 @@ export default function App(): JSX.Element {
           <div className="relative min-h-0 flex-1" dir="ltr">
             {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && viewMode !== '3d' && (
               <div className="absolute left-1/2 top-2 z-30 flex max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-2xl">
-                <span className="font-bold capitalize">{tool} sketch</span>
+                <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
                 <button type="button" onClick={() => setSketchMode('line')}
                   className={`rounded-lg px-2.5 py-1 font-semibold ${sketchMode === 'line' ? 'bg-cyan-500' : 'bg-white/15'}`}>╱ Line</button>
                 <button type="button" onClick={() => setSketchMode('smart')}
@@ -3634,12 +3666,13 @@ export default function App(): JSX.Element {
 
                   {(state?.rooms ?? []).map((room) => {
                     const el = state!.elements.find((e) => e.id === room.element_id);
-                    if (!el || !elementVisible(el) || !room.boundary) return null;
+                    if (!el || !room.boundary) return null;
+                    const roomGhost = !elementVisible(el);
                     const ring = (pts: Point[]) => pts.map((pt) => toScreen(pt))
                       .map((pt) => `${pt.x},${pt.y}`).join(' ');
                     const isSel = selectedIds.includes(el.id);
                     return (
-                      <g key={`room-${room.element_id}`}>
+                      <g key={`room-${room.element_id}`} opacity={roomGhost ? 0.3 : 1}>
                         <polygon points={ring(room.boundary.outer)}
                           fill={room.status === 'redundant' ? '#f59e0b' : '#38bdf8'}
                           fillOpacity={isSel ? 0.28 : 0.14}
@@ -3654,6 +3687,7 @@ export default function App(): JSX.Element {
                   })}
                   {renderItems.map(({ el, k, ghost }) => {
                     const isSel = !ghost && selectedIds.includes(el.id);
+                    const node = ((): JSX.Element | null => {
                     const itemKey = ghost ? `${el.id}-copy-preview` : el.id;
                     if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') {
                       const pts = k.boundary.map((p) => toScreen(p)).map((pt) => `${pt.x},${pt.y}`).join(' ');
@@ -3955,6 +3989,10 @@ export default function App(): JSX.Element {
                       );
                     }
                     return null;
+                    })();
+                    return ghost && node
+                      ? <g key={`${el.id}-underlay`} opacity={0.35} pointerEvents="none">{node}</g>
+                      : node;
                   })}
 
                   {(state?.dimensions ?? []).filter(dimensionVisible).map((d) => {

@@ -244,6 +244,21 @@ pub enum Command {
         target_level: LevelId,
         copies: Vec<CopyToLevelItem>,
     },
+    /// Move one element to another level (SA-056 smart Properties):
+    /// the element keeps its plan geometry; span tops shift by the
+    /// level delta exactly like `CopyElementsToLevel` (matching level
+    /// becomes the new top, else height preserved unconnected), mesh
+    /// vertex z shifts by the delta, and a hosted door/window moves
+    /// its host wall (openings ride along). `elevation_offset`, when
+    /// set, replaces the offset of kinds that carry one
+    /// (beam/roof/ceiling/component/discipline); other kinds reject
+    /// it. Moving to the current level with no offset is a no-op.
+    MoveElementToLevel {
+        id: ElementId,
+        target_level: LevelId,
+        #[serde(default)]
+        elevation_offset: Option<Quantity<Length>>,
+    },
     /// Rotate elements about a pivot by `angle` radians (SA-032
     /// Modify). Hosted openings ride along only when their host wall
     /// is in the same batch. One command = one history/SEVC batch.
@@ -1036,6 +1051,208 @@ fn remap_span(
         Some(level) => (Some(level.id), None),
         None => (None, Quantity::try_new(height).ok().or(unconnected_height)),
     }
+}
+
+/// SA-056: build the (element id, kind) a `MoveElementToLevel`
+/// would write, or the rejection reason. Pure: validation and apply
+/// share this. Hosted openings resolve to their host wall.
+fn moved_to_level(
+    project: &Project,
+    id: ElementId,
+    target_level: LevelId,
+    elevation_offset: Option<Quantity<Length>>,
+) -> Result<(ElementId, ElementKind), String> {
+    if !project.is_initialized() {
+        return Err("project.not_initialized: project not initialized".into());
+    }
+    let target = project
+        .level(target_level)
+        .ok_or_else(|| "level.not_found: target level not found".to_string())?
+        .clone();
+    if let Some(offset) = elevation_offset {
+        if !offset.is_finite() {
+            return Err("move_level.offset_invalid: elevation offset must be finite".into());
+        }
+    }
+    let element = project
+        .elements()
+        .iter()
+        .find(|e| e.id() == id)
+        .ok_or_else(|| "element.not_found: element not found".to_string())?;
+    if matches!(element.kind(), ElementKind::Generic) {
+        return Err(
+            "element.generic_not_editable: generic elements have no level to move from".into(),
+        );
+    }
+    // A hosted opening moves with its host wall.
+    let (apply_id, element) = match element.kind().host_wall() {
+        Some(host_id) => {
+            let host = project
+                .elements()
+                .iter()
+                .find(|e| e.id() == host_id)
+                .ok_or_else(|| "element.host_not_found: host wall not found".to_string())?;
+            (host_id, host)
+        }
+        None => (id, element),
+    };
+    // Source datum: the element's primary level, or for a level-less
+    // mesh its lowest vertex (which then lands on the target level).
+    let source = match primary_level(project, element)
+        .and_then(|level_id| project.level(level_id).cloned())
+    {
+        Some(level) => level,
+        None => match element.kind() {
+            ElementKind::Mesh { vertices, .. } => Level {
+                id: target_level,
+                name: String::new(),
+                elevation: Quantity::try_new(
+                    vertices
+                        .iter()
+                        .map(|v| v.z.value())
+                        .fold(f64::INFINITY, f64::min),
+                )
+                .map_err(|e| format!("move_level.mesh_invalid: {e}"))?,
+            },
+            _ => return Err("move_level.no_level: element has no level".into()),
+        },
+    };
+    let mut kind = element.kind().clone();
+    match &mut kind {
+        ElementKind::Generic | ElementKind::Door { .. } | ElementKind::Window { .. } => {
+            unreachable!("generic rejected; openings resolved to host")
+        }
+        ElementKind::Wall {
+            base_level,
+            top_level,
+            unconnected_height,
+            ..
+        }
+        | ElementKind::Column {
+            base_level,
+            top_level,
+            unconnected_height,
+            ..
+        }
+        | ElementKind::Stair {
+            base_level,
+            top_level,
+            unconnected_height,
+            ..
+        }
+        | ElementKind::Ramp {
+            base_level,
+            top_level,
+            unconnected_height,
+            ..
+        } => {
+            let (top, height) =
+                remap_span(project, &source, &target, *top_level, *unconnected_height);
+            *base_level = target_level;
+            *top_level = top;
+            *unconnected_height = height;
+        }
+        ElementKind::Floor { level, .. }
+        | ElementKind::Beam { level, .. }
+        | ElementKind::RoomSeparator { level, .. }
+        | ElementKind::Roof { level, .. }
+        | ElementKind::Ceiling { level, .. }
+        | ElementKind::Component { level, .. }
+        | ElementKind::Discipline { level, .. } => *level = target_level,
+        ElementKind::Room {
+            level,
+            upper_limit,
+            limit_offset,
+            ..
+        } => {
+            // Preserve ceiling height above the room level (SA-032).
+            if let Some(upper) = upper_limit.and_then(|uid| project.level(uid)) {
+                let height =
+                    upper.elevation.value() + limit_offset.value() - source.elevation.value();
+                let desired = target.elevation.value() + height;
+                match project
+                    .levels()
+                    .iter()
+                    .find(|l| (l.elevation.value() - desired).abs() < 1e-9)
+                {
+                    Some(found) => {
+                        *upper_limit = Some(found.id);
+                        *limit_offset = Quantity::try_new(0.0).unwrap();
+                    }
+                    None => {
+                        *upper_limit = None;
+                        *limit_offset = Quantity::try_new(height).unwrap_or(*limit_offset);
+                    }
+                }
+            }
+            *level = target_level;
+        }
+        ElementKind::Mesh {
+            level, vertices, ..
+        } => {
+            let delta = target.elevation.value() - source.elevation.value();
+            for vertex in vertices.iter_mut() {
+                *vertex = crate::mesh::MeshVertex::new(
+                    vertex.x.value(),
+                    vertex.y.value(),
+                    vertex.z.value() + delta,
+                )
+                .map_err(|e| format!("move_level.mesh_invalid: {e}"))?;
+            }
+            *level = Some(target_level);
+        }
+    }
+    if let Some(offset) = elevation_offset {
+        match &mut kind {
+            ElementKind::Beam {
+                elevation_offset: slot,
+                ..
+            }
+            | ElementKind::Roof {
+                elevation_offset: slot,
+                ..
+            }
+            | ElementKind::Ceiling {
+                elevation_offset: slot,
+                ..
+            }
+            | ElementKind::Component {
+                elevation_offset: slot,
+                ..
+            } => *slot = offset,
+            ElementKind::Discipline { shape, .. } => match shape {
+                crate::bim::DisciplineShape::Segment {
+                    start_offset,
+                    end_offset,
+                    ..
+                } => {
+                    *start_offset = offset;
+                    *end_offset = offset;
+                }
+                crate::bim::DisciplineShape::Point {
+                    elevation_offset: slot,
+                    ..
+                }
+                | crate::bim::DisciplineShape::Polygon {
+                    elevation_offset: slot,
+                    ..
+                } => *slot = offset,
+                crate::bim::DisciplineShape::Terrain { .. } => {
+                    return Err(
+                        "move_level.offset_unsupported: terrain points carry their own offsets"
+                            .into(),
+                    )
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "move_level.offset_unsupported: {} elements have no elevation offset",
+                    kind.tag()
+                ))
+            }
+        }
+    }
+    Ok((apply_id, kind))
 }
 
 /// Build every element a `CopyElementsToLevel` batch would add, or the
@@ -2311,6 +2528,20 @@ impl Command {
                     }
                 })
             }
+            Command::MoveElementToLevel {
+                id,
+                target_level,
+                elevation_offset,
+            } => {
+                let (apply_id, kind) =
+                    match moved_to_level(project, *id, *target_level, *elevation_offset) {
+                        Ok(pair) => pair,
+                        Err(message) => return invalid(message),
+                    };
+                validate_candidate(project, |c| {
+                    c.replace_element_kind(apply_id, kind);
+                })
+            }
             Command::RotateElements { ids, pivot, angle } => {
                 if !angle.is_finite() || !pivot.x.is_finite() || !pivot.y.is_finite() {
                     return invalid("transform.invalid: pivot and angle must be finite".into());
@@ -2991,6 +3222,18 @@ impl CommandBus {
                 for copy in built {
                     project.add_element(copy);
                 }
+                ValidationResult::Ok
+            }
+            Command::MoveElementToLevel {
+                id,
+                target_level,
+                elevation_offset,
+            } => {
+                let (apply_id, kind) =
+                    moved_to_level(project, *id, *target_level, *elevation_offset)
+                        .expect("validation guaranteed the move builds");
+                let applied = project.replace_element_kind(apply_id, kind);
+                debug_assert!(applied);
                 ValidationResult::Ok
             }
             Command::RotateElements { ids, pivot, angle } => {
