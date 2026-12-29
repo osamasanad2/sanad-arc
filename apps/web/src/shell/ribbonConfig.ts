@@ -224,6 +224,17 @@ export const RIBBON: RibbonTab[] = [
     { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
       live('modelAudit', 'check', 'ai:check')] },
   ] },
+  { id: 'animationTab', panels: [
+    { id: 'animation', tools: [
+      live('animationTool', 'play', 'anim:showcase', 'ANIM'),
+      live('cameraPathTool', 'film', 'anim:orbit'),
+      live('sunAnimTool', 'sun', 'anim:day'),
+      live('buildSeqTool', 'copyFloor', 'anim:build'),
+      live('doorAnimTool', 'door', 'anim:doors'),
+      live('turntableTool', 'rotate', 'anim:turntable'),
+      live('exportVideoTool', 'export', 'anim:showcase'),
+    ] },
+  ] },
   { id: 'flowTab', panels: [
     { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
     { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH')] },

@@ -82,6 +82,8 @@ const P: Record<string, ReactNode> = {
   meshBox: <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z M4 7.5l8 4.5 8-4.5 M12 12v9 M4 12l8 4.5L20 12" />,
   meshPlane: <path d="M3 17L9 7h12l-6 10z M9 7l3 10 M15 7l-3 10 M6 12h12" />,
   meshCylinder: <path d="M6 5a6 2.5 0 0 1 12 0a6 2.5 0 0 1-12 0 M6 5v14a6 2.5 0 0 0 12 0V5 M6 12a6 2.5 0 0 0 12 0" />,
+  play: <path d="M7 4l13 8-13 8z" />,
+  film: <path d="M4 4h16v16H4z M4 9h16 M4 15h16 M9 4v16 M15 4v16" />,
   generic: <rect x="5" y="5" width="14" height="14" rx="2" />,
 };
 

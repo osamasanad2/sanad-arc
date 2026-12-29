@@ -132,7 +132,7 @@ const ROWS: Partial<Record<Lang, Row>> = {
   nl: {
     tabs: ['Bestand', 'Bewerken', 'Architectuur', 'Constructie', 'Civiel', 'Infrastructuur', 'Elektra', 'Mechanisch', 'Sanitair', 'Annoteren', 'Beeld', 'Venster', 'Beheren', 'AI', 'Help'],
     tools: ['Nieuw project', 'Project openen…', 'Opslaan', 'Exporteren', 'Importeren', 'Ongedaan maken', 'Opnieuw', 'Selecteren', 'Verwijderen', 'Verplaatsen', 'Kopiëren', 'Wand', 'Vloer', 'Kolom', 'Balk', 'Deur', 'Raam', 'Niveau', 'Raster', 'Uitgelijnde maat', 'Plattegrond', '3D-beeld', 'Pannen', 'Dak', 'Trap', 'Ruimte', 'Tekst', 'Label', 'Staat', 'Blad', 'Gevel', 'Doorsnede'],
-    labels: ['Projectbrowser', 'Eigenschappen', 'Beelden', 'Plattegronden', '3D-beelden', 'Staten', 'Bladen', 'Families', 'Materialen', 'Niveaus en rasters', 'Elementen', 'Zoeken…', 'Selectie', 'geen', 'Revisie', 'Zoom', 'Sluiten', 'Annuleren', 'Maken', 'Naam', 'Schaal', 'Home', 'Annotaties', 'Geen project geopend.', 'Gepland — {milestone}. Nog niet geïmplementeerd.', 'Maak of open eerst een project.'],
+    labels: ['Projectbrowser', 'Eigenschappen', 'Beelden', 'Plattegronden', '3D-beelden', 'Staten', 'Bladen', 'Componenten & typen', 'Materialen', 'Niveaus en rasters', 'Elementen', 'Zoeken…', 'Selectie', 'geen', 'Revisie', 'Zoom', 'Sluiten', 'Annuleren', 'Maken', 'Naam', 'Schaal', 'Home', 'Annotaties', 'Geen project geopend.', 'Gepland — {milestone}. Nog niet geïmplementeerd.', 'Maak of open eerst een project.'],
   },
   pl: {
     tabs: ['Plik', 'Edycja', 'Architektura', 'Konstrukcja', 'Budownictwo', 'Infrastruktura', 'Elektryka', 'Mechanika', 'Hydraulika', 'Opis', 'Widok', 'Okno', 'Zarządzaj', 'AI', 'Pomoc'],
