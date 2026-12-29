@@ -235,6 +235,7 @@ export default function View3D({
   onPlaceOpening,
   onDragOpening,
   analysisOverlay = null,
+  animFrame = null,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -269,6 +270,10 @@ export default function View3D({
   onDragOpening?: (openingId: string, offsetAlongWall: number) => void;
   /** SA-038 deformed shape + colour map (core analysis results). */
   analysisOverlay?: AnalysisOverlay | null;
+  /** SA-041 animation presentation frame (camera/sun/build/doors). */
+  animFrame?: { camera: { azimuthDeg: number; polarDeg: number; radiusScale: number } | null;
+    sun: { azimuthDeg: number; altitudeDeg: number } | null;
+    build01: number | null; doorDeg: number | null } | null;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -859,6 +864,20 @@ export default function View3D({
       });
     }
     buildModel(model, state, selectedId, meshMode, meshSelection);
+    // SA-041: tag each top-level node with its element base elevation
+    // so construction phasing can reveal level by level.
+    const elevOf = (id: string | undefined): number => {
+      const el = state.elements.find((e) => e.id === id);
+      if (!el) return 0;
+      const k = el.kind as unknown as Record<string, unknown>;
+      const lvl = (k.base_level ?? k.level) as string | undefined;
+      return state.levels.find((l) => l.id === lvl)?.elevation ?? 0;
+    };
+    for (const child of model.children) {
+      let id: string | undefined;
+      child.traverse((n) => { if (!id && n.userData.elementId) id = n.userData.elementId as string; });
+      child.userData.animElev = elevOf(id);
+    }
 
     // Refit the presentation plinth to the model bounds (+ margin)
     // and tighten the sun's shadow camera to match, so shadows stay
@@ -1120,6 +1139,82 @@ export default function View3D({
     }, 'image/png');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [renderRequest]);
+  // SA-041: apply animation frame (presentation only, no core change).
+  const animRadiusRef = useRef<number | null>(null);
+  useEffect(() => {
+    const model = modelRef.current;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!animFrame) {
+      animRadiusRef.current = null;
+      model?.traverse((n) => {
+        if (n.userData.doorPivot) (n as THREE.Group).rotation.y = 0;
+      });
+      for (const child of model?.children ?? []) child.visible = true;
+      return;
+    }
+    if (animFrame.camera && camera && controls) {
+      if (animRadiusRef.current === null)
+        animRadiusRef.current = camera.position.distanceTo(controls.target) || 15;
+      const offset = new THREE.Vector3().setFromSpherical(new THREE.Spherical(
+        animRadiusRef.current * animFrame.camera.radiusScale,
+        THREE.MathUtils.degToRad(Math.min(89, Math.max(5, animFrame.camera.polarDeg))),
+        THREE.MathUtils.degToRad(animFrame.camera.azimuthDeg)));
+      camera.position.copy(controls.target).add(offset);
+      controls.update();
+    }
+    if (animFrame.sun && sunRef.current) {
+      const az = THREE.MathUtils.degToRad(animFrame.sun.azimuthDeg - (env?.northDeg ?? 0));
+      const alt = Math.max(-0.08, THREE.MathUtils.degToRad(animFrame.sun.altitudeDeg));
+      sunRef.current.position.set(Math.sin(az) * Math.cos(alt) * 40,
+        Math.sin(alt) * 40, -Math.cos(az) * Math.cos(alt) * 40);
+      const day = animFrame.sun.altitudeDeg > 0;
+      sunRef.current.intensity = day ? 0.4 + Math.min(1.9, animFrame.sun.altitudeDeg / 30) : 0.12;
+      sunRef.current.color.set(animFrame.sun.altitudeDeg < 12 ? 0xff9a3c : 0xfff1da);
+      if (hemiRef.current) hemiRef.current.intensity = day ? 0.85 : 0.2;
+    }
+    if (model) {
+      const elevs = model.children.map((c) => (c.userData.animElev as number) ?? 0);
+      const maxElev = Math.max(0, ...elevs);
+      for (const child of model.children) {
+        child.visible = animFrame.build01 === null || animFrame.build01 >= 1
+          || ((child.userData.animElev as number) ?? 0) <= animFrame.build01 * (maxElev + 0.01);
+      }
+      model.traverse((n) => {
+        if (n.userData.doorPivot)
+          (n as THREE.Group).rotation.y =
+            -THREE.MathUtils.degToRad(animFrame.doorDeg ?? 0);
+      });
+    }
+  }, [animFrame, env?.northDeg]);
+  // SA-041: WebM export — record the live canvas while panel plays.
+  useEffect(() => {
+    const onRecord = (e: Event) => {
+      const canvas = rendererRef.current?.domElement as
+        (HTMLCanvasElement & { captureStream?: (fps: number) => MediaStream }) | undefined;
+      if (!canvas?.captureStream || typeof MediaRecorder === 'undefined') return;
+      const mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+        .find((m) => MediaRecorder.isTypeSupported(m));
+      if (!mime) return;
+      const recorder = new MediaRecorder(canvas.captureStream(30),
+        { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+      const chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data); };
+      recorder.onstop = () => {
+        const url = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${projectName || 'sanad-arc'}-animation.webm`;
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+      recorder.start(250);
+      window.setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); },
+        (e as CustomEvent<{ durationMs: number }>).detail.durationMs);
+    };
+    window.addEventListener('sanad:record-webm', onRecord);
+    return () => window.removeEventListener('sanad:record-webm', onRecord);
+  }, [projectName]);
   const homeNonceRef = useRef(0);
   useEffect(() => {
     if (!homeNonce || homeNonce === homeNonceRef.current) return;
@@ -1407,8 +1502,19 @@ function buildModel(
         const frameDepth = Math.max(leafDepth, Math.min(thickness * 0.92, 0.14));
         const frameW = 0.055;
         const cy = opening.sill + opening.oHeight / 2;
-        box(group, opening.id, opening.kind, openingSelected,
-          opening.width, opening.oHeight, leafDepth, cx, cy, 0);
+        // SA-041: door leaf hangs on a hinge pivot so animation can
+        // swing it; windows stay fixed in the frame.
+        const leafParent = new THREE.Group();
+        if (opening.kind === 'door') {
+          leafParent.position.set(opening.offset, 0, 0);
+          leafParent.userData.doorPivot = true;
+          group.add(leafParent);
+          box(leafParent, opening.id, opening.kind, openingSelected,
+            opening.width, opening.oHeight, leafDepth, opening.width / 2, cy, 0);
+        } else {
+          box(group, opening.id, opening.kind, openingSelected,
+            opening.width, opening.oHeight, leafDepth, cx, cy, 0);
+        }
         for (const sideSign of [-1, 1]) {
           box(group, opening.id, 'frame', openingSelected,
             frameW, opening.oHeight, frameDepth,
@@ -1426,9 +1532,9 @@ function buildModel(
           }
         } else {
           for (const panelY of [0.32, 0.72]) {
-            box(group, opening.id, 'doorPanel', openingSelected,
+            box(leafParent, opening.id, 'doorPanel', openingSelected,
               opening.width * 0.6, opening.oHeight * 0.3, leafDepth + 0.018,
-              cx, opening.sill + opening.oHeight * panelY, 0);
+              opening.width / 2, opening.sill + opening.oHeight * panelY, 0);
           }
           for (const sideSign of [-1, 1]) {
             const handle = new THREE.Mesh(
@@ -1436,13 +1542,13 @@ function buildModel(
               material('handle', openingSelected),
             );
             handle.position.set(
-              opening.offset + opening.width - 0.13,
+              opening.width - 0.13,
               Math.min(1.02, opening.sill + opening.oHeight * 0.48),
               sideSign * (leafDepth / 2 + 0.035),
             );
             handle.castShadow = true;
             handle.userData.elementId = opening.id;
-            group.add(handle);
+            leafParent.add(handle);
           }
         }
         cursor = opening.offset + opening.width;

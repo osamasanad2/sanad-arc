@@ -38,9 +38,10 @@ function toolState(
     (action === 'view:2d' && p.viewMode === '2d') ||
     (action === 'view:3d' && p.viewMode === '3d') ||
     (action.startsWith('toggle:') && p.visibility[action.slice(7) as Category]);
+  const tip = p.s.toolTips?.[tool.id];
   const title = disabled && !p.hasProject
     ? `${label} — ${p.s.needProject}`
-    : tool.shortcut ? `${label} (${tool.shortcut})` : label;
+    : tip ?? (tool.shortcut ? `${label} (${tool.shortcut})` : label);
   return { disabled, active, title };
 }
 

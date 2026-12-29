@@ -22,6 +22,8 @@ import ClashPanel from './shell/ClashPanel';
 import MaterialsPanel from './shell/MaterialsPanel';
 import AnalysisPanel from './shell/AnalysisPanel';
 import SheetsPanel from './shell/SheetsPanel';
+import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
+import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
@@ -273,6 +275,8 @@ export default function App(): JSX.Element {
   const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [materialsOpen, setMaterialsOpen] = useState(false);
+  const [animPreset, setAnimPreset] = useState<AnimPreset | null>(null);
+  const [animFrame, setAnimFrame] = useState<AnimSunFrame | null>(null);
   // SA-037 flagship panels: Sanad Flow / clash / sheets.
   const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | null>(null);
   const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
@@ -942,6 +946,11 @@ export default function App(): JSX.Element {
       return;
     }
     if (action.startsWith('env:')) { setEnvOpen(true); return; }
+    if (action.startsWith('anim:')) {
+      if (state?.initialized) { open3d(); setAnimPreset(action.slice(5) as AnimPreset); }
+      else setHint(s.needProject);
+      return;
+    }
     if (action === 'materials:open') { if (state?.initialized) setMaterialsOpen(true); else setHint(s.needProject); return; }
     if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open') {
       if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : 'analysis');
@@ -1065,6 +1074,7 @@ export default function App(): JSX.Element {
       case 'CLASH': dispatchAction('clash:open'); break;
       case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
       case 'ANL': case 'ANALYSIS': dispatchAction('analysis:open'); break;
+      case 'ANIM': case 'ANIMATION': dispatchAction('anim:showcase'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
       case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
       case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
@@ -2181,7 +2191,7 @@ export default function App(): JSX.Element {
           <Icon name="search" size={15} /> {s.searchCommands}
         </button>
         <button type="button" disabled={!hasProject} aria-pressed={historyOpen}
-          title={s.tools.designHistory} aria-label={s.tools.designHistory}
+          title={s.designHistoryTip} aria-label={s.tools.designHistory}
           onClick={() => setHistoryOpen(true)}
           className="sa-accent-gradient sa-history-glow ms-2 flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-bold disabled:cursor-not-allowed disabled:opacity-40">
           <Icon name="history" size={16} />
@@ -2544,7 +2554,7 @@ export default function App(): JSX.Element {
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings} env={env}
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
-                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay}
+                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay} animFrame={animFrame}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
                   onMeshDrag={(id, delta) => {
                     if (meshSelection && meshSelection.elementId === id) {
@@ -3137,7 +3147,7 @@ export default function App(): JSX.Element {
           glowing entry engineers cannot miss; click opens panel. */}
       {hasProject && response?.sevc && (
         <button type="button" onClick={() => setHistoryOpen(true)}
-          title={s.tools.designHistory} aria-label={s.tools.designHistory}
+          title={s.designHistoryTip} aria-label={s.tools.designHistory}
           className="flex shrink-0 items-center gap-2 overflow-x-auto border-t px-3 py-1 text-start text-xs"
           style={{ background: 'var(--sa-surface-2)', color: 'var(--sa-text-2)',
             borderColor: 'var(--sa-border)' }}>
@@ -3298,6 +3308,11 @@ export default function App(): JSX.Element {
         <DesignHistoryPanel response={response} lang={lang} author={author}
           onAuthor={(a) => { setAuthor(a); window.localStorage.setItem(AUTHOR_KEY, a); }}
           dispatch={dispatch} onClose={() => setHistoryOpen(false)} />
+      )}
+      {animPreset && (
+        <AnimationPanel key={animPreset} lang={lang} env={env} dispatch={dispatch}
+          cameraAngles={cubeOrientation} preset={animPreset}
+          onFrame={setAnimFrame} onClose={() => setAnimPreset(null)} />
       )}
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}
