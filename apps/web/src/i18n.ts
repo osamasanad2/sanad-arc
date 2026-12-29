@@ -64,8 +64,8 @@ export const STRINGS = {
       window: { label: 'Window', hint: 'Click a wall to place a hosted window' },
       column: { label: 'Column', hint: 'Click the column position' },
       floor: {
-        label: 'Floor',
-        hint: 'Click polygon points; click first point or Enter to close; Esc cancels',
+        label: 'Floor Slab',
+        hint: 'Building floor slab (Architecture). For site ground/terrain use Environment → Add Ground / Terrain. Click polygon points; click first point or Enter to close',
       },
       beam: { label: 'Beam', hint: 'Click start then end; Shift for ortho' },
       pan: { label: 'Pan', hint: 'Drag to pan; mouse wheel zooms' },
@@ -89,7 +89,7 @@ export const STRINGS = {
     kinds: {
       generic: 'Generic element',
       wall: 'Wall',
-      floor: 'Floor',
+      floor: 'Floor Slab',
       column: 'Column',
       beam: 'Beam',
       door: 'Door',
@@ -178,8 +178,8 @@ export const STRINGS = {
       window: { label: 'نافذة', hint: 'انقر على جدار لوضع نافذة مستضافة' },
       column: { label: 'عمود', hint: 'انقر موضع العمود' },
       floor: {
-        label: 'بلاطة',
-        hint: 'انقر نقاط المضلع؛ انقر النقطة الأولى أو Enter للإغلاق؛ Esc للإلغاء',
+        label: 'بلاطة أرضية',
+        hint: 'بلاطة أرضية المبنى (Architecture). لأرض الموقع والتضاريس: Environment ← إضافة أرض / تضاريس. انقر نقاط المضلع ثم النقطة الأولى أو Enter للإغلاق',
       },
       beam: { label: 'كمرة', hint: 'انقر البداية ثم النهاية؛ Shift للتعامد' },
       pan: { label: 'تحريك', hint: 'اسحب لتحريك العرض؛ عجلة الفأرة للتكبير' },

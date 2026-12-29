@@ -2180,6 +2180,19 @@ export default function App(): JSX.Element {
           className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
           <Icon name="search" size={15} /> {s.searchCommands}
         </button>
+        <button type="button" disabled={!hasProject} aria-pressed={historyOpen}
+          title={s.tools.designHistory} aria-label={s.tools.designHistory}
+          onClick={() => setHistoryOpen(true)}
+          className="sa-accent-gradient sa-history-glow ms-2 flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[13px] font-bold disabled:cursor-not-allowed disabled:opacity-40">
+          <Icon name="history" size={16} />
+          <span className="max-[1100px]:hidden">{s.tools.designHistory}</span>
+          {response?.sevc && (
+            <span className="rounded-full bg-black/20 px-1.5 font-mono text-[11px]" dir="ltr">
+              {response.sevc.commits.length}
+              {response.sevc.pending_commands > 0 ? ` +${response.sevc.pending_commands}` : ''}
+            </span>
+          )}
+        </button>
         <span className={`ms-auto text-xs font-medium max-[1100px]:hidden ${savedLocally ? 'text-emerald-300' : 'text-amber-300'}`}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
         </span>
@@ -3119,6 +3132,48 @@ export default function App(): JSX.Element {
           scaleLabel={scalePreset.label} />
         </div>
       </div>
+
+      {/* SA-040 Design History timeline strip: always visible,
+          glowing entry engineers cannot miss; click opens panel. */}
+      {hasProject && response?.sevc && (
+        <button type="button" onClick={() => setHistoryOpen(true)}
+          title={s.tools.designHistory} aria-label={s.tools.designHistory}
+          className="flex shrink-0 items-center gap-2 overflow-x-auto border-t px-3 py-1 text-start text-xs"
+          style={{ background: 'var(--sa-surface-2)', color: 'var(--sa-text-2)',
+            borderColor: 'var(--sa-border)' }}>
+          <span className="sa-accent-bg flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-bold">
+            <Icon name="history" size={13} />{s.tools.designHistory}
+          </span>
+          <span className="shrink-0 font-mono font-semibold" dir="ltr">
+            {response.sevc.current_branch}
+          </span>
+          <span className="relative flex min-w-0 items-center" dir="ltr">
+            <span aria-hidden="true" className="absolute start-0 end-0 top-1/2 h-0.5 -translate-y-1/2 rounded"
+              style={{ background: 'linear-gradient(90deg, var(--sa-accent-soft), var(--sa-accent))' }} />
+            {response.sevc.commits.slice(0, 12).reverse().map((c) => (
+              <span key={c.id} title={`${c.message} — ${c.author}`}
+                className="relative z-10 mx-2 flex shrink-0 items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-full border-2"
+                  style={{ borderColor: 'var(--sa-accent)',
+                    background: c.id === response.sevc!.head ? 'var(--sa-accent)' : 'var(--sa-surface)',
+                    boxShadow: c.id === response.sevc!.head ? '0 0 8px var(--sa-ring)' : undefined }} />
+                <span className="max-w-28 truncate max-[1100px]:hidden">{c.message}</span>
+              </span>
+            ))}
+            {response.sevc.commits.length === 0 && (
+              <span className="relative z-10 shrink-0 px-2">
+                {rtl ? 'احفظ أول نسخة من تصميمك' : 'Save your first design version'}
+              </span>
+            )}
+          </span>
+          {response.sevc.pending_commands > 0 && (
+            <span className="ms-auto shrink-0 rounded-full px-2 py-0.5 font-semibold"
+              style={{ background: 'var(--sa-warning-soft)', color: 'var(--sa-text)' }}>
+              +{response.sevc.pending_commands} {rtl ? 'غير محفوظ' : 'unsaved'}
+            </span>
+          )}
+        </button>
+      )}
 
       {/* Status bar */}
       <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">

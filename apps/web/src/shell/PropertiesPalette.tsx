@@ -30,7 +30,9 @@ interface Props {
 
 const frame: React.CSSProperties = {
   background: 'linear-gradient(160deg, var(--sa-surface) 0%, var(--sa-surface-2) 100%)',
+  border: '1px solid var(--sa-border)',
   borderInlineStart: '3px solid var(--sa-accent)',
+  borderRadius: 20,
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,.35), var(--sa-shadow-lg)',
 };
 const card: React.CSSProperties = {
@@ -40,13 +42,13 @@ const card: React.CSSProperties = {
   boxShadow: 'var(--sa-shadow-md)',
 };
 const inputCls =
-  'w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[13px] font-medium shadow-inner focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-200';
+  'w-full min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-[13px] font-medium shadow-inner focus:outline-none focus:ring-2';
 
 function Group({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
   return (
     <section className="mx-3 mt-3 px-3.5 py-3" style={card}>
       <h3 className="mb-2 flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-slate-400">
-        <span className="inline-block h-3.5 w-1 rounded bg-sky-500" />{title}
+        <span className="inline-block h-3.5 w-1 rounded" style={{ background: 'var(--sa-accent)' }} />{title}
       </h3>
       {children}
     </section>
@@ -167,17 +169,17 @@ export default function PropertiesPalette(p: Props): JSX.Element {
   }
 
   return (
-    <aside className="flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
-      <div className="sticky top-0 z-10 px-4 pb-3 pt-3.5 text-white shadow-md"
-        style={{ background: 'linear-gradient(120deg,#0369a1,#0284c7 55%,#0ea5e9)' }}>
-        <div className="text-[11px] font-bold uppercase tracking-[0.2em] text-sky-200">
+    <aside className="m-2 flex w-80 shrink-0 flex-col overflow-y-auto pb-3 max-[1100px]:w-72" style={frame}>
+      <div className="sa-accent-gradient sticky top-0 z-10 px-4 pb-3 pt-3.5 shadow-md"
+        style={{ borderStartStartRadius: 17, borderStartEndRadius: 17 }}>
+        <div className="text-[11px] font-bold uppercase tracking-[0.2em] opacity-80">
           {s.properties}
         </div>
         <div className="mt-0.5 truncate text-[17px] font-bold leading-tight">
           {selected ? selected.name : (state?.name ?? s.noProject)}
         </div>
         {selected && (
-          <span className="mt-1.5 inline-block rounded-full bg-white/20 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide">
+          <span className="mt-1.5 inline-block rounded-full bg-black/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide">
             {t.kinds?.[selected.kind.kind] ?? selected.kind.kind}
             {type ? ` · ${type.name}` : ''}
           </span>
@@ -201,7 +203,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
             }}>
               <input key={`project-${p.response?.revision}`} name="project-rename"
                 aria-label={t.projectName} defaultValue={state.name} className={inputCls} />
-              <button type="submit" className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-[13px] font-semibold text-white shadow hover:bg-sky-700">
+              <button type="submit" className="sa-accent-bg shrink-0 rounded-lg px-3 py-1.5 text-[13px] font-semibold shadow">
                 {t.rename}
               </button>
             </form>
@@ -219,7 +221,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                       p.onChangeType(selected.id, e.target.value);
                     }
                   }}
-                  className="w-full rounded-xl border-2 border-sky-300 bg-sky-50 px-3 py-2.5 text-[14px] font-bold text-slate-800 shadow-sm focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60">
+                  className="w-full rounded-xl border-2 px-3 py-2.5 text-[14px] font-bold shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-60" style={{ borderColor: 'var(--sa-accent)', background: 'var(--sa-accent-soft)', color: 'var(--sa-text)' }}>
                   {familyTypes.map((ty) => (
                     <option key={ty.id} value={ty.id}>{ty.name}</option>
                   ))}
@@ -244,7 +246,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                 }}>
                   <input key={`${selected.id}-${p.response?.revision}`} name="element-rename"
                     aria-label={t.elementName} defaultValue={selected.name} className={inputCls} />
-                  <button type="submit" className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-[13px] font-semibold text-white shadow hover:bg-sky-700">
+                  <button type="submit" className="sa-accent-bg shrink-0 rounded-lg px-3 py-1.5 text-[13px] font-semibold shadow">
                     {t.rename}
                   </button>
                 </form>
