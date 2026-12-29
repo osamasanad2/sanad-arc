@@ -1,79 +1,172 @@
 # Sanad Arc Architecture
 
-This document separates approved direction from proposed design and implementation. The Rust engineering core prototype (`crates/sanad-core`) exists: a unified project model with stable UUID identities, documented SI-unit conventions, and a typed Command Bus with validation-before-mutation. The live manual web slice (`apps/web`, SA-013) runs the Rust core in the browser via WebAssembly (`crates/sanad-wasm`, contract v1, ADR-0006) and is published via GitHub Pages, in-memory only. The target product is a Revit-class, AI-supported BIM program; the BIM model/editor, production engineering calculations, and the remaining application components remain unimplemented.
+This document separates approved direction, proposed design and implemented
+reality. **Target:** one global, AI-supported BIM program competing with
+Revit-class tools, integrating all disciplines (Architecture, Structure,
+Civil, Infrastructure, Electrical, Mechanical, Plumbing) in one application
+on **one project model** — the answer to Autodesk-style fragmentation — with
+SEVC engineering version control and an AI bar as defining differences.
+**Implemented today (2026-12-29):** Rust BIM core + Command Bus, live web
+editor (2D plan, Three.js 3D, ribbon shell) on the WASM core, associative
+dimensions, IFC4 export; wall joins/rooms, themes, units and render settings
+implemented on the SA-023 branch (140 tests) awaiting merge/live
+verification. No engineering calculation, backend, collaboration, AI
+workflow, SEVC or desktop packaging is implemented yet.
 
 ## System boundaries
 
 ```text
 Human web/desktop UI ─┐
-                     ├─ typed validated Command Bus ─ Sanad Core project model
-AI proposal service ──┘                                ├─ deterministic calculations
-                                                       └─ explicit specialist adapters
-Rust backend/services ─ project persistence and collaboration (planned)
+Command bar ──────────┤
+AI bar (M6, planned) ─┴─ typed validated Command Bus ─ Sanad Core model
+                                                          ├─ quantities/rooms
+                                                          ├─ deterministic calcs (M3, gated)
+                                                          └─ explicit specialist adapters
+Rust backend (M5, planned) ─ persistence, auth, collaboration, SEVC (M7)
 ```
 
-The diagram is a conceptual target, not an existing runtime topology.
+One command path serves every caller. The UI renders core state and never
+measures, calculates or mutates on its own; the future backend re-validates
+every command authoritatively (ADR-0006).
 
 ## Monorepo responsibilities
 
-- `crates/sanad-core/` — project model, command validation/application, undo/redo history, deterministic SI units, calculation provenance registry with `NotImplemented` gate; BIM model v1 (SA-015) and deterministic calculations not yet implemented.
-- `crates/sanad-wasm/` — WASM wrapper exposing the versioned JSON command contract v1 to the web UI (ADR-0006).
-- `crates/sanad-server/` — planned backend services, authorization, tenant isolation, persistence, and collaboration.
-- `apps/web/` — live Arabic RTL manual UI (SA-013) on the Rust WASM core; 2D plan editor and Three.js 3D view planned, not implemented.
-- `apps/desktop/` — planned Tauri 2 packaging of the web experience.
-- `apps/ai-service/` — planned Python/FastAPI orchestration and provider adapters.
-- `docs/` — ADRs, engineering references, API guidance, and task records.
+- `crates/sanad-core/` — BIM model (levels, grids, materials, types,
+  parameters, walls/floors/columns/beams, hosted openings, rooms/separators,
+  annotations), Command Bus with candidate-clone validation, undo/redo
+  history + `dry_run`, deterministic quantities, wall joins and room
+  boundary derivation, calculation provenance registry with `NotImplemented`
+  gate. No wasm bindings, no IFC, no calculation implemented yet.
+- `crates/sanad-wasm/` — WASM wrapper exposing versioned JSON contract v1
+  (ADR-0006, Accepted): statuses ok/invalid/malformed/unsupported_version/
+  not_implemented, revision token, state always from core, additive within
+  v1. Interim base64 packaging until CI builds the package (SA-008 blocked
+  on workflows permission).
+- `crates/sanad-ifc/` — own IFC4 Reference View STEP writer (export subset:
+  spatial structure, elements, openings voids/fills, types, materials, base
+  quantities, parameter sets, rooms as `IfcSpace`, deterministic GlobalIds
+  from model UUIDs). Structural tests only; external validation owed.
+- `crates/sanad-server/` — planned backend: persistence, authorization,
+  tenant/project isolation, collaboration, SEVC storage.
+- `apps/web/` — React + TypeScript + Vite + Tailwind (no Next.js): ribbon
+  shell with every discipline tab (planned tools disabled with milestone —
+  no fake buttons), Project Browser, Properties, options/status bars, 2D SVG
+  plan editor, Three.js 3D with ViewCube/render settings, floating command
+  bar, themes, units display conversion, 20 locales (English base; Arabic
+  full RTL), per-browser localStorage save, `.sanad.json` and `.ifc` export.
+  Responsive: side panels become drawers on narrow screens so the canvas is
+  never squeezed out.
+- `apps/desktop/` — planned Tauri 2 packaging of the same web app/core.
+- `apps/ai-service/` — planned Python/FastAPI orchestration behind a
+  provider-independent adapter (Gemini or open-source model, after
+  verification).
+- `docs/` — ADRs, brand, engineering jurisdiction dossiers, task records.
 
-The marketing website is separate and deferred. The main engineering app uses Vite, not Next.js.
+## Unified model and Command Bus
 
-## Unified project model and Command Bus
+**Approved direction:** one parametric model shared by all disciplines;
+human UI, command bar and future AI proposals dispatch the same typed
+commands, validated by Rust before mutation. Stable UUIDs (caller-generated),
+SI units internally (display units are a UI conversion only), instance
+parameters override type parameters, hosted openings and dimension
+references refuse silent dangling deletes, deserialization re-runs full
+validation. Derived geometry (wall footprints, room boundaries, dimension
+values) is computed by the core on read and never stored as a second truth;
+centrelines are never mutated by joins.
 
-**Approved direction:** human UI actions and AI agent calls use the same typed command system, validated by Rust. The model is the shared project state across disciplines. Engineering elements use stable UUIDs and explicit, consistent internal SI units.
+**Competitor-inspired, clean-room:** interaction ideas are adapted from
+Revit (parametric types, browser/properties, ViewCube), AutoCAD (command
+bar, snaps, units), Rhino (precision geometry culture), Blender (viewport,
+themes, render), 3ds Max (parametric modifier thinking) and Git (SEVC) —
+with our own icons, colours, code and trade dress throughout.
 
-**Implementation status:** the project model, stable UUIDs, SI units, typed Command Bus with validation-before-mutation, and undo/redo history are implemented in `crates/sanad-core`; the calculation registry stamps jurisdiction/edition and returns `NotImplemented` for unimplemented calculations. Deterministic calculations remain gated per M3.
+## Geometry strategy (ADR-0007)
 
-**Contract:** the versioned JSON command contract v1 (ADR-0006, Accepted) is implemented in `crates/sanad-wasm` and used by the live UI; the same contract serves the future backend, which will re-validate authoritatively.
+Phase 1 (implemented): own parametric prism kernel — extruded profiles,
+openings by host decomposition, analytic quantities; BIM geometry is
+overwhelmingly prismatic and maps to IFC `IfcExtrudedAreaSolid`.
+Phase 2 (implemented SA-023): `i_overlay` (MIT/Apache-2.0) 2D polygon
+booleans behind `geometry2d.rs` for wall joins and room boundaries; the
+client renders core polygons only. Manifold, if ever used, is derived-mesh
+only (clash/cuts), never source of truth.
+Phase 3 (candidate): OCCT behind a `GeometryBackend` adapter, lazy/server
+only, if freeform/NURBS/STEP need is proven. truck, Fornjot and CGAL were
+evaluated and rejected (coincident-face failures, shutdown, GPL/cost).
 
-## Calculation boundary and adapters
+## Calculation boundary
 
-LLMs never perform authoritative engineering calculations. Sanad Core owns deterministic Rust calculations implemented by the project. Verified specialist external solvers may be integrated through explicit adapters; integration does not transfer authority to an LLM. Calculation results retain provenance, engine/version, inputs, units, and validation status, with formula and code reference where applicable. When a calculation API exists, unsupported calculations or clauses must return `NotImplemented`; no calculation API exists yet.
+LLMs never perform authoritative engineering calculations (**zero LLM
+math**). Sanad Core owns deterministic Rust calculations it implements;
+verified specialist solvers integrate only through explicit adapters that
+define units, I/O mapping, versioning, provenance, failure behaviour and
+validation. Results retain jurisdiction, document, edition, inputs, units,
+source, engine/version, validation status, and formula/substituted
+values/clause where applicable. Unimplemented or unverified calculations
+return `NotImplemented`; equations and clauses are never invented. M3 slices
+(Egyptian, American, Saudi, British, international) each pass a source
+dossier gate — lawful source, verified edition, reference cases, named
+reviewing engineer — before any implementation. Edition is pinned per
+project and never silently recomputed under a newer code.
 
-External CAD, geometry, and simulation engines are candidates for evaluation, not approved dependencies. Adapters must define units, input/output mapping, versioning, provenance, failure behavior, and validation.
+## AI bar and service (M6, planned)
 
-## AI service
+The shell's AI tab/bar will accept natural-language requests. The
+Python/FastAPI service orchestrates a verified provider (candidates: Gemini,
+free/open-source models) behind a provider-independent adapter; the model
+proposes typed commands, the core dry-runs them against a copy, the engineer
+sees diff/quantity impact and approves or rejects. AI never writes the model
+directly, never does math, and is never presented as engineering approval.
+The existing command bar is the typed-command entry point today and rejects
+unknown input honestly — no fake AI. Provider name/API/license/cost/data
+terms must be verified before adoption; no model (including any NVIDIA
+candidate) is adopted on name alone.
 
-**Status:** Planned; not implemented. The Python/FastAPI service will orchestrate model interactions behind a provider-independent adapter. It will propose typed commands; Rust will validate them. Human approval gates consequential changes. The initially proposed NVIDIA model must be verified for exact name, availability, API, licensing, and integration requirements before implementation.
+## SEVC — Sanad Engineering Version Control (M7)
 
-## Persistence, security, and collaboration
+User-facing **Sanad Design History**: Git-like versioning designed for
+engineering projects. Approved concept: central project source of truth;
+a version per meaningful edit with **authorship preserved** so each
+engineer's contribution and rights stay attributable; discipline/option
+branches; checkpoints; **semantic diffs** over elements, parameters and
+quantities; reviewed merges with explainable, human-resolved conflicts;
+dependency analysis; restore of any previous version. Storage, merge
+algorithms and conflict policy require ADRs before implementation. SEVC
+versions projects inside Sanad Arc; Git/GitHub version this source code.
 
-PostgreSQL is the planned persistence direction; PostGIS is a candidate for spatial data. Schema and deployment choices remain open. Every future backend operation must enforce organization, tenant, project, and authorization boundaries. WebSocket collaboration is a future capability, not implemented functionality.
+## Persistence, security, collaboration (M5, planned)
 
-## Sanad Engineering Version Control
+PostgreSQL direction (PostGIS candidate); schema/deployment open; hosting
+cost is an owner decision (Docker expected, Kubernetes only if justified).
+Every backend operation enforces organization/tenant/project authorization;
+the server re-validates commands; WASM remains local preview/offline
+drafting. Real-time multi-engineer collaboration builds on this plus SEVC.
+Today's save is per-browser localStorage only and is labelled as such.
 
-SEVC (user-facing **Sanad Design History**) has an approved hybrid concept: central project source of truth, discipline workspaces, design branches, history/checkpoints, semantic diffs, merge requests, dependency analysis, conflict review, and restoration.
+## Desktop and 3D
 
-Exact storage, semantic merge algorithms, conflict policy, and data structures require detailed design. SEVC manages engineering projects inside Sanad Arc; Git/GitHub manage Sanad Arc source code. SEVC is not implemented.
-
-## Desktop, 3D, and WASM
-
-Tauri 2 desktop packaging, Three.js visualization, and a future Rust WebAssembly target are planned directions. They must preserve the same project and command boundaries. No Tauri packaging or Three.js rendering capability is implemented.
-
-## BIM model and geometry
-
-**Target:** a Revit-class parametric BIM model — levels, grids, walls, floors, columns, beams, hosted openings, types, and parameters — owned by `sanad-core`, edited only through the Command Bus, with deterministic quantity take-off. SA-015 delivers model v1; the 2D plan editor and Three.js 3D view render core state and never bypass command validation.
-
-**Geometry strategy (ADR-0007, Proposed):** an own parametric prism kernel in Rust (extruded profiles, openings by decomposition) for the building-element subset; `i_overlay` polygon booleans in phase 2; an OCCT adapter only if a concrete need triggers it. No general B-rep kernel is adopted up front.
+Web-first: the browser editor on the Rust/WASM core is the primary product.
+Tauri 2 (M8) wraps the same app/core for offline/local-file/native use —
+the product is never built twice; signed distribution needs owner
+accounts/certificates. Three.js renders core state only (prisms, opening
+decomposition, room volumes); render settings/PNG export are real-time
+capture, honestly labelled — path tracing is a later, separate capability.
 
 ## Interoperability
 
-IFC is the first exchange format (ADR-0007, Proposed): own IFC4 Reference View STEP export subset in a future `crates/sanad-ifc`, then web-ifc (MPL-2.0) import mapping preserving GlobalIds with an unmapped-entity report; IfcOpenShell only server-side and LGPL-isolated if needed. No interoperability implementation is currently available.
+IFC-first (ADR-0007): IFC4 Reference View **export implemented** in
+`crates/sanad-ifc` (see above; external validation owed). **Import planned:**
+web-ifc (MPL-2.0) in the browser mapping a supported subset through the
+Command Bus, preserving GlobalIds, with an explicit unmapped-entity report —
+never silently dropping data. IfcOpenShell only server-side and
+LGPL-isolated if needed. Later: IFC4.3 infrastructure, BCF/IDS.
 
 ## Decision and implementation labels
 
-- **Accepted:** owner-approved direction recorded in an Accepted ADR.
-- **Proposed:** requires review/approval.
-- **Candidate:** unverified external technology.
-- **Planned:** future capability with no implementation claim.
-- **Implemented/verified:** used only when source and validation evidence exist.
+- **Accepted:** owner-approved direction in an Accepted ADR.
+- **Proposed:** requires review/approval (e.g. ADR-0007 geometry/IFC).
+- **Candidate:** unverified external technology/provider.
+- **Planned:** future capability, no implementation claim.
+- **Implemented/tested/published:** used separately, only with source, test
+  and deployment evidence respectively.
 
 See [ADR governance](docs/adr/README.md) and the [roadmap](ROADMAP.md).

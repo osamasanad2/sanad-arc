@@ -4,7 +4,7 @@ This file is the authoritative project instruction source for Muse (chief projec
 
 ## Mission
 
-Sanad Arc is a long-term, unified, AI-native engineering platform for architecture, civil and structural engineering, electrical engineering, mechanical engineering and MEP, infrastructure, and the built environment. The aim is one connected engineering environment rather than disconnected discipline applications.
+Sanad Arc is a global, AI-supported BIM program competing with Revit-class tools. Its defining difference is **one program integrating all disciplines** — Architecture, Structure, Civil, Infrastructure, Electrical, Mechanical, Plumbing — **on one project model**, so all engineers collaborate on the same model, solving Autodesk-style fragmentation across separate programs and files. Its second defining difference is **SEVC** (Sanad Design History): Git-like versioning for engineering projects, preserving each engineer's authorship and rights, with restore of any previous version. An AI bar (provider verified before adoption — Gemini or a free/open-source model) will propose commands through the Command Bus. Adapt interaction *ideas* from category leaders (Revit, AutoCAD, Rhino, Blender, 3ds Max, Git) clean-room style; never copy their assets, code, icons, or trade dress.
 
 ## Core principles
 
@@ -18,19 +18,22 @@ Sanad Arc is a long-term, unified, AI-native engineering platform for architectu
 8. **Human approval:** consequential engineering changes require appropriate human review.
 9. **Security:** enforce organization, tenant, project, and authorization boundaries.
 10. **Continuity:** preserve shared state and make work resumable across agents.
+11. **One model:** every discipline works on the same project model; never fork discipline state into separate files/models.
+12. **Authorship:** design history (SEVC direction) attributes every edit to its engineer; never design workflows that erase contribution or rights.
+13. **No fake UI:** planned tools render disabled with their milestone; never ship enabled buttons, AI claims, or render/calculation claims without a real core path behind them.
+14. **Honest status:** distinguish designed / prototype / implemented / tested / published; cite actual SHAs and test results; never call a step Revit-like or product-ready on agent judgement alone — the owner browsing the live product is the test.
 
 ## Technology direction
 
-- Rust engineering core; Rust backend services where appropriate.
-- React, TypeScript, Vite, and Tailwind CSS for the web application. Do not introduce Next.js into the main engineering application.
-- Tauri 2 for desktop packaging.
-- Python and FastAPI for AI orchestration behind a provider-independent adapter.
-- PostgreSQL is the planned persistence direction. PostGIS is a spatial-data candidate.
-- Three.js is the planned 3D visualization direction.
-- Rust WebAssembly is a future deployment target.
+- Rust engineering core (`crates/sanad-core`, no wasm bindings in core), `crates/sanad-wasm` contract v1 wrapper, `crates/sanad-ifc` IFC4 export writer; Rust backend services where appropriate (planned, M5).
+- React, TypeScript, Vite, and Tailwind CSS for the web application (live). Do not introduce Next.js into the main engineering application. English is the base/default product language; Arabic is a supported full-RTL locale among 20 offered languages.
+- Web-first: the browser editor on the Rust/WASM core is primary. Tauri 2 desktop (M8) wraps the same app/core; never build the product twice.
+- Python and FastAPI for AI orchestration behind a provider-independent adapter. Verify any provider/model (Gemini, open-source, NVIDIA, or other) for exact name, API, availability, license, cost, and data terms before implementation.
+- PostgreSQL is the planned persistence direction. PostGIS is a spatial-data candidate. Docker expected at M5; Kubernetes only if scale/HA justifies it.
+- Three.js 3D is implemented (core-state rendering, real-time render settings/PNG; path tracing planned and labelled as such).
+- Geometry per ADR-0007: own parametric prism kernel + `i_overlay` 2D booleans (implemented); OCCT only behind an adapter for proven freeform need.
 - The marketing website is separate and deferred.
 - External CAD, geometry, and simulation systems stay behind explicit adapters. Do not call untested candidates approved.
-- Verify the exact proposed NVIDIA model name, availability, API, licensing, and integration requirements before implementation.
 
 ## Engineering safety
 
@@ -46,7 +49,7 @@ Sanad Arc is a long-term, unified, AI-native engineering platform for architectu
 
 Use ADR statuses `Proposed`, `Accepted`, `Rejected`, `Deprecated`, and `Superseded`. Separate owner-approved strategic direction from proposed designs, future implementation choices, and unverified libraries. See [ADR governance](docs/adr/README.md).
 
-SEVC means **Sanad Engineering Version Control**; its user-facing name is **Sanad Design History**. Its hybrid workflow is conceptually approved. Do not claim it is implemented; storage and merge details remain open design work. Git/GitHub manage source code, while SEVC is intended for engineering projects.
+SEVC means **Sanad Engineering Version Control**; its user-facing name is **Sanad Design History**. Concept approved: Git-like versioning for architectural/engineering projects — a version per meaningful edit, authorship preserved per engineer, branches, checkpoints, semantic engineering diffs, reviewed merges, restore of any previous version. Do not claim it is implemented (M7); storage and merge details remain open design work requiring ADRs. Git/GitHub manage source code, while SEVC versions engineering projects inside the product.
 
 ## Multi-agent workflow
 
@@ -63,4 +66,4 @@ The owner has delegated day-to-day execution to the chief project coordinator: t
 
 ## Current status
 
-M0 and M1 are complete (Rust core prototype tested; static web shell preview published via GitHub Pages, not connected to the core). No production engineering functionality is implemented. See [HANDOFF.md](HANDOFF.md) for current task and blockers.
+M0, M1, and M2 are complete. M3 (multi-jurisdiction calculations) framework is in place with no calculation implemented (`NotImplemented` gate). M4 BIM editor is in progress and live: BIM model, 2D plan editor, Three.js 3D, full discipline ribbon shell, drag editing, associative dimensions, command bar, 20 languages, and IFC4 export are merged/published through SA-022; wall joins, rooms, themes, units, render settings (SA-023) and the logo (SA-024) are implemented/tested on branch (140 Rust tests) awaiting merge and live verification. Backend/collaboration (M5), AI bar (M6), SEVC (M7), and desktop (M8) are planned, not implemented. PR CI (SA-008) is blocked on the owner granting GitHub workflows permission. See [HANDOFF.md](HANDOFF.md) for current tasks and blockers, and [ROADMAP.md](ROADMAP.md) for milestone detail.
