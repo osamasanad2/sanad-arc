@@ -1,0 +1,281 @@
+// SA-028 AI bar/panel: Ask / Propose / Check. Proposals are strict-
+// schema JSON, previewed by core dry_run (diff + core quantities),
+// and only executed after explicit human Accept; acceptance is
+// committed to Design History as AI-proposed / approved-by. With no
+// provider configured this is an honest setup state — no fake answers.
+import { useState } from 'react';
+import {
+  AI_PROVIDERS, loadAiConfig, localCheck, parseProposal, runAi, saveAiConfig,
+  type AiConfig, type AiMode, type AiProposal, type AiProviderId,
+} from '../ai';
+import type { CoreResponse } from '../model';
+
+const STR = {
+  en: {
+    title: 'AI Assistant', ask: 'Ask', propose: 'Propose', check: 'Check',
+    askPh: 'Ask about this model…', proposePh: 'Describe a change, e.g. add a 5 m wall…',
+    checkPh: 'Audit focus (optional)…', send: 'Send', settings: 'Provider settings',
+    none: 'No provider (setup required)', mock: 'Mock — offline demo, not AI',
+    gemini: 'Gemini — your own API key (BYOK)', ollama: 'Ollama / Qwen — local endpoint',
+    keyPh: 'Gemini API key (stored only in this browser)',
+    privacy: 'Privacy: your key stays in this browser and is sent only to Google. ' +
+      'On Gemini free tier, Google may use submitted data to improve its products — ' +
+      'do not send client projects on free tier. Local Ollama/Qwen keeps data on your machine.',
+    setup: 'No AI provider is configured, so nothing can answer yet. Choose a provider ' +
+      'above: Mock exercises the flow offline, Gemini needs your own key, Ollama/Qwen runs locally.',
+    preview: 'Core preview (nothing applied yet)', accept: 'Accept & apply', reject: 'Reject',
+    valid: 'All commands valid in core', invalid: 'Some commands rejected by core — cannot accept',
+    quantities: 'Quantity totals (core-computed)', before: 'before', after: 'after',
+    localAudit: 'Local audit (deterministic, no AI)', applied: 'Applied and saved to Design History.',
+    pendingNote: 'Accepting also commits earlier uncommitted commands in the same version.',
+    disclaimer: 'AI proposals are never engineering approval. Calculations come from the core or return NotImplemented.',
+    close: 'Close', working: 'Working…', added: 'added', removed: 'removed', modified: 'modified',
+  },
+  ar: {
+    title: 'مساعد AI', ask: 'اسأل', propose: 'اقترح', check: 'افحص',
+    askPh: 'اسأل عن هذا النموذج…', proposePh: 'صِف تغييرًا، مثال: أضف جدارًا 5م…',
+    checkPh: 'تركيز الفحص (اختياري)…', send: 'إرسال', settings: 'إعدادات المزود',
+    none: 'لا مزود (يلزم الإعداد)', mock: 'Mock — عرض تجريبي دون اتصال، ليس AI',
+    gemini: 'Gemini — مفتاحك الخاص (BYOK)', ollama: 'Ollama / Qwen — محلي',
+    keyPh: 'مفتاح Gemini (يُحفظ في هذا المتصفح فقط)',
+    privacy: 'الخصوصية: مفتاحك يبقى في هذا المتصفح ويُرسل إلى Google فقط. ' +
+      'في طبقة Gemini المجانية قد تستخدم Google البيانات لتحسين منتجاتها — لا ترسل مشاريع عملاء بها. ' +
+      'Ollama/Qwen المحلي يبقي البيانات على جهازك.',
+    setup: 'لا يوجد مزود AI مُعدّ، فلا شيء يجيب بعد. اختر مزودًا أعلاه: Mock للتجربة دون اتصال، ' +
+      'Gemini بمفتاحك، أو Ollama/Qwen محليًا.',
+    preview: 'معاينة النواة (لم يُطبق شيء بعد)', accept: 'قبول وتطبيق', reject: 'رفض',
+    valid: 'كل الأوامر صالحة في النواة', invalid: 'بعض الأوامر مرفوضة من النواة — لا يمكن القبول',
+    quantities: 'إجماليات الكميات (من النواة)', before: 'قبل', after: 'بعد',
+    localAudit: 'فحص محلي (حتمي، دون AI)', applied: 'طُبّق وحُفظ في سجل التصميم.',
+    pendingNote: 'القبول يحفظ أيضًا الأوامر السابقة غير المحفوظة في نفس النسخة.',
+    disclaimer: 'اقتراحات AI ليست اعتمادًا هندسيًا أبدًا. الحسابات من النواة أو NotImplemented.',
+    close: 'إغلاق', working: 'جارٍ العمل…', added: 'أُضيف', removed: 'حُذف', modified: 'عُدّل',
+  },
+} as const;
+
+export default function AiPanel(props: {
+  response: CoreResponse;
+  lang: string;
+  author: string;
+  initialMode: AiMode;
+  selectedId: string | null;
+  activeLevelId: string | null;
+  dispatch: (request: unknown) => CoreResponse | null;
+  execute: (command: unknown) => CoreResponse | null;
+  onClose: () => void;
+}): JSX.Element {
+  const t = props.lang === 'ar' ? STR.ar : STR.en;
+  const [mode, setMode] = useState<AiMode>(props.initialMode);
+  const [config, setConfig] = useState<AiConfig>(() => loadAiConfig());
+  const [prompt, setPrompt] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [answer, setAnswer] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [proposal, setProposal] = useState<AiProposal | null>(null);
+  const [preview, setPreview] = useState<CoreResponse['ai_preview']>(undefined);
+  const [providerLabel, setProviderLabel] = useState('');
+
+  const state = props.response.state;
+  const context = {
+    state,
+    takeoffTotals: props.response.takeoff_totals,
+    selectedId: props.selectedId,
+    activeLevelId: props.activeLevelId,
+  };
+
+  const updateConfig = (next: AiConfig) => { setConfig(next); saveAiConfig(next); };
+
+  const send = async () => {
+    setBusy(true); setError(null); setAnswer(null); setProposal(null); setPreview(undefined);
+    try {
+      const text = await runAi({ mode, prompt, context }, config);
+      if (mode === 'propose') {
+        const parsed = parseProposal(text);
+        const res = props.dispatch({
+          contract_version: 1, op: 'dry_run', commands: parsed.commands,
+        });
+        if (!res?.ai_preview) throw new Error(res?.message ?? 'Core preview failed.');
+        setProposal(parsed);
+        setPreview(res.ai_preview);
+        setProviderLabel(config.provider === 'none' ? '' : AI_PROVIDERS[config.provider].label);
+      } else {
+        setAnswer(text);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const accept = () => {
+    if (!proposal || !preview?.valid) return;
+    for (const command of proposal.commands) {
+      const res = props.execute(command);
+      if (res?.status !== 'ok') {
+        setError(res?.message ?? 'A command failed during apply; earlier commands remain (undo available).');
+        return;
+      }
+    }
+    // SEVC attribution: AI proposed, named human approved.
+    props.dispatch({
+      contract_version: 1, op: 'sevc_commit',
+      author: `AI (${providerLabel || config.provider}) proposed · approved by ${props.author || 'engineer'}`,
+      message: `AI proposal: ${proposal.summary}`,
+      timestamp_ms: Date.now(),
+    });
+    setProposal(null); setPreview(undefined);
+    setAnswer(t.applied);
+  };
+
+  const inputCls = 'w-full rounded border border-slate-300 px-2 py-1 text-sm dark:border-slate-600 dark:bg-slate-800';
+
+  return (
+    <div className="fixed inset-y-0 end-0 z-40 flex w-[min(440px,94vw)] flex-col border-s border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+      role="dialog" aria-label={t.title}>
+      <div className="flex items-center gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
+        <strong className="text-sm">{t.title}</strong>
+        <div className="ms-2 flex rounded bg-slate-100 p-0.5 dark:bg-slate-800">
+          {(['ask', 'propose', 'check'] as AiMode[]).map((m) => (
+            <button key={m} type="button" onClick={() => setMode(m)}
+              className={`rounded px-2 py-0.5 text-xs ${mode === m
+                ? 'bg-sky-600 font-medium text-white' : 'text-slate-600 dark:text-slate-300'}`}>
+              {t[m]}
+            </button>
+          ))}
+        </div>
+        <button type="button" onClick={props.onClose} aria-label={t.close}
+          className="ms-auto rounded px-2 py-1 text-sm hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+      </div>
+
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2 text-sm">
+        <details open={config.provider === 'none'}>
+          <summary className="cursor-pointer text-xs font-medium text-slate-500">{t.settings}</summary>
+          <div className="mt-2 space-y-2">
+            <select value={config.provider} className={inputCls}
+              onChange={(e) => updateConfig({ ...config, provider: e.target.value as AiProviderId })}>
+              <option value="none">{t.none}</option>
+              <option value="mock">{t.mock}</option>
+              <option value="gemini">{t.gemini}</option>
+              <option value="ollama">{t.ollama}</option>
+            </select>
+            {config.provider === 'gemini' && (
+              <>
+                <input type="password" value={config.geminiKey} placeholder={t.keyPh}
+                  autoComplete="off" dir="ltr" className={inputCls}
+                  onChange={(e) => updateConfig({ ...config, geminiKey: e.target.value })} />
+                <input value={config.geminiModel} dir="ltr" className={inputCls}
+                  onChange={(e) => updateConfig({ ...config, geminiModel: e.target.value })} />
+                <p className="rounded bg-amber-50 p-2 text-xs text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                  {t.privacy}
+                </p>
+              </>
+            )}
+            {config.provider === 'ollama' && (
+              <>
+                <input value={config.ollamaUrl} dir="ltr" className={inputCls}
+                  onChange={(e) => updateConfig({ ...config, ollamaUrl: e.target.value })} />
+                <input value={config.ollamaModel} dir="ltr" className={inputCls}
+                  onChange={(e) => updateConfig({ ...config, ollamaModel: e.target.value })} />
+              </>
+            )}
+          </div>
+        </details>
+
+        {config.provider === 'none' && (
+          <p className="rounded bg-slate-100 p-2 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            {t.setup}
+          </p>
+        )}
+
+        {mode === 'check' && (
+          <div>
+            <div className="text-xs font-medium text-slate-500">{t.localAudit}</div>
+            <ul className="mt-1 list-disc space-y-0.5 ps-5 text-xs">
+              {localCheck(context).map((f) => <li key={f}>{f}</li>)}
+            </ul>
+          </div>
+        )}
+
+        <textarea value={prompt} rows={3}
+          placeholder={mode === 'ask' ? t.askPh : mode === 'propose' ? t.proposePh : t.checkPh}
+          className={inputCls} onChange={(e) => setPrompt(e.target.value)} />
+        <button type="button" disabled={busy || (mode !== 'check' && !prompt.trim())}
+          onClick={() => void send()}
+          className="rounded bg-sky-600 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
+          {busy ? t.working : t.send}
+        </button>
+
+        {error && (
+          <p className="whitespace-pre-wrap rounded bg-red-50 p-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-200">
+            {error}
+          </p>
+        )}
+        {answer && <p className="whitespace-pre-wrap text-sm">{answer}</p>}
+
+        {proposal && preview && (
+          <div className="space-y-2 rounded border border-sky-300 p-2 dark:border-sky-700">
+            <div className="text-xs font-medium text-sky-700 dark:text-sky-300">{t.preview}</div>
+            <p className="text-sm">{proposal.summary}</p>
+            <p className={`text-xs ${preview.valid ? 'text-emerald-600' : 'text-red-600'}`}>
+              {preview.valid ? t.valid : t.invalid}
+            </p>
+            <ul className="space-y-0.5 font-mono text-xs" dir="ltr">
+              {proposal.commands.map((c, i) => (
+                <li key={i} className={preview.results[i]?.ok ? '' : 'text-red-600'}>
+                  {preview.results[i]?.ok ? '✓' : '✗'} {String(c.type)}
+                  {preview.results[i]?.message ? ` — ${preview.results[i].message}` : ''}
+                </li>
+              ))}
+            </ul>
+            <ul className="space-y-0.5 text-xs">
+              {preview.diff.entries.map((e) => (
+                <li key={e.key}>
+                  <span className={e.change === 'added' ? 'text-emerald-600'
+                    : e.change === 'removed' ? 'text-red-600' : 'text-amber-600'}>
+                    {t[e.change]}
+                  </span>{' '}
+                  {e.entity_kind} {e.name ?? e.entity_id.slice(0, 8)}
+                  {e.fields.length > 0 && (
+                    <span className="text-slate-500"> ({e.fields.map((f) => f.path).join(', ')})</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <div className="text-xs">
+              <div className="font-medium text-slate-500">{t.quantities}</div>
+              <div dir="ltr" className="font-mono">
+                {preview.takeoff_totals_after.map((row, i) => {
+                  const before = preview.takeoff_totals_before.find((b) =>
+                    b.type_id === row.type_id && b.material_id === row.material_id
+                    && b.measure === row.measure);
+                  return (
+                    <div key={i}>
+                      {row.measure}: {before?.value ?? 0} → {row.value} {row.unit}
+                    </div>
+                  );
+                })}
+                {preview.takeoff_totals_after.length === 0 && <div>—</div>}
+              </div>
+            </div>
+            {(props.response.sevc?.pending_commands ?? 0) > 0 && (
+              <p className="text-xs text-amber-600">{t.pendingNote}</p>
+            )}
+            <div className="flex gap-2">
+              <button type="button" disabled={!preview.valid} onClick={accept}
+                className="rounded bg-emerald-600 px-3 py-1 text-sm font-medium text-white disabled:opacity-40">
+                {t.accept}
+              </button>
+              <button type="button"
+                onClick={() => { setProposal(null); setPreview(undefined); }}
+                className="rounded bg-slate-200 px-3 py-1 text-sm dark:bg-slate-700">
+                {t.reject}
+              </button>
+            </div>
+          </div>
+        )}
+        <p className="text-xs text-slate-400">{t.disclaimer}</p>
+      </div>
+    </div>
+  );
+}

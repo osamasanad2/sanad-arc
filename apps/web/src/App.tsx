@@ -13,6 +13,8 @@ import { RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
+import AiPanel from './shell/AiPanel';
+import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
 import { loadRender, RENDER_KEY, type RenderSettings } from './render';
 import { loadUnits, setUnitsConfig, uArea, uLen, uVol, unitLabel, UNITS_KEY, type UnitsConfig } from './units';
@@ -209,6 +211,7 @@ export default function App(): JSX.Element {
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [aiMode, setAiMode] = useState<AiMode | null>(null);
   const [author, setAuthor] = useState(() => window.localStorage.getItem(AUTHOR_KEY) ?? '');
   const [openViews, setOpenViews] = useState<ViewDef[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
@@ -648,6 +651,9 @@ export default function App(): JSX.Element {
       case 'export': exportFile(); break;
       case 'exportIfc': exportIfc(); break;
       case 'sevc:open': setHistoryOpen(true); break;
+      case 'ai:open': setAiMode('ask'); break;
+      case 'ai:propose': setAiMode('propose'); break;
+      case 'ai:check': setAiMode('check'); break;
       case 'undo': dispatch({ contract_version: 1, op: 'undo' }); break;
       case 'redo': dispatch({ contract_version: 1, op: 'redo' }); break;
       case 'delete': deleteSelected(); break;
@@ -718,6 +724,7 @@ export default function App(): JSX.Element {
       case 'RENDER': if (Boolean(state?.initialized)) { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); } else setHint(s.needProject); break;
       case 'DARK': setDark(true); break;
       case 'LIGHT': setDark(false); break;
+      case 'AI': setAiMode('ask'); break;
       case 'HELP': case '?': setHint(t.commandHelp); break;
       case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); setSepStart(null); break;
       default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
@@ -2032,6 +2039,11 @@ export default function App(): JSX.Element {
         units={units} onUnits={setUnits} theme={theme} onTheme={setTheme}
         render={renderSettings} onRender={setRenderSettings} rtl={rtl}
         onRenderNow={() => { open3d(); setRenderRequest({ nonce: Date.now() + Math.random() }); }} />
+      {aiMode && response && (
+        <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}
+          selectedId={selectedId} activeLevelId={activeLevelId}
+          dispatch={dispatch} execute={execute} onClose={() => setAiMode(null)} />
+      )}
       {historyOpen && response && (
         <DesignHistoryPanel response={response} lang={lang} author={author}
           onAuthor={(a) => { setAuthor(a); window.localStorage.setItem(AUTHOR_KEY, a); }}

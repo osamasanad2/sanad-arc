@@ -651,6 +651,31 @@ impl Repository {
             .map(str::to_string)
     }
 
+    /// SA-028: semantic diff between two project values without
+    /// committing either (AI proposal preview). Uses a throwaway
+    /// repository so the real history is untouched.
+    pub fn diff_projects(before: &Project, after: &Project) -> SemanticDiff {
+        let mut tmp = Repository::new();
+        let tree_of = |tmp: &mut Repository, project: &Project| {
+            if project.is_initialized() {
+                tmp.store_project(project)
+                    .ok()
+                    .and_then(|id| tmp.trees.get(&id).cloned())
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        };
+        let a = tree_of(&mut tmp, before);
+        let b = tree_of(&mut tmp, after);
+        let entries = tmp.diff_trees(&a, &b);
+        SemanticDiff {
+            from: None,
+            to: None,
+            entries,
+        }
+    }
+
     /// Semantic (entity + field level) diff between two revisions.
     pub fn diff(&self, from: &str, to: &str) -> Result<SemanticDiff, String> {
         let from_id = self.resolve(from)?;
