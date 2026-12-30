@@ -14,7 +14,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bim::{DisciplineShape, ElementKind, Parameters, Point2, TypeId, TypeKind};
+use crate::bim::{
+    DisciplineShape, ElementKind, OpeningPoint, OpeningShape, Parameters, Point2, TypeId, TypeKind,
+};
 use crate::components::{component_parts, studio_definition_of, studio_parts};
 use crate::mesh::MeshVertex;
 use crate::model::{Element, ElementId, Project};
@@ -230,7 +232,9 @@ fn map_kind(
             end: f(*end)?,
             elevation_offset: *elevation_offset,
         },
-        ElementKind::Door { .. } | ElementKind::Window { .. } => kind.clone(),
+        ElementKind::Door { .. } | ElementKind::Window { .. } | ElementKind::WallOpening { .. } => {
+            kind.clone()
+        }
         ElementKind::Room {
             level,
             location,
@@ -451,8 +455,29 @@ pub fn scale_elements(
     for el in els {
         if let Some(host) = el.kind().host_wall() {
             if !ids.contains(&host) {
-                // Scaling a lone opening scales its type (below).
-                scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
+                // Scaling a lone opening scales its type (below); a
+                // custom wall opening has no type, so its shape and
+                // sill height scale instead (offset unchanged, like
+                // a door/window type scale).
+                if let ElementKind::WallOpening {
+                    host_wall,
+                    offset_along_wall,
+                    sill_height,
+                    shape,
+                } = el.kind()
+                {
+                    plan.replace.push((
+                        el.id(),
+                        ElementKind::WallOpening {
+                            host_wall: *host_wall,
+                            offset_along_wall: *offset_along_wall,
+                            sill_height: q(sill_height.value() * factor)?,
+                            shape: scale_opening_shape(shape, factor)?,
+                        },
+                    ));
+                } else {
+                    scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
+                }
                 continue;
             }
             continue; // rides the scaled host wall
@@ -496,6 +521,74 @@ pub fn scale_elements(
         }
     }
     Ok(plan)
+}
+
+/// SA-079: scale every dimension of a custom opening shape.
+fn scale_opening_shape(shape: &OpeningShape, factor: f64) -> Result<OpeningShape, String> {
+    let s = |v: Quantity<Length>| q(v.value() * factor);
+    let pts = |points: &[OpeningPoint]| {
+        points
+            .iter()
+            .map(|p| {
+                Ok(OpeningPoint {
+                    u: s(p.u)?,
+                    v: s(p.v)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    Ok(match shape {
+        OpeningShape::Rectangle { width, height } => OpeningShape::Rectangle {
+            width: s(*width)?,
+            height: s(*height)?,
+        },
+        OpeningShape::Arch { width, height } => OpeningShape::Arch {
+            width: s(*width)?,
+            height: s(*height)?,
+        },
+        OpeningShape::Circle { diameter } => OpeningShape::Circle {
+            diameter: s(*diameter)?,
+        },
+        OpeningShape::Triangle { width, height } => OpeningShape::Triangle {
+            width: s(*width)?,
+            height: s(*height)?,
+        },
+        OpeningShape::Polygon { points } => OpeningShape::Polygon {
+            points: pts(points)?,
+        },
+        OpeningShape::Freeform { points } => OpeningShape::Freeform {
+            points: pts(points)?,
+        },
+    })
+}
+
+/// SA-079: mirror a shape left-right (u -> width - u) for re-hosting
+/// onto a wall whose direction is reversed (join). Symmetric shapes
+/// are unchanged; polygon/freeform vertex order reverses so the
+/// winding stays as authored.
+fn mirror_opening_shape(shape: &OpeningShape) -> Result<OpeningShape, String> {
+    let width = shape.width_m();
+    let pts = |points: &[OpeningPoint]| {
+        points
+            .iter()
+            .rev()
+            .map(|p| {
+                Ok(OpeningPoint {
+                    u: q(width - p.u.value())?,
+                    v: p.v,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    Ok(match shape {
+        OpeningShape::Polygon { points } => OpeningShape::Polygon {
+            points: pts(points)?,
+        },
+        OpeningShape::Freeform { points } => OpeningShape::Freeform {
+            points: pts(points)?,
+        },
+        other => other.clone(),
+    })
 }
 
 fn scale_type_of(
@@ -802,11 +895,16 @@ pub fn split_element(
                 };
                 (offset_along_wall.value(), width)
             }
+            ElementKind::WallOpening {
+                offset_along_wall,
+                shape,
+                ..
+            } => (offset_along_wall.value(), shape.width_m()),
             _ => continue,
         };
         if offset < split_at && offset + width > split_at {
             return Err(
-                "split.through_opening: split point passes through a hosted door/window".into(),
+                "split.through_opening: split point passes through a hosted opening".into(),
             );
         }
         if offset >= split_at {
@@ -818,6 +916,11 @@ pub fn split_element(
                     ..
                 }
                 | ElementKind::Window {
+                    host_wall,
+                    offset_along_wall,
+                    ..
+                }
+                | ElementKind::WallOpening {
                     host_wall,
                     offset_along_wall,
                     ..
@@ -912,15 +1015,21 @@ pub fn join_elements(
             }
             | ElementKind::Window {
                 offset_along_wall, ..
+            }
+            | ElementKind::WallOpening {
+                offset_along_wall, ..
             } => offset_along_wall.value(),
             _ => continue,
         };
-        let width = match other.kind().type_id().and_then(|t| project.type_by_id(t)) {
-            Some(ty) => match &ty.kind {
-                TypeKind::Door { width, .. } | TypeKind::Window { width, .. } => width.value(),
-                _ => 0.0,
+        let width = match other.kind() {
+            ElementKind::WallOpening { shape, .. } => shape.width_m(),
+            _ => match other.kind().type_id().and_then(|t| project.type_by_id(t)) {
+                Some(ty) => match &ty.kind {
+                    TypeKind::Door { width, .. } | TypeKind::Window { width, .. } => width.value(),
+                    _ => 0.0,
+                },
+                None => 0.0,
             },
-            None => 0.0,
         };
         // Opening start in joined coordinates (from new_start).
         let start_along = tb0 + b_dir * offset - lo;
@@ -943,6 +1052,21 @@ pub fn join_elements(
             } => {
                 *host_wall = first_id;
                 *offset_along_wall = q(new_offset)?;
+            }
+            ElementKind::WallOpening {
+                host_wall,
+                offset_along_wall,
+                shape,
+                ..
+            } => {
+                *host_wall = first_id;
+                *offset_along_wall = q(new_offset)?;
+                if b_dir < 0.0 {
+                    // Joined direction reverses this opening's wall:
+                    // mirror asymmetric shapes so they keep their
+                    // world orientation.
+                    *shape = mirror_opening_shape(shape)?;
+                }
             }
             _ => unreachable!(),
         }
@@ -1487,9 +1611,7 @@ pub fn array_copies(
 ) -> Result<ModifyPlan, String> {
     let source = element(project, source_id)?;
     if source.kind().host_wall().is_some() {
-        return Err(
-            "array.host_required: array the host wall, not a hosted door/window alone".into(),
-        );
+        return Err("array.host_required: array the host wall, not a hosted opening alone".into());
     }
     let mut transforms: Vec<(Box<dyn Fn(Point2) -> Result<Point2, String>>, f64)> = Vec::new();
     match mode {

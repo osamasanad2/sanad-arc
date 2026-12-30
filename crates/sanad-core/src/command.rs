@@ -770,6 +770,17 @@ fn import_candidate(
                 host_wall: *host_wall,
                 offset_along_wall: *offset_along_wall,
             },
+            ElementKind::WallOpening {
+                host_wall,
+                offset_along_wall,
+                sill_height,
+                shape,
+            } => ElementKind::WallOpening {
+                host_wall: *host_wall,
+                offset_along_wall: *offset_along_wall,
+                sill_height: *sill_height,
+                shape: shape.clone(),
+            },
             ElementKind::Room {
                 level,
                 location,
@@ -894,7 +905,7 @@ fn invalid(message: String) -> ValidationResult {
     ValidationResult::Invalid(message)
 }
 
-/// True if `id` is a wall hosting at least one door/window.
+/// True if `id` is a wall hosting at least one opening (door/window/custom).
 fn hosts_openings(project: &Project, id: ElementId) -> bool {
     project
         .elements()
@@ -936,6 +947,41 @@ fn editable_element<'a>(
         ));
     }
     Ok(element)
+}
+
+/// New offset for a copied hosted opening: it stays on its host wall
+/// and only the copy-offset component along the wall applies.
+fn hosted_copy_offset(
+    project: &Project,
+    tag: &str,
+    host_wall: ElementId,
+    offset_along_wall: Quantity<Length>,
+    offset: Point2,
+) -> Result<Quantity<Length>, String> {
+    let host = project
+        .elements()
+        .iter()
+        .find(|e| e.id() == host_wall)
+        .ok_or_else(|| {
+            format!(
+                "{tag}.host_not_found: host wall {:?} does not exist",
+                host_wall.value()
+            )
+        })?;
+    let (start, end) = match host.kind() {
+        ElementKind::Wall { start, end, .. } => (*start, *end),
+        _ => return Err(format!("{tag}.host_not_wall: host element is not a wall")),
+    };
+    let length = start.distance_to(&end);
+    let along = if length > 0.0 {
+        (offset.x.value() * (end.x.value() - start.x.value())
+            + offset.y.value() * (end.y.value() - start.y.value()))
+            / length
+    } else {
+        0.0
+    };
+    Quantity::try_new(offset_along_wall.value() + along)
+        .map_err(|e| format!("copy.offset_invalid: {e}"))
 }
 
 /// Build the element a `CopyElement` would add. Hosted openings stay on
@@ -1015,36 +1061,13 @@ fn copied_element(
             host_wall,
             offset_along_wall,
         } => {
-            let host = project
-                .elements()
-                .iter()
-                .find(|e| e.id() == *host_wall)
-                .ok_or_else(|| {
-                    format!(
-                        "{}.host_not_found: host wall {:?} does not exist",
-                        source.kind().tag(),
-                        host_wall.value()
-                    )
-                })?;
-            let (start, end) = match host.kind() {
-                ElementKind::Wall { start, end, .. } => (*start, *end),
-                _ => {
-                    return Err(format!(
-                        "{}.host_not_wall: host element is not a wall",
-                        source.kind().tag()
-                    ))
-                }
-            };
-            let length = start.distance_to(&end);
-            let along = if length > 0.0 {
-                (offset.x.value() * (end.x.value() - start.x.value())
-                    + offset.y.value() * (end.y.value() - start.y.value()))
-                    / length
-            } else {
-                0.0
-            };
-            let new_offset = Quantity::try_new(offset_along_wall.value() + along)
-                .map_err(|e| format!("copy.offset_invalid: {e}"))?;
+            let new_offset = hosted_copy_offset(
+                project,
+                source.kind().tag(),
+                *host_wall,
+                *offset_along_wall,
+                offset,
+            )?;
             if matches!(source.kind(), ElementKind::Door { .. }) {
                 ElementKind::Door {
                     type_id: *type_id,
@@ -1059,6 +1082,23 @@ fn copied_element(
                 }
             }
         }
+        ElementKind::WallOpening {
+            host_wall,
+            offset_along_wall,
+            sill_height,
+            shape,
+        } => ElementKind::WallOpening {
+            host_wall: *host_wall,
+            offset_along_wall: hosted_copy_offset(
+                project,
+                source.kind().tag(),
+                *host_wall,
+                *offset_along_wall,
+                offset,
+            )?,
+            sill_height: *sill_height,
+            shape: shape.clone(),
+        },
         ElementKind::Room {
             level,
             location,
@@ -1204,7 +1244,9 @@ fn primary_level(project: &Project, element: &Element) -> Option<LevelId> {
         | ElementKind::Component { level, .. }
         | ElementKind::Discipline { level, .. } => Some(*level),
         ElementKind::Mesh { level, .. } => *level,
-        ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => project
+        ElementKind::Door { host_wall, .. }
+        | ElementKind::Window { host_wall, .. }
+        | ElementKind::WallOpening { host_wall, .. } => project
             .elements()
             .iter()
             .find(|e| e.id() == *host_wall)
@@ -1309,7 +1351,10 @@ fn moved_to_level(
     };
     let mut kind = element.kind().clone();
     match &mut kind {
-        ElementKind::Generic | ElementKind::Door { .. } | ElementKind::Window { .. } => {
+        ElementKind::Generic
+        | ElementKind::Door { .. }
+        | ElementKind::Window { .. }
+        | ElementKind::WallOpening { .. } => {
             unreachable!("generic rejected; openings resolved to host")
         }
         ElementKind::Wall {
@@ -1577,7 +1622,7 @@ fn copied_to_level(
                 offset_along_wall,
             } => {
                 let host = remap.get(host_wall).copied().ok_or_else(|| {
-                    "copy_floor.host_not_in_batch: a hosted door/window needs its host wall in the same copy batch".to_string()
+                    "copy_floor.host_not_in_batch: a hosted opening needs its host wall in the same copy batch".to_string()
                 })?;
                 if matches!(element.kind(), ElementKind::Door { .. }) {
                     ElementKind::Door {
@@ -1591,6 +1636,22 @@ fn copied_to_level(
                         host_wall: host,
                         offset_along_wall: *offset_along_wall,
                     }
+                }
+            }
+            ElementKind::WallOpening {
+                host_wall,
+                offset_along_wall,
+                sill_height,
+                shape,
+            } => {
+                let host = remap.get(host_wall).copied().ok_or_else(|| {
+                    "copy_floor.host_not_in_batch: a hosted opening needs its host wall in the same copy batch".to_string()
+                })?;
+                ElementKind::WallOpening {
+                    host_wall: host,
+                    offset_along_wall: *offset_along_wall,
+                    sill_height: *sill_height,
+                    shape: shape.clone(),
                 }
             }
             ElementKind::Room {
@@ -1826,7 +1887,9 @@ fn transform_kind(
             end: point(*end)?,
             elevation_offset: *elevation_offset,
         },
-        ElementKind::Door { .. } | ElementKind::Window { .. } => kind.clone(),
+        ElementKind::Door { .. } | ElementKind::Window { .. } | ElementKind::WallOpening { .. } => {
+            kind.clone()
+        }
         ElementKind::Room {
             level,
             location,
@@ -1995,7 +2058,7 @@ fn transformed_kinds(
         }
         if let Some(host) = element.kind().host_wall() {
             if !ids.contains(&host) {
-                return Err("transform.host_required: include the host wall when transforming a hosted door/window".into());
+                return Err("transform.host_required: include the host wall when transforming a hosted opening".into());
             }
         }
         out.push((*id, transform_kind(element.kind(), point, rotation)?));
@@ -2275,7 +2338,7 @@ impl Command {
                 }
                 if hosts_openings(project, *id) {
                     return invalid(
-                        "element.hosts_openings: wall hosts doors/windows; delete them first"
+                        "element.hosts_openings: wall hosts openings (doors/windows/custom); delete them first"
                             .into(),
                     );
                 }
@@ -3004,7 +3067,7 @@ impl Command {
                     };
                     if let Some(host) = element.kind().host_wall() {
                         if !ids.contains(&host) {
-                            return invalid("transform.host_required: include the host wall when aligning a hosted door/window".into());
+                            return invalid("transform.host_required: include the host wall when aligning a hosted opening".into());
                         }
                         pairs.push((*id, element.kind().clone()));
                         continue;

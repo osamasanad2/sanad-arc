@@ -10,6 +10,10 @@ import {
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 import { displayUnitLabel, displayValue, parseDisplay, uQuantity } from '../units';
+import {
+  OPENING_SHAPES, openingArea, openingHeight, openingShapeLabel,
+  openingWidth, presetShape, resizeShape, type OpeningShapeTag,
+} from '../opening';
 
 export interface LiveDimField {
   key: string; label: string; metres?: number; raw?: number; editable: boolean;
@@ -31,6 +35,8 @@ interface Props {
   onRenameProject: (name: string) => void;
   /** SA-044: open the materials catalog to add/choose/create. */
   onAddMaterial: () => void;
+  /** SA-079 open the wall-face shape editor for a wall opening. */
+  onEditOpeningShape?: (id: string) => void;
   /** SA-067 live sketch dimensions while drawing. */
   liveDims: LiveDims | null;
   onLiveDim: (key: string, value: number) => void;
@@ -224,6 +230,50 @@ export default function PropertiesPalette(p: Props): JSX.Element {
     }
   }
 
+  // SA-079 wall opening fields (no type: shape/size live on instance).
+  if (selected?.kind.kind === 'wall_opening') {
+    const k = selected.kind;
+    const ar = p.rtl;
+    const upd = (kind: ElementKind) =>
+      p.onExecute({ type: 'UpdateElement', id: selected.id, kind });
+    fields.push(
+      <label key="oshape" className="col-span-2 block">
+        <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+          {t.props.shape}
+        </span>
+        <select value={k.shape.shape} aria-label={t.props.shape} className={inputCls}
+          onChange={(e) => {
+            const tag = e.target.value as OpeningShapeTag;
+            upd({ ...k, shape: presetShape(tag,
+              Math.max(0.05, openingWidth(k.shape)),
+              Math.max(0.05, openingHeight(k.shape))) });
+          }}>
+          {OPENING_SHAPES.map((tag) => (
+            <option key={tag} value={tag}>{openingShapeLabel(tag, ar)}</option>
+          ))}
+        </select>
+      </label>,
+      <NumField key="ow" label={s.width ?? 'Width'} metres={openingWidth(k.shape)}
+        onCommit={(v) => upd({ ...k,
+          shape: resizeShape(k.shape, v, openingHeight(k.shape)) })} />,
+      <NumField key="oh" label={t.props.height} metres={openingHeight(k.shape)}
+        onCommit={(v) => upd({ ...k,
+          shape: resizeShape(k.shape, openingWidth(k.shape), v) })} />,
+      <NumField key="osill" label={s.sillHeight ?? 'Sill height'} metres={k.sill_height}
+        onCommit={(v) => upd({ ...k, sill_height: v })} />,
+      <NumField key="ooff" label={t.props.offset} metres={k.offset_along_wall}
+        onCommit={(v) => upd({ ...k, offset_along_wall: v })} />,
+      <div key="oarea" className="col-span-2 text-[12.5px] text-slate-500">
+        {t.props.area}: {openingArea(k.shape).toFixed(3)} m²
+      </div>,
+      <button key="oedit" type="button"
+        onClick={() => p.onEditOpeningShape?.(selected.id)}
+        className="sa-accent-bg col-span-2 rounded-lg px-3 py-2 text-[13px] font-semibold shadow">
+        {ar ? 'تحرير الشكل على واجهة الحائط' : 'Edit shape on wall face'}
+      </button>,
+    );
+  }
+
   // SA-056 smart Properties: every element shows its Level; changing
   // it moves the element there via core MoveElementToLevel (span top
   // shifts, hosted openings move their host wall). Base/top
@@ -265,7 +315,7 @@ export default function PropertiesPalette(p: Props): JSX.Element {
         if (!v) updKind({ ...k, top_level: null, unconnected_height: height });
         else updKind({ ...k, top_level: v, unconnected_height: null });
       }, <option value="">{s.unconnected} · {height.toFixed(2)} m</option>)}</div>);
-    } else if (k.kind === 'door' || k.kind === 'window') {
+    } else if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
       const host = (state?.elements ?? []).find((e) => e.id === k.host_wall);
       const hostLevel = host?.kind.kind === 'wall' ? host.kind.base_level : null;
       rows.push(<div key="lvl">{levelSelect(s.level, hostLevel, moveToLevel)}</div>);

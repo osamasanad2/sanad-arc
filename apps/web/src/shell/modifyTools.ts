@@ -194,9 +194,10 @@ export function modifyDisabledReason(
         : need('Create Similar is not available for this element',
             'إنشاء مماثل غير متاح لهذا العنصر');
     case 'array':
-      return first.kind.kind !== 'door' && first.kind.kind !== 'window' ? null
-        : need('Array the host wall, not a hosted door/window alone',
-            'اعمل مصفوفة للجدار المضيف لا للباب/النافذة وحده');
+      return first.kind.kind !== 'door' && first.kind.kind !== 'window'
+          && first.kind.kind !== 'wall_opening' ? null
+        : need('Array the host wall, not a hosted opening alone',
+            'اعمل مصفوفة للجدار المضيف لا للفتحة المستضافة وحدها');
     default:
       return null;
   }

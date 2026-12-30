@@ -176,6 +176,27 @@ impl Project {
                             start.y.value() + (end.y.value() - start.y.value()) / length * along,
                         )
                     }
+                    ElementKind::WallOpening {
+                        host_wall,
+                        offset_along_wall,
+                        shape,
+                        ..
+                    } => {
+                        // SA-079: bounding-box centre along the host wall.
+                        let (start, end) = match self.element(*host_wall)?.kind() {
+                            ElementKind::Wall { start, end, .. } => (*start, *end),
+                            _ => return None,
+                        };
+                        let length = start.distance_to(&end);
+                        if length <= 0.0 {
+                            return None;
+                        }
+                        let along = offset_along_wall.value() + shape.width_m() / 2.0;
+                        point(
+                            start.x.value() + (end.x.value() - start.x.value()) / length * along,
+                            start.y.value() + (end.y.value() - start.y.value()) / length * along,
+                        )
+                    }
                     ElementKind::Room { location, .. } => Some(*location),
                     ElementKind::RoomSeparator { start, end, .. } => point(
                         (start.x.value() + end.x.value()) / 2.0,

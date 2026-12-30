@@ -33,6 +33,7 @@ const P: Record<string, ReactNode> = {
   beam: <path d="M3 9h18 M3 15h18 M6 9v6 M18 9v6" />,
   door: <path d="M5 21V4a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v17 M3 21h18 M13 12h.01" />,
   window: <path d="M5 4h14v14H5z M12 4v14 M5 11h14 M3 21h18" />,
+  wallOpening: <><path d="M3 21V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v16" /><path d="M8 21v-6a4 4 0 0 1 8 0v6" /><path d="M2 21h20" /></>,
   roof: <path d="M3 12L12 4l9 8 M6 10v10h12V10" />,
   ramp: <><path d="M3 20h18 M3 20L19 8v12 M6.5 17.8l7-5.2" /><circle cx="8" cy="19" r="1.6" /><path d="M15.5 9.5l3.5-1.5-1 3.5" /></>,
   ceiling: <path d="M3 6h18 M6 6v4 M12 6v4 M18 6v4 M4 14h16 M8 18h8" />,

@@ -39,6 +39,8 @@ export type ElementKind =
       elevation_offset: number;
     }
   | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
+  | { kind: 'wall_opening'; host_wall: string; offset_along_wall: number;
+      sill_height: number; shape: OpeningShape }
   | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
       limit_offset: number; boundary_location: 'finish_face' | 'centerline' }
   | { kind: 'room_separator'; level: string; start: Point; end: Point }
@@ -56,6 +58,17 @@ export type ElementKind =
   | { kind: 'mesh'; type_id: string; level: string | null;
       vertices: Point3[]; faces: number[][] }
   | { kind: 'discipline'; type_id: string; level: string; shape: DisciplineShape };
+/** SA-079 custom wall opening shape (core-owned geometry; the web
+ * outline/area helpers in opening.ts mirror it for display only).
+ * Polygon/freeform points are relative to (offset, sill), min u/v = 0. */
+export type OpeningPoint = { u: number; v: number };
+export type OpeningShape =
+  | { shape: 'rectangle'; width: number; height: number }
+  | { shape: 'arch'; width: number; height: number }
+  | { shape: 'circle'; diameter: number }
+  | { shape: 'triangle'; width: number; height: number }
+  | { shape: 'polygon'; points: OpeningPoint[] }
+  | { shape: 'freeform'; points: OpeningPoint[] };
 export type DisciplineShape =
   | { shape: 'segment'; start: Point; end: Point; start_offset: number; end_offset: number }
   | { shape: 'point'; position: Point; rotation: number; elevation_offset: number }
@@ -377,7 +390,7 @@ export type Tool =
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
   | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim' | 'component'
   | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'massBox' | 'massSphere'
-  | 'massLoft' | 'massSweep' | 'discipline' | 'inPlace' | 'pushPull';
+  | 'massLoft' | 'massSweep' | 'discipline' | 'inPlace' | 'pushPull' | 'wallOpening';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

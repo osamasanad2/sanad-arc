@@ -104,7 +104,7 @@ export const RIBBON: RibbonTab[] = [
     { id: 'build', tools: [
       live('wall', 'wall', 'tool:wall', 'WA'), live('floor', 'floor', 'tool:floor', 'FL'),
       live('column', 'column', 'tool:column', 'CL'), live('door', 'door', 'tool:door', 'DR'),
-      live('window', 'window', 'tool:window', 'WN'), live('level', 'level', 'create:level', 'LV'),
+      live('window', 'window', 'tool:window', 'WN'), live('wallOpening', 'wallOpening', 'tool:wallOpening', 'WO'), live('level', 'level', 'create:level', 'LV'),
       live('roof', 'roof', 'tool:roof', 'RF'),
       live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'ramp', 'tool:ramp', 'RP'),
       live('ceiling', 'ceiling', 'tool:ceiling', 'CE'), live('componentsTool', 'room', 'components:open', 'CMP'),

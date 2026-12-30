@@ -16,7 +16,10 @@
 //!   `IfcRelDefinesByType` to `IfcWallType` etc.
 //! - Hosted openings: an `IfcOpeningElement` voiding the host wall
 //!   (`IfcRelVoidsElement`) and filled by the door/window
-//!   (`IfcRelFillsElement`), as the Reference View requires.
+//!   (`IfcRelFillsElement`), as the Reference View requires. SA-079
+//!   custom wall openings export as a bare `IfcOpeningElement` (no
+//!   filler) whose profile is the faceted shape outline extruded
+//!   through the host wall.
 //! - Materials: `IfcMaterial` (+ user-supplied density as
 //!   `IfcMaterialProperties`); wall/slab types get an
 //!   `IfcMaterialLayerSetUsage`, column/beam types a direct
@@ -802,7 +805,9 @@ impl Writer {
         for (index, element) in project.elements().iter().enumerate() {
             if matches!(
                 element.kind(),
-                ElementKind::Door { .. } | ElementKind::Window { .. }
+                ElementKind::Door { .. }
+                    | ElementKind::Window { .. }
+                    | ElementKind::WallOpening { .. }
             ) {
                 continue;
             }
@@ -820,7 +825,9 @@ impl Writer {
         for (index, element) in project.elements().iter().enumerate() {
             if !matches!(
                 element.kind(),
-                ElementKind::Door { .. } | ElementKind::Window { .. }
+                ElementKind::Door { .. }
+                    | ElementKind::Window { .. }
+                    | ElementKind::WallOpening { .. }
             ) {
                 continue;
             }
@@ -963,7 +970,7 @@ impl Writer {
                     .elements()
                     .iter()
                     .filter(|e| e.kind().host_wall() == Some(element.id()))
-                    .map(|e| opening_dimensions(project, e).map_or(0.0, |(w, h, _)| w * h))
+                    .map(|e| opening_area(project, e))
                     .sum();
                 let gross_side = length * height;
                 let net_side = gross_side - openings_area;
@@ -1127,7 +1134,9 @@ impl Writer {
                 self.rel_defines_by_properties(id, "rel:qto", entity, qto);
                 (entity, key)
             }
-            ElementKind::Door { .. } | ElementKind::Window { .. } => {
+            ElementKind::Door { .. }
+            | ElementKind::Window { .. }
+            | ElementKind::WallOpening { .. } => {
                 unreachable!("hosted openings are exported in the second pass")
             }
             ElementKind::Room { level, .. } => {
@@ -1749,6 +1758,10 @@ impl Writer {
         contained: &mut BTreeMap<String, Vec<(usize, usize)>>,
         by_type: &mut BTreeMap<String, Vec<usize>>,
     ) {
+        if matches!(element.kind(), ElementKind::WallOpening { .. }) {
+            self.export_wall_opening(project, element, index, walls, contained);
+            return;
+        }
         let id = element.id().value();
         let (host_wall, offset) = match element.kind() {
             ElementKind::Door {
@@ -1880,6 +1893,115 @@ impl Writer {
         }
     }
 
+    /// SA-079: custom wall opening as a bare IfcOpeningElement
+    /// voiding its host wall — faceted shape outline profile extruded
+    /// through the wall thickness, no IfcDoor/IfcWindow filler.
+    fn export_wall_opening(
+        &mut self,
+        project: &Project,
+        element: &Element,
+        index: usize,
+        walls: &BTreeMap<String, WallInfo>,
+        contained: &mut BTreeMap<String, Vec<(usize, usize)>>,
+    ) {
+        let id = element.id().value();
+        let ElementKind::WallOpening {
+            host_wall,
+            offset_along_wall,
+            sill_height,
+            shape,
+        } = element.kind()
+        else {
+            unreachable!("export_wall_opening is wall openings only");
+        };
+        let wall = &walls[&host_wall.value().to_string()];
+        let offset = offset_along_wall.value();
+        let sill = sill_height.value();
+        // Placement at the bbox left edge on the wall centreline;
+        // profile points are (u, sill + v) in the wall plane.
+        let placement = self.placement(Some(wall.placement), (offset, 0.0, 0.0), None);
+        let outline = shape.outline();
+        let points: Vec<(f64, f64)> = outline.iter().map(|(u, v)| (*u, sill + v)).collect();
+        let profile = self.poly_profile(&points);
+        // Same solid orientation as door/window openings: profile X =
+        // wall-local X, profile Y = up, extrusion -Y through the wall.
+        let pos = self.axis3(
+            (0.0, wall.thickness / 2.0 + 0.01, 0.0),
+            Some((0.0, -1.0, 0.0)),
+            Some((1.0, 0.0, 0.0)),
+        );
+        let shape_entity = self.body_shape(profile, pos, wall.thickness + 0.02);
+        let opening = self.add(
+            "IFCOPENINGELEMENT",
+            format!(
+                "{},#{},{},$,$,#{placement},#{shape_entity},$,.OPENING.",
+                self.gid(id),
+                self.owner,
+                step_string(element.name())
+            ),
+        );
+        self.add(
+            "IFCRELVOIDSELEMENT",
+            format!(
+                "{},#{},$,$,#{},#{}",
+                self.gid(derived(id, "rel:voids")),
+                self.owner,
+                wall.entity,
+                opening
+            ),
+        );
+        // Shape provenance (the profile itself is faceted for curves).
+        let mut opening_params = Parameters::new();
+        opening_params.insert(
+            "shape".to_string(),
+            ParameterValue::Text(shape.tag().to_string()),
+        );
+        opening_params.insert(
+            "sill_height".to_string(),
+            ParameterValue::Length(*sill_height),
+        );
+        opening_params.insert(
+            "offset_along_wall".to_string(),
+            ParameterValue::Length(*offset_along_wall),
+        );
+        if let Some(pset) = self.property_set(id, "pset:opening", "SanadOpening", &opening_params) {
+            self.rel_defines_by_properties(id, "rel:opening-pset", opening, pset);
+        }
+        let perimeter: f64 = (0..outline.len())
+            .map(|i| {
+                let a = outline[i];
+                let b = outline[(i + 1) % outline.len()];
+                ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()
+            })
+            .sum();
+        let area = shape.area_m2();
+        let qto = self.quantities(
+            id,
+            "Qto_WallOpeningBaseQuantities",
+            &[
+                ("Width", "length", shape.width_m()),
+                ("Height", "length", shape.height_m()),
+                ("Perimeter", "length", perimeter),
+                ("Area", "area", area),
+                ("Volume", "volume", area * wall.thickness),
+            ],
+        );
+        self.rel_defines_by_properties(id, "rel:qto", opening, qto);
+        contained
+            .entry(wall.storey_key.clone())
+            .or_default()
+            .push((index, opening));
+        if let Some(pset) = self.property_set(
+            id,
+            "pset:parameters",
+            "SanadParameters",
+            element.parameters(),
+        ) {
+            self.rel_defines_by_properties(id, "rel:pset", opening, pset);
+        }
+        let _ = project;
+    }
+
     fn finish(self, project: &Project, options: &ExportOptions) -> String {
         let mut out = String::new();
         out.push_str("ISO-10303-21;\nHEADER;\n");
@@ -1901,8 +2023,24 @@ impl Writer {
     }
 }
 
-/// (width, height, sill) of a door/window from its type.
+/// Exact void area of a hosted opening (shape area for SA-079
+/// custom openings, type rectangle for doors/windows).
+fn opening_area(project: &Project, element: &Element) -> f64 {
+    match element.kind() {
+        ElementKind::WallOpening { shape, .. } => shape.area_m2(),
+        _ => opening_dimensions(project, element).map_or(0.0, |(w, h, _)| w * h),
+    }
+}
+
+/// (width, height, sill) of a hosted opening: door/window from its
+/// type, custom wall opening from its shape bounding box + sill.
 fn opening_dimensions(project: &Project, element: &Element) -> Option<(f64, f64, f64)> {
+    if let ElementKind::WallOpening {
+        sill_height, shape, ..
+    } = element.kind()
+    {
+        return Some((shape.width_m(), shape.height_m(), sill_height.value()));
+    }
     match element
         .kind()
         .type_id()
@@ -2277,6 +2415,52 @@ mod tests {
         assert!(ifc.contains("\\X2\\"), "unicode escape present");
         // Element GlobalId is the compressed model UUID.
         assert!(ifc.contains(&format!("'{}'", global_id(uuid(100)))));
+    }
+
+    #[test]
+    fn custom_wall_opening_exports_as_bare_opening_element() {
+        // SA-079: arch opening above the sample window (sill 2.2,
+        // top flush with the 3 m wall) exports as an
+        // IfcOpeningElement voiding the wall with NO filler.
+        let mut project = sample_project();
+        assert_eq!(
+            CommandBus::apply(
+                &Command::AddBimElement {
+                    id: ElementId::new(uuid(106)),
+                    name: "Arch Opening".into(),
+                    kind: ElementKind::WallOpening {
+                        host_wall: ElementId::new(uuid(100)),
+                        offset_along_wall: len(3.0),
+                        sill_height: len(2.2),
+                        shape: sanad_core::bim::OpeningShape::Arch {
+                            width: len(1.0),
+                            height: len(0.8),
+                        },
+                    },
+                    parameters: Parameters::new(),
+                },
+                &mut project
+            ),
+            ValidationResult::Ok
+        );
+        let ifc = export_ifc(&project).unwrap();
+        assert_structurally_valid(&ifc);
+        // Door + window openings + the custom opening all void the
+        // wall; only door/window fill theirs.
+        assert_eq!(ifc.matches("IFCOPENINGELEMENT(").count(), 3);
+        assert_eq!(ifc.matches("IFCRELVOIDSELEMENT(").count(), 3);
+        assert_eq!(ifc.matches("IFCRELFILLSELEMENT(").count(), 2);
+        assert!(ifc.contains("'Arch Opening'"));
+        assert!(ifc.contains("'SanadOpening'"));
+        assert!(ifc.contains("'shape',$,IFCTEXT('arch')"));
+        assert!(ifc.contains("'Qto_WallOpeningBaseQuantities'"));
+        // Wall net side area deducts the exact arch area:
+        // 15 - 2.1 - 1.44 - (1*(0.8-0.5) + pi*0.5^2/2)
+        // = 11.46 - 0.6926990816987242 = 10.767300918301276.
+        assert!(
+            ifc.contains("IFCQUANTITYAREA('NetSideArea',$,$,10.767300918301276,$)"),
+            "wall net area deducts arch opening"
+        );
     }
 
     #[test]

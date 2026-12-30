@@ -13,6 +13,7 @@
 // This module is lazy-imported on the export action only, so the raw
 // Three.js sources never weigh down the normal app load.
 import type { ElementState, Point, ProjectState } from '../model';
+import { openingHeight, openingWidth } from '../opening';
 // Raw Three.js r188 sources (module + core). Relative node_modules
 // path because the package exports map does not expose ./build/*.
 // @ts-ignore - raw text import, typed below
@@ -170,9 +171,16 @@ export function buildTourData(state: ProjectState): ClientTourData {
         ry: Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x),
       };
       const openings = state.elements
-        .filter((o) => (o.kind.kind === 'door' || o.kind.kind === 'window')
+        .filter((o) => (o.kind.kind === 'door' || o.kind.kind === 'window'
+            || o.kind.kind === 'wall_opening')
           && o.kind.host_wall === el.id)
         .map((o) => {
+          if (o.kind.kind === 'wall_opening') {
+            // Tour prims are boxes: custom opening = bbox hole, no leaf.
+            return { el: o, kind: o.kind.kind, offset: o.kind.offset_along_wall,
+              width: openingWidth(o.kind.shape),
+              oHeight: openingHeight(o.kind.shape), sill: o.kind.sill_height };
+          }
           const ok = o.kind as Extract<ElementState['kind'], { kind: 'door' | 'window' }>;
           const ot = typeById(ok.type_id);
           return {
@@ -221,7 +229,7 @@ export function buildTourData(state: ProjectState): ClientTourData {
             // box is wrong, so tag the sphere prim's door index.
             (prims[prims.length - 1] as { d?: number }).d = doorIndex;
           }
-        } else {
+        } else if (op.kind === 'window') {
           box(f, op.el, 'window', op.width, op.oHeight, leafDepth, cx, cy, 0);
           box(f, op.el, 'frame', op.width, frameW, frameDepth,
             cx, op.sill + frameW / 2, 0);
@@ -230,12 +238,14 @@ export function buildTourData(state: ProjectState): ClientTourData {
               frameDepth * 0.8, cx, cy, 0);
           }
         }
-        for (const sideSign of [-1, 1]) {
-          box(f, op.el, 'frame', frameW, op.oHeight, frameDepth,
-            cx + sideSign * (op.width / 2 - frameW / 2), cy, 0);
+        if (op.kind !== 'wall_opening') {
+          for (const sideSign of [-1, 1]) {
+            box(f, op.el, 'frame', frameW, op.oHeight, frameDepth,
+              cx + sideSign * (op.width / 2 - frameW / 2), cy, 0);
+          }
+          box(f, op.el, 'frame', op.width, frameW, frameDepth,
+            cx, op.sill + op.oHeight - frameW / 2, 0);
         }
-        box(f, op.el, 'frame', op.width, frameW, frameDepth,
-          cx, op.sill + op.oHeight - frameW / 2, 0);
         cursor = op.offset + op.width;
       }
       const tail = length - cursor;
