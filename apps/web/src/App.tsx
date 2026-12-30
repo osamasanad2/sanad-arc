@@ -57,6 +57,8 @@ import SheetsPanel from './shell/SheetsPanel';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import WallOpeningEditor from './shell/WallOpeningEditor';
+import { ErrorList } from './shell/ErrorList';
+import { pushError } from './shell/errorStore';
 import {
   OPENING_SHAPES, normaliseDrawn, openingArea, openingHeight, openingOutline,
   openingShapeLabel, openingWidth, presetShape, resizeShape,
@@ -504,7 +506,16 @@ export default function App(): JSX.Element {
     setLayout(defaultLayout(layoutKnown.tabIds));
   }, [layoutKnown]);
   const suppressClickRef = useRef(false);
-  const [hint, setHint] = useState<string | null>(null);
+  const [hint, setHintRaw] = useState<string | null>(null);
+  // SA-081: rejection/failure hints are also recorded in the error
+  // list below everything, so they never vanish silently.
+  const setHint = useCallback((text: string | null) => {
+    setHintRaw(text);
+    if (text && /reject|رفض|تعذّر|تعذر|تالف|corrupt|Could not|could not|failed|فشل|error|خطأ|غير صالح|تداخل|collapses|ينهار|NotImplemented|open loop|closed loop|مفتوح|غير مغلق|self-intersect|متقاطع|too large|كبير جدًا|needs at least|Create project first|أنشئ مشروع/.test(text)) {
+      pushError(/NotImplemented/.test(text) ? 'warning' : 'error', text,
+        lang === 'ar' ? 'أداة' : 'Tool');
+    }
+  }, [lang]);
   const [savedLocally, setSavedLocally] = useState(false);
   // Shell state
   const [activeTab, setActiveTab] = useState<TabId>('architecture');
@@ -782,6 +793,36 @@ export default function App(): JSX.Element {
     const hit = map.find(([code]) => rawError.includes(code));
     return hit ? `${hit[1]} (${rawError})` : rawError;
   })() : rawError;
+
+  // SA-081: core rejections and engineering warnings are recorded in
+  // the error list below everything (grouped duplicates, click to
+  // locate). The status bar keeps showing the latest one briefly.
+  const recordedErrorRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (error && recordedErrorRef.current !== error) {
+      recordedErrorRef.current = error;
+      pushError(/NotImplemented/.test(error) ? 'warning' : 'error', error,
+        lang === 'ar' ? 'نواة Sanad Core' : 'Sanad Core',
+        selectedIds[0] ?? null);
+    }
+    if (!error) recordedErrorRef.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error]);
+  const recordedWarningsRef = useRef<string>('');
+  useEffect(() => {
+    const warnings = liveState?.warnings ?? [];
+    const key = warnings.map((w) => `${w.code}:${w.element_id}`).join('|');
+    if (key && key !== recordedWarningsRef.current) {
+      recordedWarningsRef.current = key;
+      for (const w of warnings) {
+        pushError(w.severity === 'error' ? 'error' : 'warning',
+          `${w.element_name} · ${w.message} (${w.code})`,
+          lang === 'ar' ? 'تحذير هندسي' : 'Engineering warning', w.element_id);
+      }
+    }
+    if (!key) recordedWarningsRef.current = '';
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveState?.warnings]);
 
   const defaults = useMemo(() => {
     if (!state) return null;
@@ -7175,6 +7216,30 @@ export default function App(): JSX.Element {
           <span className="ms-auto font-mono" dir="ltr">{s.revision} {response?.revision}</span>
         )}
       </footer>
+
+      {/* SA-081: قائمة الأخطاء — error list below everything */}
+      <ErrorList ar={lang === 'ar'} onLocate={(id) => {
+        setSelection([id]); openProperties();
+        const el = state?.elements.find((e) => e.id === id);
+        const k = el?.kind as unknown as Record<string, unknown> | undefined;
+        const pts: { x: number; y: number }[] = [];
+        const add = (v: unknown) => {
+          if (v && typeof v === 'object' && 'x' in v && 'y' in v) {
+            pts.push(v as { x: number; y: number });
+          }
+        };
+        if (k) { add(k.start); add(k.end); add(k.position); add(k.location);
+          if (Array.isArray(k.boundary)) k.boundary.forEach(add); }
+        if (pts.length) {
+          const cx = pts.reduce((a, q) => a + q.x, 0) / pts.length;
+          const cy = pts.reduce((a, q) => a + q.y, 0) / pts.length;
+          setView((v) => {
+            const scale = Math.max(v.scale, 60);
+            return { scale, ox: window.innerWidth / 2 - cx * scale,
+              oy: window.innerHeight / 2 + cy * scale };
+          });
+        }
+      }} />
 
       <Dialogs kind={dialog} s={s} t={t} error={error} onClose={() => setDialog(null)}
         execute={execute} onCreateProject={createProject} hasProject={hasProject}
