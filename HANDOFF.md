@@ -2,6 +2,11 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## Publish update — 2026-12-30 (SA-077 design & UX polish)
+
+- SA-077 polish wave on `task/SA-077-design-ux-polish`: header/ribbon/panel/empty-state/loading/status-bar presentation only, all SA-073..076 behaviour preserved. Record: `docs/development/tasks/SA-077.md`.
+- Next mighty-ideas queue: Sketch-to-BIM preview-approve → Clash with proposed fixes → live sun/heat simulation → smart components → generative massing alternatives.
+
 ## Publish update — 2026-12-30 (SA-073–SA-076)
 
 - SA-062–SA-072 are already published on `main` (PRs #59–#63; `main` at `b91851f` before this publish).

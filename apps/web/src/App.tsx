@@ -3597,7 +3597,7 @@ export default function App(): JSX.Element {
   const toolFamily = TOOL_FAMILY[tool];
   const familyTypes = toolFamily
     ? (state?.types ?? []).filter((ty) => ty.kind.family === toolFamily) : [];
-  const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
+  const qatBtn = 'sa-qat-btn rounded-lg p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   // SA-076 dockable panels: content is the existing Browser /
   // Properties / Modify UI unchanged; DockPanel + layout decide
@@ -3745,7 +3745,7 @@ export default function App(): JSX.Element {
         }} />
 
       {/* Title + quick-access bar */}
-      <header className="relative flex shrink-0 flex-nowrap items-center gap-3 overflow-hidden bg-slate-900 px-3 py-1.5 text-white max-[1100px]:gap-1.5 max-[1100px]:px-2">
+      <header className="sa-header relative flex shrink-0 flex-nowrap items-center gap-2.5 overflow-hidden bg-slate-900 px-3 py-1.5 text-white max-[1100px]:gap-1.5 max-[1100px]:px-2">
         <span className="flex shrink-0 items-center gap-2 font-semibold">
           <LogoMark size={22} />
           <span className="max-[640px]:hidden">Sanad Arc{rtl ? ' — سند آرك' : ''}</span>
@@ -3806,14 +3806,14 @@ export default function App(): JSX.Element {
           </button>
         </div>
         <button type="button" onClick={() => setPaletteOpen(true)}
-          className="ms-2 hidden items-center gap-2 rounded bg-slate-800 px-3 py-1 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
+          className="sa-search-btn ms-2 hidden shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-slate-800 px-3 py-1.5 text-[13px] text-slate-300 hover:bg-slate-700 min-[1101px]:flex">
           <Icon name="search" size={15} /> {s.searchCommands}
         </button>
         <button type="button" onClick={() => setVoiceOpen(true)} aria-pressed={voiceOpen}
           title={s.toolTips.voiceTool ?? s.tools.voiceTool} aria-label={s.tools.voiceTool}
           className="ms-2 flex shrink-0 items-center gap-1.5 rounded-full bg-slate-800 px-2.5 py-1 text-[13px] font-semibold text-slate-100 hover:bg-slate-700">
           <Icon name="mic" size={15} />
-          <span className="max-[1100px]:hidden">{s.tools.voiceTool}</span>
+          <span className="sa-header-label max-[1100px]:hidden">{s.tools.voiceTool}</span>
         </button>
         <button type="button" disabled={!hasProject} aria-pressed={historyOpen}
           title={s.designHistoryTip} aria-label={s.tools.designHistory}
@@ -3836,7 +3836,7 @@ export default function App(): JSX.Element {
           title={ls.customiseTip} aria-label={ls.customise}
           className="ms-2 flex shrink-0 items-center gap-1.5 rounded-full bg-slate-800 px-2.5 py-1 text-[13px] font-semibold text-slate-100 hover:bg-slate-700">
           <Icon name="settings" size={15} />
-          <span className="max-[1100px]:hidden">{ls.customise}</span>
+          <span className="sa-header-label max-[1100px]:hidden">{ls.customise}</span>
         </button>
         <button type="button" aria-pressed={dark}
           title={dark ? t.lightMode : t.darkMode} aria-label={dark ? t.lightMode : t.darkMode}
@@ -4533,12 +4533,30 @@ export default function App(): JSX.Element {
               </p>
             )}
             {!response && !loadError && (
-              <p className="p-6 text-sm text-slate-500">{t.loading}</p>
+              <div className="flex h-full flex-col items-center justify-center gap-3 p-6" role="status" aria-live="polite">
+                <span className="sa-spinner" aria-hidden="true" />
+                <p className="text-sm font-medium text-slate-500">{t.loading}</p>
+              </div>
             )}
             {response && state && !state.initialized && (
-              <div className="pointer-events-none flex h-full flex-col items-center justify-center gap-2 px-6 text-center"
+              <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center"
                 dir={rtl ? 'rtl' : 'ltr'}>
-                <p className="text-sm text-slate-500">{s.emptyCanvasHint}</p>
+                <div className="sa-empty-card pointer-events-auto flex max-w-md flex-col items-center gap-3 px-6 py-6">
+                  <LogoMark size={44} />
+                  <p className="text-[15px] font-semibold text-slate-700">{s.noProject}</p>
+                  <p className="text-sm leading-relaxed text-slate-500">{s.emptyCanvasHint.replace(/^[^.]*\.\s*/, '')}</p>
+                  <div className="mt-1 flex flex-wrap justify-center gap-2">
+                    <button type="button" onClick={() => dispatchAction('new')}
+                      className="sa-accent-bg rounded-lg px-4 py-2 text-sm font-semibold shadow-sm">
+                      {s.tools.new} <span className="opacity-75" dir="ltr">(Ctrl+N)</span>
+                    </button>
+                    <button type="button" onClick={() => dispatchAction('open')}
+                      className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
+                      {s.tools.open} <span className="opacity-60" dir="ltr">(Ctrl+O)</span>
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-400">{s.searchCommands}</p>
+                </div>
                 {(error || hint) && (
                   <p className="max-w-md rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700"
                     role="alert" dir={error ? 'ltr' : undefined}>
@@ -5466,7 +5484,7 @@ export default function App(): JSX.Element {
       )}
 
       {/* Status bar */}
-      <footer className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
+      <footer className="sa-statusbar flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-300 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
         <span className="flex gap-1 min-[1101px]:hidden">
           <button type="button" aria-pressed={browserOpen}
             onClick={() => { setBrowserOpen(!browserOpen); setPropsOpen(false); }}
