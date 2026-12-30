@@ -357,3 +357,92 @@ button:disabled { cursor: not-allowed; }
 .dark .border-red-200, .dark .border-red-300 { border-color: #7f1d1d !important; }
 .dark .border-amber-200, .dark .border-amber-300 { border-color: #92400e !important; }
 .dark input::placeholder, .dark textarea::placeholder { color: var(--sa-muted); }
+
+/* SA-077 design & UX polish wave.
+   Audit findings (phone 390px + laptop 1400px, dark default):
+   header search label wrapped into a tall 3-line box and the
+   language select clipped off-screen; ribbon labels broke mid-word
+   ("Compone nts"); group captions floated far below tools; empty
+   canvas was one plain sentence with no action; loading was plain
+   text; phone touch targets ~28px; status bar crowded/truncated.
+   This layer is presentation-only: every SA-073..076 control and
+   behaviour is preserved. */
+.sa-header {
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.35), 0 6px 18px rgba(2, 12, 24, 0.25);
+}
+.sa-header select { max-width: 8.5rem; text-overflow: ellipsis; }
+.sa-search-btn { border: 1px solid rgba(148, 175, 201, 0.35); transition: background-color .12s ease, border-color .12s ease; }
+.sa-search-btn:hover { border-color: rgba(125, 211, 252, 0.65); }
+.sa-qat-btn { min-width: 32px; min-height: 32px; display: inline-flex; align-items: center; justify-content: center; transition: background-color .12s ease, transform .08s ease; }
+.sa-qat-btn:active:not(:disabled) { transform: translateY(1px); }
+
+/* Ribbon: labels wrap on word boundaries only, tools read as cards. */
+.sa-ribbon-tool { transition: background-color .12s ease, box-shadow .12s ease, transform .08s ease; }
+.sa-ribbon-tool:hover:not(:disabled) { box-shadow: var(--sa-shadow-sm); transform: translateY(-1px); }
+.sa-ribbon-tool:active:not(:disabled) { transform: translateY(0); }
+.sa-ribbon-tool-active { box-shadow: inset 0 0 0 1px var(--sa-accent), var(--sa-shadow-sm); }
+.sa-ribbon-tool-label { overflow-wrap: normal; word-break: normal; hyphens: none; text-wrap: balance; }
+.sa-ribbon-tab { position: relative; transition: background-color .12s ease, color .12s ease; }
+.sa-ribbon-tab[aria-selected="true"]::after {
+  content: ""; position: absolute; inset-inline: 10px; bottom: -1px; height: 2px;
+  border-radius: 2px 2px 0 0; background: var(--sa-accent);
+}
+.sa-group-label { border-top: 1px solid var(--sa-border); margin-top: 2px; }
+
+/* Dock panel title bars: one consistent, grabbable header. */
+.sa-dock-title {
+  background: linear-gradient(180deg, var(--sa-surface-2), var(--sa-surface-3));
+  min-height: 32px;
+}
+.sa-dock-btn { min-width: 26px; min-height: 26px; display: inline-flex; align-items: center; justify-content: center; }
+.sa-props-head { border-bottom: 1px solid rgba(0, 0, 0, 0.18); }
+
+/* Empty canvas: guidance card with the two real first actions. */
+.sa-empty-card {
+  background: var(--sa-surface);
+  border: 1px solid var(--sa-border);
+  border-radius: 16px;
+  box-shadow: var(--sa-shadow-md);
+}
+.dark .sa-empty-card .text-slate-700 { color: var(--sa-text) !important; }
+.dark .sa-empty-card .text-slate-500 { color: var(--sa-text-2) !important; }
+.dark .sa-empty-card .text-slate-400 { color: var(--sa-muted) !important; }
+.dark .sa-empty-card .border-slate-300 { border-color: var(--sa-border-strong) !important; }
+.dark .sa-empty-card .hover\:bg-slate-50:hover { background-color: var(--sa-surface-2) !important; }
+
+/* Loading feedback. */
+.sa-spinner {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid var(--sa-border);
+  border-top-color: var(--sa-accent);
+  animation: sa-spin 0.8s linear infinite;
+}
+@keyframes sa-spin { to { transform: rotate(360deg); } }
+
+/* Status bar: calmer separators, clearer pressed snap toggles. */
+.sa-statusbar { box-shadow: 0 -1px 0 rgba(0,0,0,.25); }
+.sa-statusbar button { transition: background-color .12s ease; }
+.sa-statusbar button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px rgba(125,211,252,.7); }
+
+/* Dialogs/panels entering: gentle rise, no layout shift. */
+@keyframes sa-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+[role="dialog"] { animation: sa-rise .16s ease-out; }
+
+/* Phone: real touch targets, header never clips its last control. */
+@media (max-width: 1100px) {
+  .sa-qat-btn { min-width: 36px; min-height: 36px; }
+  .sa-ribbon-tool { min-height: 62px; }
+  .sa-dock-btn { min-width: 32px; min-height: 32px; }
+  .sa-statusbar button { min-height: 32px; padding-inline: 10px; }
+  .sa-header select { max-width: 6.2rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sa-spinner { animation-duration: 2.4s; }
+  .sa-ribbon-tool, .sa-qat-btn, [role="dialog"] { transition: none; animation: none; }
+  .sa-ribbon-tool:hover:not(:disabled) { transform: none; }
+}
+@media (max-width: 1520px) {
+  .sa-header-label { display: none; }
+  .sa-header select { max-width: 7rem; }
+}

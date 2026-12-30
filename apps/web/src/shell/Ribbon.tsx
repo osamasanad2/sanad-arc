@@ -64,14 +64,14 @@ export function RibbonButton({ tool, p, small }: {
       aria-pressed={active || undefined}
       data-ribbon-action={tool.action ?? ''}
       onClick={() => tool.action && p.onAction(tool.action)}
-      className={`flex shrink-0 flex-col items-center justify-start gap-0.5 rounded px-1.5 py-1 text-center leading-tight transition-colors ${
-        small ? 'w-14' : 'w-[68px]'
-      } ${active ? 'bg-sky-100 text-sky-900 ring-1 ring-sky-400' : 'text-slate-700 hover:bg-slate-100'} ${
+      className={`sa-ribbon-tool flex min-h-[58px] shrink-0 flex-col items-center justify-start gap-1 rounded-lg px-1.5 py-1.5 text-center leading-tight ${
+        small ? 'w-14' : 'w-[74px]'
+      } ${active ? 'sa-ribbon-tool-active bg-sky-100 text-sky-900 ring-1 ring-sky-400' : 'text-slate-700 hover:bg-slate-100'} ${
         disabled ? 'cursor-not-allowed opacity-40 hover:bg-transparent' : ''
       }`}
     >
       <Icon name={tool.icon} size={small ? 20 : 24} />
-      <span className="w-full break-words text-[11px]">{p.s.tools[tool.id]}</span>
+      <span className="sa-ribbon-tool-label w-full text-[11px] font-medium">{p.s.tools[tool.id]}</span>
       {tool.planned && <span className="text-[9px] font-medium text-slate-400">{tool.planned}</span>}
     </button>
   );
@@ -96,7 +96,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
   const visiblePanels = tab.panels.filter(
     (panel) => !(p.hiddenGroups ?? []).includes(`${tab.id}:${panel.id}`));
   return (
-    <div className="shrink-0 border-b border-slate-300 bg-slate-50">
+    <div className="sa-ribbon shrink-0 border-b border-slate-300 bg-slate-50">
       <div className="flex items-end gap-0.5 overflow-x-auto px-2 pt-1" role="tablist">
         {stripTabs.map((t) => (
           <button
@@ -105,7 +105,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
             role="tab"
             aria-selected={t.id === p.activeTab}
             onClick={() => p.onTab(t.id)}
-            className={`shrink-0 whitespace-nowrap rounded-t px-3 py-1.5 text-[13px] ${
+            className={`sa-ribbon-tab shrink-0 whitespace-nowrap rounded-t-lg px-3 py-1.5 text-[13px] ${
               t.id === 'file' && p.fileMenuOpen
                 ? 'bg-sky-700 font-semibold text-white hover:bg-sky-800'
                 : t.id === 'file'
@@ -135,7 +135,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
                 <RibbonButton key={`${panel.id}-${tool.id}`} tool={tool} p={p} />
               ))}
             </div>
-            <div className="pt-0.5 text-center text-[10px] uppercase tracking-wide text-slate-400">
+            <div className="sa-group-label pt-1 text-center text-[10px] font-semibold uppercase tracking-wider text-slate-400">
               {p.s.panels[panel.id]}
             </div>
           </div>

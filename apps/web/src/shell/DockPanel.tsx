@@ -35,7 +35,7 @@ export interface DockPanelProps {
 }
 
 const headerBtn =
-  'shrink-0 rounded px-1 py-0.5 text-[13px] leading-none text-slate-500 hover:bg-slate-200 hover:text-slate-800';
+  'sa-dock-btn shrink-0 rounded-md px-1.5 py-1 text-[13px] leading-none text-slate-500 hover:bg-slate-200 hover:text-slate-800';
 
 export default function DockPanel(p: DockPanelProps): JSX.Element {
   const { layout: lay, strings: ls } = p;
@@ -139,7 +139,7 @@ export default function DockPanel(p: DockPanelProps): JSX.Element {
       data-testid={`dock-header-${p.id}`}
       title={p.narrow ? undefined : ls.dragTip}
       onPointerDown={startDrag}
-      className={`flex shrink-0 select-none items-center gap-1 bg-slate-100 px-1.5 py-1 dark:bg-slate-800 ${
+      className={`sa-dock-title flex shrink-0 select-none items-center gap-1 bg-slate-100 px-1.5 py-1 dark:bg-slate-800 ${
         p.inlineHeader ? 'border-e border-slate-300' : 'border-b border-slate-300'
       } ${p.narrow ? '' : 'cursor-grab touch-none active:cursor-grabbing'}`}
     >
