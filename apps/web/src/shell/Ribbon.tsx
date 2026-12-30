@@ -1,5 +1,6 @@
 // SA-019 ribbon: tab strip + grouped panels. Planned tools render
 // disabled with a milestone tooltip; live tools dispatch real actions.
+import { useEffect, useRef } from 'react';
 import { Icon } from './icons';
 import { NO_PROJECT_ACTIONS, RIBBON, type RibbonTool, type TabId } from './ribbonConfig';
 import type { ShellStrings } from './i18n-shell';
@@ -24,6 +25,13 @@ export interface RibbonProps {
   hiddenTabs?: string[];
   hiddenGroups?: string[];
   allGroupsHiddenText?: string;
+  /** SA-080 contextual Sketch tab: present only while sketching,
+   *  highlighted like Revit's contextual tab; body swaps to the
+   *  Sketch panels while selected. */
+  sketchLabel?: string | null;
+  sketchSelected?: boolean;
+  onSketchTab?: () => void;
+  sketchPanel?: React.ReactNode;
 }
 
 function toolState(
@@ -78,6 +86,15 @@ export function RibbonButton({ tool, p, small }: {
 }
 
 export default function Ribbon(p: RibbonProps): JSX.Element {
+  // SA-080: on phone the tab strip may be scrolled away when the
+  // contextual Sketch tab appears — bring it into view (owner must
+  // see Finish/Cancel + Draw tools immediately).
+  const sketchTabRef = useRef<HTMLButtonElement | null>(null);
+  const sketchLabel = p.sketchLabel;
+  useEffect(() => {
+    if (sketchLabel) sketchTabRef.current?.scrollIntoView(
+      { inline: 'start', block: 'nearest' });
+  }, [sketchLabel]);
   // SA-076: honour the owner's tab order/visibility. If the active
   // tab was hidden, fall back to the first visible ribbon tab so the
   // ribbon body never strands on a hidden tab.
@@ -98,19 +115,31 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
   return (
     <div className="sa-ribbon shrink-0 border-b border-slate-300 bg-slate-50">
       <div className="flex items-end gap-0.5 overflow-x-auto px-2 pt-1" role="tablist">
+        {p.sketchLabel && (
+          <button type="button" role="tab" aria-selected={Boolean(p.sketchSelected)}
+            ref={sketchTabRef}
+            data-testid="sketch-context-tab" onClick={p.onSketchTab}
+            className={`sa-ribbon-tab shrink-0 whitespace-nowrap rounded-t-lg px-3 py-1.5 text-[13px] font-bold ${
+              p.sketchSelected
+                ? 'border border-b-0 border-emerald-400 bg-emerald-600 text-white'
+                : 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200 dark:bg-emerald-900 dark:text-emerald-100'
+            }`}>
+            ✎ {p.sketchLabel}
+          </button>
+        )}
         {stripTabs.map((t) => (
           <button
             key={t.id}
             type="button"
             role="tab"
-            aria-selected={t.id === p.activeTab}
+            aria-selected={t.id === p.activeTab && !p.sketchSelected}
             onClick={() => p.onTab(t.id)}
             className={`sa-ribbon-tab shrink-0 whitespace-nowrap rounded-t-lg px-3 py-1.5 text-[13px] ${
               t.id === 'file' && p.fileMenuOpen
                 ? 'bg-sky-700 font-semibold text-white hover:bg-sky-800'
                 : t.id === 'file'
                   ? 'font-semibold text-sky-800 hover:bg-sky-100'
-                  : t.id === p.activeTab
+                   : t.id === p.activeTab && !p.sketchSelected
                   ? 'border border-b-0 border-slate-300 bg-white font-medium text-slate-900'
                   : 'text-slate-600 hover:bg-slate-200/70'
             } ${t.id === 'file' && p.fileMenuOpen ? 'ring-2 ring-sky-300' : ''}`}
@@ -119,6 +148,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
           </button>
         ))}
       </div>
+      {p.sketchSelected && p.sketchPanel ? p.sketchPanel : (
       <div className="flex items-stretch gap-1 overflow-x-auto border-t border-slate-300 bg-white px-2 py-1">
         {visiblePanels.length === 0 && (
           <div className="flex items-center px-2 py-3 text-[13px] text-slate-500">
@@ -141,6 +171,7 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
           </div>
         ))}
       </div>
+      )}
     </div>
   );
 }

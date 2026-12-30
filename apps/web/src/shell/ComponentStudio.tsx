@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { decodeSanad, downloadSanad, encodeSanad } from './sanadFormat';
 import { BIM_CATEGORIES } from './ComponentTypePicker';
+import { ellipsePoints, regularPolygon } from './sketchGeometry';
 
 export type StudioShape = 'box' | 'cylinder' | 'sphere' | 'cone' | 'torus'
   | 'wedge' | 'wheel' | 'prism' | 'lathe';
@@ -148,12 +149,17 @@ const PRIMITIVES: { shape: StudioShape; en: string; ar: string; size: [number, n
   { shape: 'torus', en: 'Torus', ar: 'حلقة', size: [0.7, 0.7, 0.25] },
   { shape: 'wedge', en: 'Wedge', ar: 'إسفين', size: [0.8, 0.6, 0.5] },
 ];
-type SketchTool = 'select' | 'line' | 'rect' | 'circle' | 'arc' | 'polygon' | 'spline';
+type SketchTool = 'select' | 'line' | 'rect' | 'circle' | 'arc' | 'polygon' | 'spline'
+  | 'ellipse' | 'ellipsePartial' | 'polyInscribed' | 'polyCircumscribed';
 const SKETCH: { id: SketchTool; en: string; ar: string }[] = [
   { id: 'select', en: 'Select / Move', ar: 'تحديد / نقل' },
   { id: 'line', en: 'Line', ar: 'خط' }, { id: 'rect', en: 'Rectangle', ar: 'مستطيل' },
   { id: 'circle', en: 'Circle', ar: 'دائرة' }, { id: 'arc', en: 'Arc', ar: 'قوس' },
   { id: 'polygon', en: 'Polygon', ar: 'مضلع' }, { id: 'spline', en: 'Spline', ar: 'منحنى' },
+  { id: 'polyInscribed', en: 'Inscribed Polygon', ar: 'مضلع داخلي' },
+  { id: 'polyCircumscribed', en: 'Circumscribed Polygon', ar: 'مضلع خارجي' },
+  { id: 'ellipse', en: 'Ellipse', ar: 'قطع ناقص' },
+  { id: 'ellipsePartial', en: 'Partial Ellipse', ar: 'قطع ناقص جزئي' },
 ];
 
 function part(name: string, shape: StudioShape, center: [number, number, number],
@@ -225,6 +231,7 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
   const [tool, setTool] = useState<SketchTool>('select');
   const [sketch, setSketch] = useState<[number, number][]>([]);
   const [extrudeDepth, setExtrudeDepth] = useState(0.5);
+  const [sketchSides, setSketchSides] = useState(6);
   const [arrayCount, setArrayCount] = useState(3);
   const [arraySpacing, setArraySpacing] = useState(0.8);
   const [loftTop, setLoftTop] = useState(0.4);
@@ -378,6 +385,25 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
       }
       setParts((ps) => [...ps, ...segs]);
       if (segs[0]) setSelectedId(segs[0].id);
+    } else if ((tool === 'ellipse' || tool === 'ellipsePartial'
+        || tool === 'polyInscribed' || tool === 'polyCircumscribed')
+        && pts.length >= 2) {
+      // SA-080 same Draw tools as the Sketch tab; extruded prism.
+      const P = (q: [number, number]) => ({ x: q[0], y: q[1] });
+      const shapePts = tool === 'polyInscribed' || tool === 'polyCircumscribed'
+        ? regularPolygon(P(pts[0]), P(pts[1]), sketchSides, tool === 'polyCircumscribed')
+        : ellipsePoints(P(pts[0]), P(pts[1]),
+            Math.max(0.01, Math.abs((pts[2]?.[1] ?? pts[0][1]) - pts[0][1])),
+            0, tool === 'ellipse' ? Math.PI * 2 : Math.PI);
+      const xs2 = shapePts.map((q) => q.x); const ys2 = shapePts.map((q) => q.y);
+      const w2 = Math.max(0.001, Math.max(...xs2) - Math.min(...xs2));
+      const d2 = Math.max(0.001, Math.max(...ys2) - Math.min(...ys2));
+      const cx2 = (Math.min(...xs2) + Math.max(...xs2)) / 2;
+      const cy2 = (Math.min(...ys2) + Math.max(...ys2)) / 2;
+      const part2 = part(`Extruded ${tool}`, 'prism',
+        [cx2, cy2, extrudeDepth / 2], [w2, d2, extrudeDepth], 'fabric');
+      part2.profile = shapePts.map((q) => [(q.x - cx2) / w2, (q.y - cy2) / d2]);
+      addPart(part2);
     } else if (tool === 'polygon' && pts.length >= 3) {
       const p = part('Extruded polygon', 'prism', [cx, cy, extrudeDepth / 2],
         [w, d, extrudeDepth], 'fabric');
@@ -388,8 +414,10 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
   };
   const addSketchPoint = (pt: [number, number]) => {
     const next = [...sketch, pt];
-    const need = tool === 'line' || tool === 'rect' || tool === 'circle' ? 2
-      : tool === 'arc' ? 3 : Infinity;
+    const need = tool === 'line' || tool === 'rect' || tool === 'circle'
+        || tool === 'polyInscribed' || tool === 'polyCircumscribed' ? 2
+      : tool === 'arc' || tool === 'ellipse' ? 3
+      : tool === 'ellipsePartial' ? 3 : Infinity;
     if (next.length >= need) finishSketch(next); else setSketch(next);
   };
   const onCanvasClick = (e: React.PointerEvent) => {
@@ -750,6 +778,9 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
               ))}
             </div>
             {num(L('Extrude / sweep depth m', 'عمق البثق م'), extrudeDepth, setExtrudeDepth)}
+            {(tool === 'polyInscribed' || tool === 'polyCircumscribed')
+              && num(L('Polygon sides', 'أضلاع المضلع'), sketchSides,
+                (v: number) => setSketchSides(Math.max(3, Math.min(64, Math.round(v) || 6))), 1)}
             <div className="mt-2 space-y-1.5 rounded-xl border border-cyan-300 p-2 dark:border-cyan-800">
               <div className="text-xs font-bold">{L('Precision (AutoCAD-style)', 'الدقة (بأسلوب AutoCAD)')}</div>
               <label className="flex items-center justify-between gap-2 text-xs">{L('Grid snap', 'التقاط الشبكة')}

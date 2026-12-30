@@ -48,7 +48,7 @@ impl MeshVertex {
 /// Core-built primitive payloads for `CreateMeshPrimitive`. `origin`
 /// is the minimum corner for box/plane and the base centre for
 /// cylinder; all dimensions in metres.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "primitive", rename_all = "snake_case")]
 pub enum MeshPrimitive {
     Box {
@@ -111,6 +111,14 @@ pub enum MeshPrimitive {
         rise: f64,
         segments: u32,
         rings: u32,
+    },
+    /// SA-080 sketched profile extruded vertically (mass / mesh
+    /// sketch finish). Profile is a closed plan ring in metres,
+    /// validated by `crate::sketch::validate_closed_loop`.
+    ExtrudedProfile {
+        profile: Vec<[f64; 2]>,
+        base_z: f64,
+        height: f64,
     },
 }
 
@@ -521,7 +529,7 @@ pub fn build_primitive(
     let v = |x: f64, y: f64, z: f64| {
         MeshVertex::new(x, y, z).map_err(|e| err("mesh.primitive_invalid", e))
     };
-    match *primitive {
+    match primitive.clone() {
         MeshPrimitive::Box { origin, size } => {
             let [sx, sy, sz] = [
                 positive("size x", size[0])?,
@@ -722,7 +730,35 @@ pub fn build_primitive(
             faces.push((0..ns).rev().map(|i|(nr*ns+i) as u32).collect());
             Ok((verts,faces))
         }
-
+        MeshPrimitive::ExtrudedProfile { profile, base_z, height } => {
+            let h = positive("height", height)?;
+            if !base_z.is_finite() {
+                return Err(err("mesh.primitive_invalid", "base_z must be finite"));
+            }
+            crate::sketch::validate_closed_loop(&profile).map_err(|code| {
+                err("mesh.profile_invalid", format!("sketched profile rejected: {code}"))
+            })?;
+            // Normalise winding to CCW so caps/sides face outward.
+            let mut ring = profile;
+            if crate::sketch::signed_area(&ring) < 0.0 {
+                ring.reverse();
+            }
+            let n = ring.len();
+            let mut verts = Vec::with_capacity(2 * n);
+            for dz in [0.0, h] {
+                for p in &ring {
+                    verts.push(v(p[0], p[1], base_z + dz)?);
+                }
+            }
+            let mut faces = Vec::with_capacity(n + 2);
+            for i in 0..n {
+                let j = (i + 1) % n;
+                faces.push(vec![i as u32, j as u32, (n + j) as u32, (n + i) as u32]);
+            }
+            faces.push((0..n).rev().map(|i| i as u32).collect());
+            faces.push((0..n).map(|i| (n + i) as u32).collect());
+            Ok((verts, faces))
+        }
     }
 }
 

@@ -63,9 +63,14 @@ import {
   type OpeningShapeTag,
 } from './opening';
 import {
-  SKETCH_MODES, arcPoints, chainSegments, circlePoints, rectanglePoints,
+  arcPoints, chainSegments, circlePoints, rectanglePoints,
   ringSegments, CIRCLE_WALL_SEGMENTS, type SketchMode,
+  DRAW_TOOLS, SKETCH_ERRORS, arcCenterEnds, arcStartEndRadius, arcTangent,
+  chainLength, ellipsePoints, filletArcPoints, joinChainsToLoop, offsetChain,
+  offsetRing, regularPolygon, ringArea, splinePoints, validateLoop,
+  type DrawTool, type SketchChain,
 } from './shell/sketchGeometry';
+import SketchTab, { type SketchModifyOp, type SketchOpts } from './shell/SketchTab';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
@@ -316,20 +321,6 @@ const SKETCH_MODE_LABELS: Record<SketchMode, { en: string; ar: string; glyph: st
   polyline: { en: 'Polyline', ar: 'خط متعدد', glyph: '⌁' },
   pickWalls: { en: 'Pick Walls', ar: 'اختر جدران', glyph: '▦' },
 };
-function SketchModePicker({ mode, lang, onPick }: {
-  mode: SketchMode; lang: Lang; onPick: (m: SketchMode) => void;
-}): JSX.Element {
-  return (<>
-    {SKETCH_MODES.map((m) => (
-      <button key={m} type="button" onClick={() => onPick(m)}
-        aria-pressed={mode === m}
-        className={`rounded-lg px-2.5 py-1 font-semibold ${mode === m ? 'bg-cyan-500' : 'bg-white/15'}`}>
-        {SKETCH_MODE_LABELS[m].glyph} {lang === 'ar' ? SKETCH_MODE_LABELS[m].ar : SKETCH_MODE_LABELS[m].en}
-      </button>
-    ))}
-  </>);
-}
-
 export default function App(): JSX.Element {
   const sessionRef = useRef<SanadSession | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -367,8 +358,7 @@ export default function App(): JSX.Element {
   const [sketchMode, setSketchMode] = useState<SketchMode>('line');
   // SA-066: sketch bar anchors directly under the active ribbon tool
   const ribbonWrapRef = useRef<HTMLDivElement | null>(null);
-  const [sketchAnchorX, setSketchAnchorX] = useState<number | null>(null);
-  const [sketchWallIds, setSketchWallIds] = useState<string[]>([]);
+  const [, setSketchWallIds] = useState<string[]>([]);
   // First click of rectangle/circle; clicks collected for arc.
   const [sketchAnchor, setSketchAnchor] = useState<Point | null>(null);
   const [arcClicks, setArcClicks] = useState<Point[]>([]);
@@ -518,21 +508,6 @@ export default function App(): JSX.Element {
   const [savedLocally, setSavedLocally] = useState(false);
   // Shell state
   const [activeTab, setActiveTab] = useState<TabId>('architecture');
-  useEffect(() => {
-    const measure = () => {
-      const wrap = ribbonWrapRef.current;
-      const btn = wrap?.querySelector<HTMLElement>(`[data-ribbon-action="tool:${tool}"]`);
-      if (!wrap || !btn) { setSketchAnchorX(null); return; }
-      const wr = wrap.getBoundingClientRect(); const br = btn.getBoundingClientRect();
-      const cx = br.left + br.width / 2 - wr.left;
-      setSketchAnchorX(wr.width > 560 ? Math.max(280, Math.min(wr.width - 280, cx)) : wr.width / 2);
-    };
-    measure();
-    const raf = requestAnimationFrame(measure);
-    window.addEventListener('resize', measure);
-    window.addEventListener('scroll', measure, true);
-    return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', measure); window.removeEventListener('scroll', measure, true); };
-  }, [tool, activeTab]);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   // SA-076: hiding the active ribbon tab falls back to a visible one.
   useEffect(() => {
@@ -582,6 +557,27 @@ export default function App(): JSX.Element {
   const [studioPreset, setStudioPreset] = useState<{ name: string; category: string } | null>(null);
   const [inPlace, setInPlace] = useState<ComponentChoice | null>(null);
   const [inPlacePoints, setInPlacePoints] = useState<Point[]>([]);
+  // SA-080 contextual Sketch session (Revit): while set, the Sketch
+  // tab shows + is selected; Finish/Cancel return to prevTab.
+  const [sketchCtx, setSketchCtx] = useState<
+    { target: 'wall' | 'floor' | 'roof' | 'ceiling' | 'component' | 'mass' | 'mesh';
+      prevTab: TabId } | null>(null);
+  const sketchCtxRef = useRef<typeof sketchCtx>(null);
+  sketchCtxRef.current = sketchCtx;
+  const activeTabRef = useRef<TabId>('architecture');
+  activeTabRef.current = activeTab;
+  const [sketchSelected, setSketchSelected] = useState(true);
+  const [drawTool, setDrawTool] = useState<DrawTool>('line');
+  const [sketchChains, setSketchChains] = useState<SketchChain[]>([]);
+  const [sketchClicks, setSketchClicks] = useState<Point[]>([]);
+  const [sketchOpts, setSketchOpts] = useState<SketchOpts>({
+    offsetOn: false, offset: 0.2, sides: 6, height: 3,
+    filletRadius: 0.3, modifyValue: 0.5, typedLength: '',
+  });
+  const [sketchModifyArm, setSketchModifyArm] = useState<SketchModifyOp | null>(null);
+  const [sketchModifyPick, setSketchModifyPick] = useState<
+    { chain: number; point: Point; axis?: Point } | null>(null);
+  const sketchHistoryRef = useRef<SketchChain[][]>([]);
   const [warningsOpen, setWarningsOpen] = useState(false);
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
@@ -1366,11 +1362,18 @@ export default function App(): JSX.Element {
   // SA-065 in-place component: sweep/extrude drawn in the main
   // project, created as a categorized component type + element via
   // the Command Bus (no studio window).
-  const finishInPlace = useCallback(() => {
-    if (!inPlace) return false;
-    const pts = inPlacePoints.filter((pt, i) => i === 0
-      || Math.hypot(pt.x - inPlacePoints[i - 1].x, pt.y - inPlacePoints[i - 1].y) > 1e-6);
-    const need = inPlace.shape === 'sweep' ? 2 : 3;
+  const finishInPlace = useCallback((ptsOverride?: Point[], heightOverride?: number) => {
+    // SA-080: sketched loop + Sketch-tab height; generic choice when
+    // the sketch was started without the type picker.
+    const choice: ComponentChoice = inPlace ?? {
+      name: lang === 'ar' ? 'مكون مرسوم' : 'Sketched Component',
+      category: 'Custom', mode: 'inplace', shape: 'extrude',
+      profileWidth: heightOverride ?? 0.5, profileHeight: heightOverride ?? 0.5,
+    };
+    const srcPts = ptsOverride ?? inPlacePoints;
+    const pts = srcPts.filter((pt, i) => i === 0
+      || Math.hypot(pt.x - srcPts[i - 1].x, pt.y - srcPts[i - 1].y) > 1e-6);
+    const need = choice.shape === 'sweep' ? 2 : 3;
     if (pts.length < need) {
       setHint(lang === 'ar' ? 'أكمل النقاط ثم Enter' : 'Keep clicking points, then Enter');
       return false;
@@ -1382,14 +1385,14 @@ export default function App(): JSX.Element {
     const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     const rel = pts.map((q) => ({ x: q.x - cx, y: q.y - cy }));
     const parts: CustomComponentDef['parts'] = [];
-    if (inPlace.shape === 'sweep') {
+    if (choice.shape === 'sweep') {
       for (let i = 0; i + 1 < rel.length; i++) {
         const a = rel[i]; const b = rel[i + 1];
         const len = Math.hypot(b.x - a.x, b.y - a.y);
         if (len < 0.01) continue;
         parts.push({ id: `s${i}`, name: `Sweep ${i + 1}`, shape: 'box',
-          center: [(a.x + b.x) / 2, (a.y + b.y) / 2, inPlace.profileHeight / 2],
-          size: [len + inPlace.profileWidth, inPlace.profileWidth, inPlace.profileHeight],
+          center: [(a.x + b.x) / 2, (a.y + b.y) / 2, (heightOverride ?? choice.profileHeight) / 2],
+          size: [len + choice.profileWidth, choice.profileWidth, heightOverride ?? choice.profileHeight],
           rotation: [0, 0, Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI],
           color: '#c98a2d', role: 'accent' });
       }
@@ -1397,21 +1400,21 @@ export default function App(): JSX.Element {
       const w = Math.max(0.05, Math.max(...xs) - Math.min(...xs));
       const d = Math.max(0.05, Math.max(...ys) - Math.min(...ys));
       parts.push({ id: 'e0', name: 'Extrusion', shape: 'prism',
-        center: [0, 0, inPlace.profileWidth / 2],
-        size: [w, d, inPlace.profileWidth], rotation: [0, 0, 0],
+        center: [0, 0, (heightOverride ?? choice.profileWidth) / 2],
+        size: [w, d, (heightOverride ?? choice.profileWidth)], rotation: [0, 0, 0],
         color: '#7c6aae', role: 'fabric',
         profile: rel.map((q) => [q.x / w, q.y / d] as [number, number]) });
     }
     if (!parts.length) return false;
     const width = Math.max(0.05, Math.max(...xs) - Math.min(...xs)
-      + (inPlace.shape === 'sweep' ? inPlace.profileWidth : 0));
+      + (choice.shape === 'sweep' ? choice.profileWidth : 0));
     const depth = Math.max(0.05, Math.max(...ys) - Math.min(...ys)
-      + (inPlace.shape === 'sweep' ? inPlace.profileWidth : 0));
-    const height = inPlace.shape === 'sweep'
-      ? inPlace.profileHeight : inPlace.profileWidth;
+      + (choice.shape === 'sweep' ? choice.profileWidth : 0));
+    const height = heightOverride ?? (choice.shape === 'sweep'
+      ? choice.profileHeight : choice.profileWidth);
     const def: CustomComponentDef = {
-      key: `inplace:${Date.now().toString(36)}`, name: inPlace.name,
-      category: inPlace.category, width, depth, height, parts };
+      key: `custom:inplace-${Date.now().toString(36)}`, name: choice.name,
+      category: choice.category, width, depth, height, parts };
     const typeId = crypto.randomUUID();
     const res = execute({ type: 'CreateType', id: typeId, name: def.name,
       kind: { family: 'component', component: def.key, width, depth, height,
@@ -1432,6 +1435,547 @@ export default function App(): JSX.Element {
     }
     return false;
   }, [inPlace, inPlacePoints, activeLevelId, baseLevelId, defaults, execute, t, lang]);
+
+  // ── SA-080 contextual Sketch session ──────────────────────────
+  // One session for every shape-based creation: wall, floor, roof,
+  // ceiling, in-place component, mass profile, mesh profile. The
+  // Sketch tab (Mode/Draw/Modify/Properties) replaces the old
+  // sketch-mode picker + sketch bar (SA-064/066–069 folded in).
+  const sketchTargetLabel = (target: NonNullable<typeof sketchCtx>['target']): string => {
+    const ar = lang === 'ar';
+    const labels: Record<string, [string, string]> = {
+      wall: ['Wall', 'جدار'], floor: ['Floor Slab', 'بلاطة أرضية'],
+      roof: ['Roof', 'سقف'], ceiling: ['Ceiling', 'سقف مستعار'],
+      component: [inPlace ? `Component · ${inPlace.name}` : 'Component',
+        inPlace ? `مكون · ${inPlace.name}` : 'مكون'],
+      mass: ['Mass', 'كتلة'], mesh: ['Mesh', 'مش'],
+    };
+    return labels[target][ar ? 1 : 0];
+  };
+  const startSketch = useCallback((target: NonNullable<typeof sketchCtx>['target']) => {
+    const prevTab = sketchCtxRef.current?.prevTab ?? activeTabRef.current;
+    setSketchCtx({ target, prevTab });
+    setSketchSelected(true);
+    setSketchChains([]); setSketchClicks([]);
+    setSketchModifyArm(null); setSketchModifyPick(null);
+    sketchHistoryRef.current = [];
+    setDrawTool('line');
+    setSketchOpts((o) => ({ ...o, height:
+      target === 'mass' ? 6 : target === 'mesh' ? 3
+      : target === 'component'
+        ? (inPlace?.shape === 'sweep' ? inPlace.profileHeight
+          : inPlace?.profileWidth ?? 0.5)
+        : o.height }));
+    setHint(lang === 'ar'
+      ? 'وضع الرسم: اختر أداة من تبويب «رسم» ثم انقر على المسقط — ✓ إنهاء أو ✗ إلغاء'
+      : 'Sketch mode: pick a Draw tool in the Sketch tab, click in plan — ✓ Finish or ✗ Cancel');
+  }, [lang, inPlace]);
+  const endSketch = useCallback((restoreTab = true) => {
+    const prev = sketchCtxRef.current?.prevTab;
+    setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
+    setSketchModifyArm(null); setSketchModifyPick(null);
+    sketchHistoryRef.current = [];
+    if (restoreTab && prev) setActiveTab(prev);
+    activateToolRef.current('select');
+  }, []);
+  const cancelSketch = useCallback(() => {
+    endSketch(true);
+    setHint(lang === 'ar' ? 'أُلغي الرسم — لم يُنشأ عنصر' : 'Sketch cancelled — no element created');
+  }, [endSketch, lang]);
+  const pushSketchHistory = useCallback(() => {
+    sketchHistoryRef.current = [...sketchHistoryRef.current.slice(-49),
+      sketchChains.map((c) => ({ pts: [...c.pts], closed: c.closed }))];
+  }, [sketchChains]);
+  const commitChain = useCallback((pts: Point[], closed: boolean): boolean => {
+    let out = pts.filter((pt, i) => i === 0
+      || Math.hypot(pt.x - pts[i - 1].x, pt.y - pts[i - 1].y) > 1e-6);
+    if (out.length < 2) return false;
+    if (sketchOpts.offsetOn && Math.abs(sketchOpts.offset) > 1e-9) {
+      const off = closed ? offsetRing(out, sketchOpts.offset)
+        : offsetChain(out, sketchOpts.offset);
+      if (!off) {
+        setHint(lang === 'ar' ? 'الإزاحة كبيرة جدًا — الشكل ينهار' : 'Offset too large — shape collapses');
+        return false;
+      }
+      out = off;
+    }
+    pushSketchHistory();
+    setSketchChains((cs) => [...cs, { pts: out, closed }]);
+    setSketchClicks([]);
+    return true;
+  }, [sketchOpts.offsetOn, sketchOpts.offset, pushSketchHistory, lang]);
+  const undoSketchSegment = useCallback(() => {
+    if (sketchClicks.length) { setSketchClicks((c) => c.slice(0, -1)); return; }
+    const hist = sketchHistoryRef.current;
+    if (hist.length) {
+      setSketchChains(hist[hist.length - 1]);
+      sketchHistoryRef.current = hist.slice(0, -1);
+    } else setSketchChains((cs) => cs.slice(0, -1));
+  }, [sketchClicks.length]);
+
+  const finishSketch = useCallback(() => {
+    const ctx = sketchCtxRef.current;
+    if (!ctx) return;
+    // Commit a pending line/spline chain first (Enter behaviour).
+    let chains = sketchChains;
+    if (sketchClicks.length >= 2 && (drawTool === 'line' || drawTool === 'spline')) {
+      const pts = drawTool === 'spline' ? splinePoints(sketchClicks) : sketchClicks;
+      const closes = Math.hypot(pts[pts.length - 1].x - pts[0].x,
+        pts[pts.length - 1].y - pts[0].y) <= 0.05;
+      chains = [...chains, { pts: closes ? pts.slice(0, -1) : pts, closed: closes }];
+      setSketchChains(chains); setSketchClicks([]);
+    }
+    const ar = lang === 'ar';
+    if (ctx.target === 'wall') {
+      if (!chains.length) {
+        setHint(ar ? 'ارسم خط جدار أولًا' : 'Draw a wall line first'); return;
+      }
+      let made = 0;
+      for (const c of chains) {
+        const segs = c.closed ? ringSegments(c.pts) : chainSegments(c.pts);
+        for (const [a, b] of segs) if (addWallSegment(a, b)) made++;
+      }
+      if (!made) { setHint(ar ? 'تعذّر إنشاء الجدران' : 'Could not create walls'); return; }
+      endSketch(true);
+      setHint(ar ? `أُنشئ ${made} جدارًا ✓` : `${made} wall(s) created ✓`);
+      return;
+    }
+    // Sweep components finish from an open path, not a loop.
+    if (ctx.target === 'component' && inPlace?.shape === 'sweep') {
+      const path = chains.flatMap((c) => c.pts);
+      if (path.length < 2) { setHint(ar ? 'ارسم مسار الكنس أولًا' : 'Draw the sweep path first'); return; }
+      if (finishInPlace(path, sketchOpts.height)) endSketch(true);
+      return;
+    }
+    const loop = joinChainsToLoop(chains);
+    if (!loop) {
+      setHint(SKETCH_ERRORS['sketch.open_loop'][ar ? 'ar' : 'en']); return;
+    }
+    const invalid = validateLoop(loop);
+    if (invalid) { setHint(SKETCH_ERRORS[invalid][ar ? 'ar' : 'en']); return; }
+    const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+    if (!levelId) { setHint(t.hintDefaultsFirst); return; }
+    if (ctx.target === 'floor' || ctx.target === 'roof' || ctx.target === 'ceiling') {
+      const family = ctx.target;
+      const polyType = chosenType(family);
+      if (!polyType) { setHint(t.hintDefaultsFirst); return; }
+      const kind = family === 'floor'
+        ? { kind: 'floor', type_id: polyType.id, level: levelId, boundary: loop }
+        : family === 'roof'
+          ? { kind: 'roof', type_id: polyType.id, level: levelId, boundary: loop,
+              shape: definesSlope ? 'gable' : 'flat',
+              pitch: definesSlope ? roofSlopeDeg * Math.PI / 180 : 0, elevation_offset: 0 }
+          : { kind: 'ceiling', type_id: polyType.id, level: levelId,
+              boundary: loop, elevation_offset: -0.3 };
+      const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(),
+        name: family === 'floor' ? 'Floor' : family === 'roof' ? 'Roof' : 'Ceiling', kind });
+      if (res?.status === 'ok') {
+        endSketch(true);
+        setHint(ar ? `أُنشئ العنصر ✓ (مساحة ${ringArea(loop).toFixed(2)} م²)`
+          : `${family} created ✓ (area ${ringArea(loop).toFixed(2)} m²)`);
+      } else setHint(res?.message ?? (ar ? 'رفضت النواة الحدود' : 'Core rejected the boundary'));
+      return;
+    }
+    if (ctx.target === 'component') {
+      if (finishInPlace(loop, sketchOpts.height)) endSketch(true);
+      return;
+    }
+    // Mass / mesh: core extrudes the validated profile.
+    const meshType = (state?.types ?? []).find((ty) => ty.kind.family === 'mesh')
+      ?? defaults?.mesh;
+    if (!meshType) { setHint(t.hintDefaultsFirst); return; }
+    const z = levelById(levelId)?.elevation ?? 0;
+    const count = (state?.elements ?? []).filter((e) => e.kind.kind === 'mesh').length + 1;
+    const id = crypto.randomUUID();
+    const res = execute({ type: 'CreateMeshPrimitive', id,
+      name: ctx.target === 'mass' ? `Mass ${count}` : `Mesh ${count}`,
+      type_id: meshType.id, level: levelId,
+      primitive: { primitive: 'extruded_profile',
+        profile: loop.map((pt) => [pt.x, pt.y]), base_z: z,
+        height: sketchOpts.height },
+      parameters: {} });
+    if (res?.status === 'ok') {
+      setSelectedId(id);
+      endSketch(true);
+      setHint(ar
+        ? `أُنشئت ${ctx.target === 'mass' ? 'الكتلة' : 'الشبكة'} بارتفاع ${sketchOpts.height} م ✓ — بدّل إلى 3D لرؤيتها`
+        : `${ctx.target === 'mass' ? 'Mass' : 'Mesh'} extruded ${sketchOpts.height} m ✓ — switch to 3D to see it`);
+    } else setHint(res?.message ?? (ar ? 'رفضت النواة المقطع' : 'Core rejected the profile'));
+  }, [sketchChains, sketchClicks, drawTool, lang, addWallSegment, endSketch,
+    inPlace, finishInPlace, sketchOpts.height, activeLevelId, baseLevelId,
+    defaults, t, chosenType, definesSlope, roofSlopeDeg, execute, state, levelById]);
+
+  // Nearest sketch chain to a point (Modify pick), with projection.
+  const nearestSketchChain = useCallback((p: Point):
+    { chain: number; d: number; proj: Point; seg: number } | null => {
+    let best: { chain: number; d: number; proj: Point; seg: number } | null = null;
+    sketchChains.forEach((c, ci) => {
+      const n = c.closed ? c.pts.length : c.pts.length - 1;
+      for (let i = 0; i < n; i++) {
+        const a = c.pts[i]; const b = c.pts[(i + 1) % c.pts.length];
+        const pr = segmentProjection(p, a, b);
+        if (!best || pr.d < best.d) best = { chain: ci, d: pr.d, proj: pr.point, seg: i };
+      }
+    });
+    return best;
+  }, [sketchChains]);
+
+  const applySketchModify = useCallback((op: SketchModifyOp, p: Point): boolean => {
+    const ar = lang === 'ar';
+    const tol = Math.max(0.4, 14 / view.scale);
+    const val = sketchOpts.modifyValue;
+    const replace = (idx: number, chain: SketchChain | null, extra?: SketchChain) => {
+      pushSketchHistory();
+      setSketchChains((cs) => {
+        const next = cs.filter((_, i) => i !== idx);
+        if (chain) next.splice(idx, 0, chain);
+        if (extra) next.push(extra);
+        return next;
+      });
+      setSketchModifyArm(null); setSketchModifyPick(null);
+    };
+    // Second-click ops (move/copy/mirror/align/join/trim/extend).
+    if (sketchModifyPick) {
+      const { chain: idx, point: pickPt, axis } = sketchModifyPick;
+      const c = sketchChains[idx];
+      if (!c) { setSketchModifyPick(null); return true; }
+      const centroid = c.pts.reduce((a, q) => ({
+        x: a.x + q.x / c.pts.length, y: a.y + q.y / c.pts.length }), { x: 0, y: 0 });
+      if (op === 'move' || op === 'copy') {
+        const d = { x: p.x - pickPt.x, y: p.y - pickPt.y };
+        const moved = { pts: c.pts.map((q) => ({ x: q.x + d.x, y: q.y + d.y })), closed: c.closed };
+        if (op === 'move') replace(idx, moved);
+        else replace(idx, c, moved);
+        return true;
+      }
+      if (op === 'mirror') {
+        if (!axis) { setSketchModifyPick({ chain: idx, point: pickPt, axis: p });
+          setHint(ar ? 'انعكاس: انقر النقطة الثانية لمحور الانعكاس' : 'Mirror: click the second axis point');
+          return true; }
+        const ux = p.x - axis.x; const uy = p.y - axis.y;
+        const l2 = ux * ux + uy * uy;
+        if (l2 < 1e-9) return true;
+        const reflect = (q: Point): Point => {
+          const tt = ((q.x - axis.x) * ux + (q.y - axis.y) * uy) / l2;
+          const proj = { x: axis.x + tt * ux, y: axis.y + tt * uy };
+          return { x: 2 * proj.x - q.x, y: 2 * proj.y - q.y };
+        };
+        replace(idx, { pts: c.pts.map(reflect), closed: c.closed });
+        return true;
+      }
+      if (op === 'align') {
+        // Align nearest vertex of the chain onto the clicked point.
+        let vi = 0; let vd = Infinity;
+        c.pts.forEach((q, i) => { const d = dist(q, pickPt); if (d < vd) { vd = d; vi = i; } });
+        const d = { x: p.x - c.pts[vi].x, y: p.y - c.pts[vi].y };
+        replace(idx, { pts: c.pts.map((q) => ({ x: q.x + d.x, y: q.y + d.y })), closed: c.closed });
+        return true;
+      }
+      if (op === 'join') {
+        const near = nearestSketchChain(p);
+        if (!near || near.chain === idx || near.d > tol) {
+          setHint(ar ? 'دمج: انقر خط رسم آخر' : 'Join: click another sketch line'); return true;
+        }
+        const other = sketchChains[near.chain];
+        const ends: [Point, Point][] = [
+          [c.pts[c.pts.length - 1], other.pts[0]],
+          [c.pts[c.pts.length - 1], other.pts[other.pts.length - 1]],
+          [c.pts[0], other.pts[0]],
+          [c.pts[0], other.pts[other.pts.length - 1]],
+        ];
+        let bi = 0; let bd = Infinity;
+        ends.forEach(([a, b], i) => { const d = dist(a, b); if (d < bd) { bd = d; bi = i; } });
+        const aPts = bi >= 2 ? [...c.pts].reverse() : [...c.pts];
+        const bPts = bi % 2 === 1 ? [...other.pts].reverse() : [...other.pts];
+        const joined = [...aPts, ...bPts.slice(dist(aPts[aPts.length - 1], bPts[0]) <= 0.05 ? 1 : 0)];
+        pushSketchHistory();
+        setSketchChains((cs) => [...cs.filter((_, i) => i !== idx && i !== near.chain),
+          { pts: joined, closed: c.closed && other.closed }]);
+        setSketchModifyArm(null); setSketchModifyPick(null);
+        return true;
+      }
+      if (op === 'trim' || op === 'extend') {
+        if (c.closed) { setHint(ar ? 'القص/المد للخطوط المفتوحة' : 'Trim/Extend work on open lines');
+          setSketchModifyArm(null); setSketchModifyPick(null); return true; }
+        if (op === 'extend') {
+          const head = c.pts[0]; const tail = c.pts[c.pts.length - 1];
+          const atTail = dist(p, tail) <= dist(p, head);
+          const from = atTail ? c.pts[c.pts.length - 2] : c.pts[1];
+          const end = atTail ? tail : head;
+          const dir = { x: end.x - from.x, y: end.y - from.y };
+          const l2 = dir.x * dir.x + dir.y * dir.y || 1;
+          const tt = Math.max(0, ((p.x - end.x) * dir.x + (p.y - end.y) * dir.y) / l2);
+          const newEnd = { x: end.x + dir.x * tt, y: end.y + dir.y * tt };
+          const pts = atTail ? [...c.pts.slice(0, -1), newEnd] : [newEnd, ...c.pts.slice(1)];
+          replace(idx, { pts, closed: false });
+          return true;
+        }
+        // Trim: keep the side of the cut nearest the pick point.
+        const near = nearestSketchChain(pickPt);
+        const seg = near?.seg ?? 0;
+        const cut = near?.proj ?? pickPt;
+        const keepHead = dist(pickPt, c.pts[0]) <= dist(pickPt, c.pts[c.pts.length - 1]);
+        const pts = keepHead
+          ? [...c.pts.slice(0, seg + 1), cut]
+          : [cut, ...c.pts.slice(seg + 1)];
+        if (pts.length >= 2) replace(idx, { pts, closed: false });
+        return true;
+      }
+      void centroid;
+      setSketchModifyPick(null);
+      return true;
+    }
+    // First click: pick the chain.
+    const near = nearestSketchChain(p);
+    if (!near || near.d > tol) {
+      setHint(ar ? 'انقر خط رسم موجودًا' : 'Click an existing sketch line');
+      return true;
+    }
+    const c = sketchChains[near.chain];
+    const centroid = c.pts.reduce((a, q) => ({
+      x: a.x + q.x / c.pts.length, y: a.y + q.y / c.pts.length }), { x: 0, y: 0 });
+    switch (op) {
+      case 'delete': replace(near.chain, null); return true;
+      case 'rotate': {
+        const ang = (val || 15) * Math.PI / 180;
+        const cs = Math.cos(ang); const sn = Math.sin(ang);
+        replace(near.chain, { closed: c.closed, pts: c.pts.map((q) => ({
+          x: centroid.x + (q.x - centroid.x) * cs - (q.y - centroid.y) * sn,
+          y: centroid.y + (q.x - centroid.x) * sn + (q.y - centroid.y) * cs })) });
+        return true;
+      }
+      case 'scale': {
+        const f = val > 0 && val !== 0.5 ? val : 1.25;
+        replace(near.chain, { closed: c.closed, pts: c.pts.map((q) => ({
+          x: centroid.x + (q.x - centroid.x) * f,
+          y: centroid.y + (q.y - centroid.y) * f })) });
+        return true;
+      }
+      case 'offset': {
+        const off = c.closed ? offsetRing(c.pts, val) : offsetChain(c.pts, val);
+        if (!off) { setHint(ar ? 'الإزاحة تنهار' : 'Offset collapses'); return true; }
+        replace(near.chain, c, { pts: off, closed: c.closed });
+        return true;
+      }
+      case 'split': {
+        if (c.closed) { setHint(ar ? 'التقسيم للخطوط المفتوحة' : 'Split works on open lines'); return true; }
+        const seg = near.seg; const cut = near.proj;
+        const a = [...c.pts.slice(0, seg + 1), cut];
+        const b = [cut, ...c.pts.slice(seg + 1)];
+        if (a.length >= 2 && b.length >= 2) replace(near.chain, { pts: a, closed: false },
+          { pts: b, closed: false });
+        return true;
+      }
+      case 'chamfer': case 'fillet': {
+        // Nearest corner of the chain.
+        let vi = -1; let vd = Infinity;
+        const idxs = c.closed ? c.pts.map((_, i) => i)
+          : c.pts.map((_, i) => i).slice(1, -1);
+        idxs.forEach((i) => { const d = dist(c.pts[i], p); if (d < vd) { vd = d; vi = i; } });
+        if (vi < 0) { setHint(ar ? 'لا ركن هنا' : 'No corner here'); return true; }
+        const n = c.pts.length;
+        const prev = c.pts[(vi - 1 + n) % n]; const corner = c.pts[vi];
+        const next = c.pts[(vi + 1) % n];
+        const d = Math.max(0.01, Math.abs(val) || 0.3);
+        let insert: Point[];
+        if (op === 'fillet') {
+          const arc = filletArcPoints(prev, corner, next, sketchOpts.filletRadius);
+          if (!arc) { setHint(ar ? 'تعذّر التدوير' : 'Fillet not possible here'); return true; }
+          insert = arc.slice(1, -1);
+        } else {
+          const toward = (from: Point, to: Point) => {
+            const l = dist(from, to) || 1;
+            const tt = Math.min(0.45, d / l);
+            return { x: from.x + (to.x - from.x) * tt, y: from.y + (to.y - from.y) * tt };
+          };
+          insert = [toward(corner, prev), toward(corner, next)];
+        }
+        const pts = [...c.pts.slice(0, vi), ...insert, ...c.pts.slice(vi + 1)];
+        replace(near.chain, { pts, closed: c.closed });
+        return true;
+      }
+      default: {
+        setSketchModifyPick({ chain: near.chain, point: near.proj });
+        setHint(ar ? 'انقر نقطة الوصول / المرجع' : 'Click the destination / reference point');
+        return true;
+      }
+    }
+  }, [lang, view.scale, sketchOpts.modifyValue, sketchOpts.filletRadius,
+    sketchModifyPick, sketchChains, nearestSketchChain, pushSketchHistory]);
+
+  // One plan click while sketching. Returns true when consumed.
+  const sketchClick = useCallback((p: Point, raw: Point): boolean => {
+    if (!sketchCtxRef.current) return false;
+    const ar = lang === 'ar';
+    if (sketchModifyArm) return applySketchModify(sketchModifyArm, raw);
+    const clicks = sketchClicks;
+    const tol = Math.max(0.25, 12 / view.scale);
+    switch (drawTool) {
+      case 'line': {
+        if (clicks.length >= 3 && dist(p, clicks[0]) <= tol) {
+          commitChain(clicks, true);
+          setHint(ar ? 'أُغلقت الحلقة — ✓ إنهاء' : 'Loop closed — ✓ Finish');
+          return true;
+        }
+        setSketchClicks([...clicks, p]);
+        return true;
+      }
+      case 'spline': {
+        if (clicks.length >= 3 && dist(p, clicks[0]) <= tol) {
+          commitChain(splinePoints(clicks), true);
+          setHint(ar ? 'أُغلق المنحنى — ✓ إنهاء' : 'Spline loop closed — ✓ Finish');
+          return true;
+        }
+        setSketchClicks([...clicks, p]);
+        return true;
+      }
+      case 'rectangle':
+        if (!clicks.length) { setSketchClicks([p]); return true; }
+        if (Math.abs(p.x - clicks[0].x) < 0.05 || Math.abs(p.y - clicks[0].y) < 0.05) {
+          setHint(ar ? 'المستطيل صغير جدًا' : 'Rectangle is too small'); return true;
+        }
+        commitChain(rectanglePoints(clicks[0], p), true);
+        return true;
+      case 'polyInscribed': case 'polyCircumscribed':
+        if (!clicks.length) { setSketchClicks([p]);
+          setHint(ar ? 'مضلع: انقر نقطة على الدائرة' : 'Polygon: click a point on the circle');
+          return true; }
+        commitChain(regularPolygon(clicks[0], p, sketchOpts.sides,
+          drawTool === 'polyCircumscribed'), true);
+        return true;
+      case 'circle':
+        if (!clicks.length) { setSketchClicks([p]); return true; }
+        commitChain(circlePoints(clicks[0], p), true);
+        return true;
+      case 'arcSER': case 'arcCenter': case 'arcFillet': {
+        const next = [...clicks, p];
+        if (next.length < 3) { setSketchClicks(next);
+          setHint(drawTool === 'arcCenter'
+            ? (ar ? 'قوس: المركز ثم البداية ثم النهاية' : 'Arc: centre, then start, then end')
+            : drawTool === 'arcFillet'
+              ? (ar ? 'تدوير: نقطة، الركن، نقطة' : 'Fillet arc: point, corner, point')
+              : (ar ? 'قوس: البداية، النهاية، ثم نقطة القوس' : 'Arc: start, end, then arc point'));
+          return true; }
+        const pts = drawTool === 'arcSER'
+          ? arcStartEndRadius(next[0], next[1], next[2])
+          : drawTool === 'arcCenter'
+            ? arcCenterEnds(next[0], next[1], next[2])
+            : filletArcPoints(next[0], next[1], next[2], sketchOpts.filletRadius);
+        if (!pts) { setHint(ar ? 'لا قوس من هذه النقاط' : 'No arc fits those points');
+          setSketchClicks([]); return true; }
+        commitChain(pts, false);
+        return true;
+      }
+      case 'arcTangent': {
+        // Tangent to the last chain end when starting there;
+        // otherwise clicks are start → tangent direction → end.
+        const last = sketchChains[sketchChains.length - 1];
+        if (!clicks.length && last && !last.closed && last.pts.length >= 2
+            && dist(p, last.pts[last.pts.length - 1]) <= tol * 2) {
+          setSketchClicks([last.pts[last.pts.length - 1],
+            last.pts[last.pts.length - 2]]);
+          setHint(ar ? 'قوس مماسي: انقر نقطة النهاية' : 'Tangent arc: click the end point');
+          return true;
+        }
+        const next = [...clicks, p];
+        if (next.length < 3) { setSketchClicks(next);
+          setHint(ar ? 'قوس مماسي: البداية، اتجاه المماس، النهاية'
+            : 'Tangent arc: start, tangent direction, end');
+          return true; }
+        const dir = { x: next[1].x - next[0].x, y: next[1].y - next[0].y };
+        // When seeded from a chain, clicks[1] is the previous point,
+        // so tangent direction is start - previous.
+        const seeded = last && dist(next[0], last.pts[last.pts.length - 1]) <= tol * 2
+          && dist(next[1], last.pts[last.pts.length - 2]) < 1e-9;
+        const pts = arcTangent(next[0],
+          seeded ? { x: -dir.x, y: -dir.y } : dir, next[2]);
+        if (!pts) { setHint(ar ? 'لا قوس مماسي' : 'No tangent arc fits');
+          setSketchClicks([]); return true; }
+        commitChain(pts, false);
+        return true;
+      }
+      case 'ellipse': case 'ellipsePartial': {
+        const next = [...clicks, p];
+        const need = drawTool === 'ellipse' ? 3 : 4;
+        if (next.length < need) { setSketchClicks(next);
+          setHint(ar ? 'قطع ناقص: المركز، نهاية المحور، نقطة المحور الأصغر'
+            : 'Ellipse: centre, axis end, minor-axis point');
+          return true; }
+        const axis = { x: next[1].x - next[0].x, y: next[1].y - next[0].y };
+        const al = Math.hypot(axis.x, axis.y) || 1;
+        const minor = Math.abs(((next[2].x - next[0].x) * axis.y
+          - (next[2].y - next[0].y) * axis.x) / al);
+        if (minor < 0.01) { setHint(ar ? 'المحور الأصغر صغير جدًا' : 'Minor axis too small');
+          setSketchClicks([]); return true; }
+        if (drawTool === 'ellipse') {
+          commitChain(ellipsePoints(next[0], next[1], minor), true);
+        } else {
+          const rot = Math.atan2(axis.y, axis.x);
+          const rel = { x: next[3].x - next[0].x, y: next[3].y - next[0].y };
+          const lx = rel.x * Math.cos(-rot) - rel.y * Math.sin(-rot);
+          const ly = rel.x * Math.sin(-rot) + rel.y * Math.cos(-rot);
+          const endAng = Math.atan2(ly / minor, lx / al);
+          const sweep = endAng <= 0 ? endAng + Math.PI * 2 : endAng;
+          commitChain(ellipsePoints(next[0], next[1], minor, 0, sweep), false);
+        }
+        return true;
+      }
+      case 'pickLines': case 'pickWalls': {
+        if (drawTool === 'pickWalls') {
+          const near = nearestWall(raw);
+          if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
+            setHint(ar ? 'اختر جدارًا موجودًا' : 'Pick an existing wall'); return true;
+          }
+          setSketchWallIds((ids) => ids.includes(near.wall.id) ? ids : [...ids, near.wall.id]);
+          commitChain([near.wall.kind.start, near.wall.kind.end], false);
+          return true;
+        }
+        let bestSeg: [Point, Point] | null = null; let bestD = tol;
+        for (const el of state?.elements ?? []) {
+          for (const seg of elementSegments(el)) {
+            const d = segmentProjection(raw, seg[0], seg[1]).d;
+            if (d < bestD) { bestD = d; bestSeg = seg; }
+          }
+        }
+        if (!bestSeg) { setHint(ar ? 'اختر خط عنصر موجودًا' : 'Pick an existing element line'); return true; }
+        commitChain([bestSeg[0], bestSeg[1]], false);
+        return true;
+      }
+      default:
+        return false;
+    }
+  }, [lang, sketchModifyArm, applySketchModify, sketchClicks, view.scale,
+    drawTool, commitChain, sketchOpts.sides, sketchOpts.filletRadius,
+    sketchChains, state]);
+
+  // Live preview points for the in-progress shape.
+  const sketchPreview = useCallback((): Point[] | null => {
+    if (!sketchCtx || !cursor || !sketchClicks.length || sketchModifyArm) return null;
+    const c = sketchClicks;
+    switch (drawTool) {
+      case 'line': return [...c, cursor];
+      case 'spline': return splinePoints([...c, cursor]);
+      case 'rectangle': return rectanglePoints(c[0], cursor);
+      case 'polyInscribed': case 'polyCircumscribed':
+        return regularPolygon(c[0], cursor, sketchOpts.sides,
+          drawTool === 'polyCircumscribed');
+      case 'circle': return circlePoints(c[0], cursor);
+      case 'arcSER': return c.length === 2 ? arcStartEndRadius(c[0], c[1], cursor) : [...c, cursor];
+      case 'arcCenter': return c.length === 2 ? arcCenterEnds(c[0], c[1], cursor) : [...c, cursor];
+      case 'arcFillet': return c.length === 2
+        ? filletArcPoints(c[0], c[1], cursor, sketchOpts.filletRadius) : [...c, cursor];
+      case 'ellipse': case 'ellipsePartial': {
+        if (c.length < 2) return [...c, cursor];
+        const axis = { x: c[1].x - c[0].x, y: c[1].y - c[0].y };
+        const al = Math.hypot(axis.x, axis.y) || 1;
+        const minor = Math.max(0.01, Math.abs(((cursor.x - c[0].x) * axis.y
+          - (cursor.y - c[0].y) * axis.x) / al));
+        return ellipsePoints(c[0], c[1], minor);
+      }
+      default: return [...c, cursor];
+    }
+  }, [sketchCtx, cursor, sketchClicks, sketchModifyArm, drawTool,
+    sketchOpts.sides, sketchOpts.filletRadius]);
 
   const autoBoundaryFromWalls = useCallback(() => {
     // Chain wall endpoints into a closed loop (Revit pick-walls).
@@ -1454,9 +1998,15 @@ export default function App(): JSX.Element {
     }
     if (pts.length >= 4 && Math.hypot(pts[pts.length-1].x-pts[0].x, pts[pts.length-1].y-pts[0].y) < 0.01) pts.pop();
     if (pts.length < 3) { setHint('Walls do not form a closed loop yet.'); return; }
-    setFloorPoints(pts); setSketchWallIds(ids); setSketchMode('pickWalls');
-    setHint(`Boundary from ${ids.length} walls — Enter / Finish to create.`);
-  }, [walls]);
+    setSketchWallIds(ids);
+    if (sketchCtxRef.current) {
+      pushSketchHistory();
+      setSketchChains([{ pts, closed: true }]); setSketchClicks([]);
+    } else { setFloorPoints(pts); setSketchMode('pickWalls'); }
+    setHint(lang === 'ar'
+      ? `حدود من ${ids.length} جدارًا — ✓ إنهاء للإنشاء`
+      : `Boundary from ${ids.length} walls — ✓ Finish to create.`);
+  }, [walls, lang, pushSketchHistory]);
 
   // SA-035 discipline placement: catalog default type auto-created,
   // shape built from clicks; core validates item/shape/dimensions.
@@ -2494,24 +3044,35 @@ export default function App(): JSX.Element {
       if (plan) setActiveViewId(plan.id);
       else if (defaults?.l0) openPlan(defaults.l0.id);
     }
-  }, [viewMode, openViews, defaults, openPlan, openSitePlan]);
+    // SA-080: shape-based tools open the contextual Sketch tab;
+    // switching to any other command cancels the sketch (Revit).
+    const sketchTargets: Partial<Record<Tool, NonNullable<typeof sketchCtx>['target']>> = {
+      wall: 'wall', floor: 'floor', roof: 'roof', ceiling: 'ceiling',
+      inPlace: 'component',
+    };
+    const target = sketchTargets[next];
+    if (target) startSketch(target);
+    else if (sketchCtxRef.current) {
+      setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
+      setSketchModifyArm(null); setSketchModifyPick(null);
+    }
+  }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch]);
   activateToolRef.current = activateTool;
-  // SA-064: switching sketch mode abandons the partial shape clicks
-  // (anchor/arc/wall chain) but keeps an already-built boundary.
-  const pickSketchMode = useCallback((m: SketchMode) => {
-    setSketchMode(m);
-    setSketchAnchor(null);
-    setArcClicks([]);
-    setWallStart(null);
-    setPendingExact({});
-    setHint(lang === 'ar'
-      ? `وضع الرسم: ${SKETCH_MODE_LABELS[m].ar}`
-      : `Sketch mode: ${SKETCH_MODE_LABELS[m].en}`);
-  }, [lang]);
-
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
     if (action.startsWith('tool:')) { activateTool(action.slice(5) as Tool); return; }
+    if (action === 'sketch:component') {
+      if (!state?.initialized) { setHint(s.needProject); return; }
+      activateTool('inPlace');
+      startSketch('component');
+      return;
+    }
+    if (action === 'sketch:mass' || action === 'sketch:mesh') {
+      if (!state?.initialized) { setHint(s.needProject); return; }
+      activateTool(action === 'sketch:mass' ? 'massBox' : 'meshBox');
+      startSketch(action === 'sketch:mass' ? 'mass' : 'mesh');
+      return;
+    }
     if (action.startsWith('toggle:')) {
       const cat = action.slice(7) as Category;
       setVisibility((v) => ({ ...v, [cat]: !v[cat] }));
@@ -2650,7 +3211,7 @@ export default function App(): JSX.Element {
     }
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
-    activeLevelId, lang, selectedIds, selectedId, s, state]);
+    activeLevelId, lang, selectedIds, selectedId, s, state, startSketch]);
 
   // SA-021 command line: real commands only (tools/actions), honest
   // unknown-command echo; future AI entry point, no fake AI.
@@ -2717,6 +3278,9 @@ export default function App(): JSX.Element {
       case 'INTERIOR': setComponentsPanel({ mode: 'interior' }); break;
       case 'ENV': case 'ENVIRONMENT': case 'SUN': setEnvOpen(true); break;
       case 'FLOW': dispatchAction('flow:open'); break;
+      case 'MASS': case 'MASSPROFILE': dispatchAction('sketch:mass'); break;
+      case 'MSK': case 'SKETCHMESH': dispatchAction('sketch:mesh'); break;
+      case 'SKC': case 'SKETCHCOMPONENT': dispatchAction('sketch:component'); break;
       case 'CLASH': dispatchAction('clash:open'); break;
       case 'COST': case 'BOQ': case 'PLAN4D': case 'SIM': dispatchAction('planning:open'); break;
       case 'MAT': case 'MATERIALS': dispatchAction('materials:open'); break;
@@ -2750,6 +3314,7 @@ export default function App(): JSX.Element {
   // and returns to Select (highlighted); Esc cancels the current
   // segment/step first, then returns to Select.
   const finishCommand = useCallback(() => {
+    if (sketchCtxRef.current) { finishSketch(); return; }
     if (tool === 'pushPull' && pushPull) {
       // Enter commits the typed distance if any, else the drag one;
       // stay on the tool for the next face (SketchUp behaviour).
@@ -2769,8 +3334,17 @@ export default function App(): JSX.Element {
     setSketchAnchor(null); setArcClicks([]);
     activateTool('select');
     setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
-  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull]);
+  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull, finishSketch]);
   const cancelStep = useCallback(() => {
+    if (sketchCtxRef.current) {
+      // Esc steps back: disarm Modify → pop click → undo segment →
+      // cancel the sketch (returns to previous tab, no element).
+      if (sketchModifyArm) { setSketchModifyArm(null); setSketchModifyPick(null); return; }
+      if (sketchClicks.length) { setSketchClicks((c) => c.slice(0, -1)); return; }
+      if (sketchChains.length) { undoSketchSegment(); return; }
+      cancelSketch();
+      return;
+    }
     if (modifyPick) {
       setModifyPick(null); setPickFirst(null); setPickTargetId(null);
       setMeasurePts([]);
@@ -2799,7 +3373,8 @@ export default function App(): JSX.Element {
     setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
     activateTool('select');
   }, [modifyPick, floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
-    mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull]);
+    mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull,
+    sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -3206,6 +3781,9 @@ export default function App(): JSX.Element {
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
+    // SA-080 sketch session owns plan clicks while active
+    // (snapping/inference via snap()).
+    if (sketchCtxRef.current) { sketchClick(snap(raw, e.shiftKey), raw); return; }
     if (tool === 'select' && meshMode !== 'object' && selected?.kind.kind === 'mesh') {
       // SA-033 sub-object pick in plan: nearest vertex / canonical edge /
       // containing face of the selected mesh; Shift adds to selection.
@@ -4285,8 +4863,28 @@ export default function App(): JSX.Element {
   // Properties / Modify UI unchanged; DockPanel + layout decide
   // where each one lives (dock left/right/top/bottom or float).
   const ls = layoutStrings(lang);
-  const sketching = (tool === 'roof' || tool === 'floor' || tool === 'ceiling'
-    || tool === 'wall') && viewMode !== '3d';
+  const sketching = Boolean(sketchCtx) && viewMode !== '3d';
+  // SA-080 Sketch tab status: closed-loop area/perimeter or chain
+  // count; live dimension from last click to cursor.
+  const sketchLoop = sketchCtx ? joinChainsToLoop(sketchChains) : null;
+  const sketchStatus = !sketchCtx ? '' : sketchLoop
+    ? (lang === 'ar'
+      ? `حلقة مغلقة ✓ · المساحة ${ringArea(sketchLoop).toFixed(2)} م² · المحيط ${chainLength(sketchLoop, true).toFixed(2)} م`
+      : `Closed loop ✓ · area ${ringArea(sketchLoop).toFixed(2)} m² · perimeter ${chainLength(sketchLoop, true).toFixed(2)} m`)
+    : (lang === 'ar'
+      ? `${sketchChains.length} خط رسم · ${sketchClicks.length} نقطة جارية — أغلق الحلقة ثم ✓ إنهاء (المنحنيات تُقسّم لقطع مستقيمة)`
+      : `${sketchChains.length} sketch line(s) · ${sketchClicks.length} point(s) in progress — close the loop, then ✓ Finish (curves tessellate to segments)`);
+  const sketchLiveDim = sketchCtx && cursor && sketchClicks.length
+    ? `${uLen(dist(sketchClicks[sketchClicks.length - 1], cursor))} · ${
+        Math.round(Math.atan2(cursor.y - sketchClicks[sketchClicks.length - 1].y,
+          cursor.x - sketchClicks[sketchClicks.length - 1].x) * 180 / Math.PI)}°`
+    : '';
+  const sketchCanFinish = Boolean(sketchCtx) && (
+    sketchCtx!.target === 'wall'
+      ? sketchChains.length > 0 || sketchClicks.length >= 2
+      : sketchCtx!.target === 'component' && inPlace?.shape === 'sweep'
+        ? sketchChains.length > 0 || sketchClicks.length >= 2
+        : Boolean(sketchLoop) || sketchChains.length > 0 || sketchClicks.length >= 2);
   const modifyHorizontal = narrow || layout.panels.modify.dock === 'top'
     || layout.panels.modify.dock === 'bottom'
     || (layout.panels.modify.dock === 'float' && layout.panels.modify.width >= 320);
@@ -4586,8 +5184,71 @@ export default function App(): JSX.Element {
           hasSelection={Boolean(selected) || Boolean(selectedDimensionId)} fileMenuOpen={fileMenuOpen}
           onTab={(tab) => {
             if (tab === 'file') setFileMenuOpen(!fileMenuOpen);
-            else { setActiveTab(tab); setFileMenuOpen(false); }
+            else { setActiveTab(tab); setFileMenuOpen(false); setSketchSelected(false); }
           }}
+          sketchLabel={sketchCtx
+            ? `${s.tabs.sketch} · ${sketchTargetLabel(sketchCtx.target)}` : null}
+          sketchSelected={Boolean(sketchCtx) && sketchSelected}
+          onSketchTab={() => setSketchSelected(true)}
+          sketchPanel={sketchCtx ? (
+            <SketchTab ar={lang === 'ar'}
+              targetLabel={sketchTargetLabel(sketchCtx.target)}
+              drawTool={drawTool}
+              onDrawTool={(dt) => { setDrawTool(dt); setSketchClicks([]);
+                setSketchModifyArm(null); setSketchModifyPick(null);
+                const def = DRAW_TOOLS.find((x) => x.id === dt);
+                setHint(lang === 'ar' ? `أداة الرسم: ${def?.ar}` : `Draw: ${def?.en}`); }}
+              onFinish={finishSketch} onCancel={cancelSketch}
+              onUndoSegment={undoSketchSegment}
+              canFinish={sketchCanFinish}
+              finishHint={sketchCanFinish
+                ? (lang === 'ar' ? 'إنهاء الرسم وإنشاء العنصر' : 'Finish sketch and create the element')
+                : sketchStatus}
+              opts={sketchOpts}
+              onOpts={(patch) => setSketchOpts((o) => ({ ...o, ...patch }))}
+              showHeight={['component', 'mass', 'mesh'].includes(sketchCtx.target)}
+              heightLabel={lang === 'ar' ? 'ارتفاع البثق' : 'Extrusion height'}
+              modifyArm={sketchModifyArm}
+              onModify={(op) => { setSketchModifyArm(op); setSketchModifyPick(null);
+                setHint(lang === 'ar' ? 'انقر خط رسم لتعديله' : 'Click a sketch line to modify it'); }}
+              hasChains={sketchChains.length > 0}
+              status={sketchStatus} liveDim={sketchLiveDim}
+              onTypedLength={() => {
+                const len = Number(sketchOpts.typedLength);
+                if (!Number.isFinite(len) || len <= 0) return;
+                const last = sketchClicks[sketchClicks.length - 1];
+                if (!last) {
+                  setHint(lang === 'ar' ? 'انقر نقطة البداية أولًا ثم عيّن الطول'
+                    : 'Click the start point first, then set length');
+                  return;
+                }
+                const dir = cursor && dist(last, cursor) > 1e-6
+                  ? { x: (cursor.x - last.x) / dist(last, cursor),
+                      y: (cursor.y - last.y) / dist(last, cursor) }
+                  : { x: 1, y: 0 };
+                const pt = { x: last.x + dir.x * len, y: last.y + dir.y * len };
+                sketchClick(pt, pt);
+              }}
+              extra={<>
+                {(sketchCtx.target === 'floor' || sketchCtx.target === 'roof'
+                  || sketchCtx.target === 'ceiling') && (
+                  <button type="button" onClick={autoBoundaryFromWalls}
+                    className="rounded-lg bg-slate-700 px-2 py-1 font-semibold text-white">
+                    {lang === 'ar' ? 'حدود تلقائية من الجدران' : 'Auto boundary from walls'}
+                  </button>
+                )}
+                {sketchCtx.target === 'roof' && (<>
+                  <label className="flex items-center gap-1">
+                    <input type="checkbox" checked={definesSlope}
+                      onChange={(e) => setDefinesSlope(e.target.checked)} />
+                    {lang === 'ar' ? 'يحدد الميل' : 'Defines slope'}
+                  </label>
+                  <input type="number" min={5} max={60} value={roofSlopeDeg}
+                    aria-label="Roof slope degrees" className="w-[64px] rounded border border-slate-300 px-1.5 py-1 dark:border-slate-600 dark:bg-slate-800"
+                    onChange={(e) => setRoofSlopeDeg(Math.max(5, Math.min(60, Number(e.target.value) || 30)))} />°
+                </>)}
+              </>} />
+          ) : null}
           tabOrder={layout.tabOrder as TabId[]}
           hiddenTabs={layout.hiddenTabs} hiddenGroups={layout.hiddenGroups}
           allGroupsHiddenText={ls.allGroupsHidden}
@@ -4613,52 +5274,8 @@ export default function App(): JSX.Element {
         )}
       </div>
 
-      {/* SA-068: dedicated empty sketch row directly below the ribbon.
-          In normal flow, so it never overlaps other commands (owner
-          screenshot); SA-069: it takes the Modify strip's place while
-          drawing. The bar inside stays horizontally under the active
-          tool via sketchAnchorX. */}
-      {((tool === 'roof' || tool === 'floor' || tool === 'ceiling' || tool === 'wall')
-        && viewMode !== '3d') && (
-        <div className="relative shrink-0 overflow-x-clip border-b border-slate-300 bg-slate-100 px-2 py-1.5 dark:border-slate-700 dark:bg-slate-900"
-          role="toolbar" aria-label={lang === 'ar' ? 'أشكال الرسم' : 'Sketch modes'}>
-          {(tool === 'roof' || tool === 'floor' || tool === 'ceiling') && (
-            <div style={{ left: sketchAnchorX ?? '50%' }} className="relative flex w-fit max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-lg">
-              <span className="font-bold capitalize">{tool} sketch · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
-              <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
-              <button type="button" onClick={autoBoundaryFromWalls}
-                className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">Auto boundary</button>
-              {tool === 'roof' && (<>
-                <label className="flex items-center gap-1"><input type="checkbox" checked={definesSlope}
-                  onChange={(e) => setDefinesSlope(e.target.checked)} /> Defines slope</label>
-                <input type="number" min={5} max={60} value={roofSlopeDeg} aria-label="Roof slope degrees"
-                  onChange={(e) => setRoofSlopeDeg(Math.max(5, Math.min(60, Number(e.target.value) || 30)))}
-                  className="w-16 rounded bg-white/15 px-1.5 py-1" />°
-              </>)}
-              <span className="opacity-75">{floorPoints.length} pts{sketchWallIds.length ? ` · ${sketchWallIds.length} linked walls` : ''}</span>
-              <button type="button" disabled={floorPoints.length < 3} onClick={closeFloor}
-                className="rounded-lg bg-emerald-500 px-3 py-1 font-bold disabled:opacity-40">✓ Finish (Enter)</button>
-              <button type="button" onClick={() => setFloorPoints((pts) => pts.slice(0, -1))}
-                className="rounded-lg bg-white/15 px-2.5 py-1 font-semibold">⌫ Point (Esc)</button>
-              <button type="button" onClick={() => { setFloorPoints([]); setSketchWallIds([]); }}
-                className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">Cancel</button>
-            </div>
-          )}
-          {tool === 'wall' && (
-            <div style={{ left: sketchAnchorX ?? '50%' }} className="relative flex w-fit max-w-[96%] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/92 px-2.5 py-2 text-sm text-white shadow-lg">
-              <span className="font-bold">{lang === 'ar' ? 'رسم جدار' : 'Wall sketch'} · {levelById(activeLevelId ?? baseLevelId ?? '')?.name ?? ''}</span>
-              <SketchModePicker mode={sketchMode} lang={lang} onPick={pickSketchMode} />
-              {(sketchAnchor || arcClicks.length > 0 || wallStart) && (
-                <button type="button"
-                  onClick={() => { setSketchAnchor(null); setArcClicks([]); setWallStart(null); }}
-                  className="rounded-lg bg-red-500/80 px-2.5 py-1 font-semibold">
-                  {lang === 'ar' ? 'إلغاء' : 'Cancel'}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      {/* SA-080: the old sketch-mode bar (SA-064/066–069) is folded
+          into the contextual Sketch tab above. */}
 
       {/* SA-032 Modify strip, SA-076 dockable: top = its classic
           place under the ribbon; it can also dock bottom/left/right
@@ -6217,6 +6834,46 @@ export default function App(): JSX.Element {
                             .map((pt) => `${pt.x},${pt.y}`).join(' ')}
                             fill="none" stroke="#2563eb" strokeWidth={2}
                             strokeDasharray="6 3" />
+                        )}
+                      </g>
+                    );
+                  })()}
+                  {/* SA-080 sketch session geometry */}
+                  {sketchCtx && sketchLoop && (
+                    <polygon points={sketchLoop.map((q) => toScreen(q))
+                      .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                      fill="#34d399" fillOpacity={0.18} stroke="none" pointerEvents="none" />
+                  )}
+                  {sketchCtx && sketchChains.map((c, ci) => (
+                    <g key={`sketch-chain-${ci}`} pointerEvents="none">
+                      <polyline points={(c.closed ? [...c.pts, c.pts[0]] : c.pts)
+                        .map((q) => toScreen(q)).map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                        fill="none" stroke="#059669" strokeWidth={2.4}
+                        strokeLinejoin="round" strokeLinecap="round" />
+                      {c.pts.map((q, i) => (
+                        <circle key={i} {...circleProps(toScreen(q))} r={3.5}
+                          fill="#059669" stroke="#ffffff" strokeWidth={1.2} />
+                      ))}
+                    </g>
+                  ))}
+                  {sketchCtx && (() => {
+                    const preview = sketchPreview();
+                    if (!preview || preview.length < 2) return null;
+                    return (
+                      <g pointerEvents="none">
+                        <polyline points={preview.map((q) => toScreen(q))
+                          .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                          fill="#93c5fd" fillOpacity={0.15} stroke="#2563eb"
+                          strokeWidth={1.8} strokeDasharray="6 3" />
+                        {sketchClicks.map((q, i) => (
+                          <circle key={i} {...circleProps(toScreen(q))}
+                            r={i === 0 ? 6 : 4} fill={i === 0 ? '#16a34a' : '#2563eb'} />
+                        ))}
+                        {cursor && sketchLiveDim && (
+                          <text x={toScreen(cursor).x + 10} y={toScreen(cursor).y - 10}
+                            fontSize={12} fontWeight={700} fill="#1d4ed8">
+                            {sketchLiveDim}
+                          </text>
                         )}
                       </g>
                     );
