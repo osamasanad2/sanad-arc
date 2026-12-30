@@ -345,6 +345,93 @@ pub enum Command {
         mesh_type: Option<TypeId>,
         name_prefix: String,
     },
+
+    /// SA-078 Scale (Revit/AutoCAD): uniform plan scale about `pivot`.
+    /// Geometry kinds scale their points; sized kinds scale their type
+    /// dimensions (family-instance behaviour). Mesh z scales about its
+    /// lowest vertex only when `scale_z`.
+    ScaleElements {
+        ids: Vec<ElementId>,
+        pivot: Point2,
+        factor: f64,
+        #[serde(default)]
+        scale_z: bool,
+    },
+    /// SA-078 AutoCAD Stretch: plan points of the selection inside the
+    /// crossing window (`min`..`max`) move by `delta`, others stay.
+    StretchElements {
+        ids: Vec<ElementId>,
+        min: Point2,
+        max: Point2,
+        delta: Point2,
+    },
+    /// SA-078 AutoCAD Lengthen (delta): endpoint nearest `near` moves
+    /// along the element by signed `delta` metres.
+    LengthenElement {
+        id: ElementId,
+        near: Point2,
+        delta: Quantity<Length>,
+    },
+    /// SA-078 Revit Split Element / AutoCAD Break at a point: linear
+    /// element becomes two; hosted openings beyond the split re-host.
+    SplitElement {
+        id: ElementId,
+        new_id: ElementId,
+        at: Point2,
+    },
+    /// SA-078 AutoCAD Join: two collinear same-kind/type linear
+    /// elements become one spanning both; openings re-host.
+    JoinElements {
+        first_id: ElementId,
+        second_id: ElementId,
+    },
+    /// SA-078 Chamfer/Fillet between two linear elements: both trim
+    /// to the cut/tangent points and a separator piece (chamfer) or
+    /// segmented arc (fillet — straight segments only in this model)
+    /// connects them. One new id per connecting segment.
+    CornerEdit {
+        first_id: ElementId,
+        second_id: ElementId,
+        new_ids: Vec<ElementId>,
+        fillet: bool,
+        size: Quantity<Length>,
+    },
+    /// SA-078 Chamfer/Fillet on a closed-profile boundary vertex.
+    CornerProfile {
+        id: ElementId,
+        vertex: usize,
+        fillet: bool,
+        size: Quantity<Length>,
+    },
+    /// SA-078 AutoCAD Explode: component → mesh part boxes, mesh →
+    /// face meshes, closed profile → edge separators. Source removed.
+    ExplodeElement {
+        id: ElementId,
+        new_ids: Vec<ElementId>,
+        #[serde(default)]
+        mesh_type: Option<TypeId>,
+    },
+    /// SA-078 polar/path array (rectangular stays `ArrayElement`).
+    ArrayCopies {
+        source_id: ElementId,
+        new_ids: Vec<ElementId>,
+        mode: crate::modify::ArrayMode,
+    },
+    /// SA-078 offset copy of a closed profile (floor/roof/ceiling/
+    /// polygon); positive distance grows outward.
+    OffsetProfile {
+        source_id: ElementId,
+        new_id: ElementId,
+        distance: Quantity<Length>,
+    },
+    /// SA-078 Trim/Extend with explicit mode: Trim only shortens,
+    /// Extend only lengthens (legacy `TrimExtendElement` = Either).
+    TrimExtendMode {
+        id: ElementId,
+        boundary_start: Point2,
+        boundary_end: Point2,
+        mode: crate::modify::TrimMode,
+    },
     /// Import a parsed exchange file (SA-048 IFC/OBJ/glTF/STL/DXF/
     /// FBX) as ONE atomic batch: levels/materials/types merge with
     /// existing definitions by name (references remapped), elements
@@ -2009,9 +2096,89 @@ fn trim_extend_kind(
     )
 }
 
+/// SA-078: build the atomic plan for the complete-Modify commands.
+/// `None` for every older command (handled by the match arms below).
+fn modify_plan_for(
+    command: &Command,
+    project: &Project,
+) -> Option<Result<crate::modify::ModifyPlan, String>> {
+    use crate::modify as m;
+    Some(match command {
+        Command::ScaleElements {
+            ids,
+            pivot,
+            factor,
+            scale_z,
+        } => m::scale_elements(project, ids, *pivot, *factor, *scale_z),
+        Command::StretchElements {
+            ids,
+            min,
+            max,
+            delta,
+        } => m::stretch_elements(project, ids, *min, *max, *delta),
+        Command::LengthenElement { id, near, delta } => {
+            m::lengthen_element(project, *id, *near, delta.value())
+        }
+        Command::SplitElement { id, new_id, at } => m::split_element(project, *id, *new_id, *at),
+        Command::JoinElements {
+            first_id,
+            second_id,
+        } => m::join_elements(project, *first_id, *second_id),
+        Command::CornerEdit {
+            first_id,
+            second_id,
+            new_ids,
+            fillet,
+            size,
+        } => m::corner_edit(
+            project,
+            *first_id,
+            *second_id,
+            new_ids,
+            *fillet,
+            size.value(),
+        ),
+        Command::CornerProfile {
+            id,
+            vertex,
+            fillet,
+            size,
+        } => m::corner_profile(project, *id, *vertex, *fillet, size.value()),
+        Command::ExplodeElement {
+            id,
+            new_ids,
+            mesh_type,
+        } => m::explode_element(project, *id, new_ids, *mesh_type),
+        Command::ArrayCopies {
+            source_id,
+            new_ids,
+            mode,
+        } => m::array_copies(project, *source_id, new_ids, mode),
+        Command::OffsetProfile {
+            source_id,
+            new_id,
+            distance,
+        } => m::offset_profile(project, *source_id, *new_id, distance.value()),
+        Command::TrimExtendMode {
+            id,
+            boundary_start,
+            boundary_end,
+            mode,
+        } => m::trim_extend(project, *id, *boundary_start, *boundary_end, *mode),
+        _ => return None,
+    })
+}
+
 impl Command {
     /// Validate the command without mutating any project state.
     pub fn validate(&self, project: &Project) -> ValidationResult {
+        // SA-078 complete-Modify commands: plan + candidate validation.
+        if let Some(plan) = modify_plan_for(self, project) {
+            return match plan {
+                Err(message) => invalid(message),
+                Ok(plan) => validate_candidate(project, |c| plan.apply_to(c)),
+            };
+        }
         match self {
             Command::CreateProject { id, name } => {
                 if *id == Uuid::nil() {
@@ -2985,6 +3152,20 @@ impl Command {
                     c.set_type_parameter(type_id, key, value);
                 })
             }
+            // SA-078 variants are handled by modify_plan_for above.
+            Command::ScaleElements { .. }
+            | Command::StretchElements { .. }
+            | Command::LengthenElement { .. }
+            | Command::SplitElement { .. }
+            | Command::JoinElements { .. }
+            | Command::CornerEdit { .. }
+            | Command::CornerProfile { .. }
+            | Command::ExplodeElement { .. }
+            | Command::ArrayCopies { .. }
+            | Command::OffsetProfile { .. }
+            | Command::TrimExtendMode { .. } => {
+                unreachable!("modify_plan_for handles SA-078 commands")
+            }
         }
     }
 }
@@ -3001,6 +3182,12 @@ impl CommandBus {
         let result = command.validate(project);
         if result != ValidationResult::Ok {
             return result;
+        }
+        // SA-078 complete-Modify commands apply their validated plan.
+        if let Some(plan) = modify_plan_for(command, project) {
+            plan.expect("validation guaranteed the modify plan builds")
+                .apply_to(project);
+            return ValidationResult::Ok;
         }
         match command {
             Command::CreateProject { id, name } => {
@@ -3551,6 +3738,20 @@ impl CommandBus {
             } => {
                 project.set_type_parameter(*type_id, key.clone(), value.clone());
                 ValidationResult::Ok
+            }
+            // SA-078 variants are handled by modify_plan_for above.
+            Command::ScaleElements { .. }
+            | Command::StretchElements { .. }
+            | Command::LengthenElement { .. }
+            | Command::SplitElement { .. }
+            | Command::JoinElements { .. }
+            | Command::CornerEdit { .. }
+            | Command::CornerProfile { .. }
+            | Command::ExplodeElement { .. }
+            | Command::ArrayCopies { .. }
+            | Command::OffsetProfile { .. }
+            | Command::TrimExtendMode { .. } => {
+                unreachable!("modify_plan_for handles SA-078 commands")
             }
         }
     }

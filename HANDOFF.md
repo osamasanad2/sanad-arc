@@ -2,6 +2,11 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## Publish update — 2026-12-30 (SA-078 complete Modify strip)
+
+- SA-078 on `task/SA-078-complete-modify-strip`: Modify strip reorganised into Select/Transform/Edit/Type groups (29 tools) with all Revit + AutoCAD editing tools — new: Measure, Pin/Unpin, polar/path Array, Scale, Align to Reference, closed-profile Offset, Extend (separate), Stretch, Lengthen, Split/Break, Join, Chamfer, Fillet, Explode, Match Type, Create Similar, Paint, Edit Profile. New deterministic core ops in `crates/sanad-core/src/modify.rs` (10 new tests, workspace green), WASM regenerated, headless-Chromium UI test passed at laptop + phone widths (fillet/split/join/stretch/scale/align/measure/explode/pin/command-line/AR labels). Record: `docs/development/tasks/SA-078.md` (honest limits there: pick tools are plan-view, fillet arcs are separator segments, paint/scale act on the shared type, pin is local metadata).
+- Owner visual confirmation on phone/laptop pending.
+
 ## Publish update — 2026-12-30 (SA-077 design & UX polish)
 
 - SA-077 polish wave on `task/SA-077-design-ux-polish`: header/ribbon/panel/empty-state/loading/status-bar presentation only, all SA-073..076 behaviour preserved. Record: `docs/development/tasks/SA-077.md`.
