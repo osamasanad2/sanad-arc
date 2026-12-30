@@ -446,6 +446,36 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
     }
     setParts((ps) => [...ps, ...out]); setSelectedId(out[0].id);
   };
+  // SA-072 freeform mass presets in studio: twisted loft stack and
+  // S-curve sweep tube from primitive parts (editable per part).
+  const massPreset = (kind: 'loft' | 'sweep' | 'sphere') => {
+    record(`Mass ${kind}`);
+    const out: StudioPart[] = [];
+    if (kind === 'sphere') {
+      out.push(part('Mass Sphere', 'sphere', [0, 0, 0.9], [1.8, 1.8, 1.8], 'accent'));
+    } else if (kind === 'loft') {
+      const slices = 10;
+      for (let i = 0; i < slices; i++) {
+        const t = i / (slices - 1);
+        const sc = (1 - 0.4 * t) * (1 + 0.25 * Math.sin(Math.PI * t));
+        const p = part(`Mass Loft ${i + 1}`, 'cylinder',
+          [0.25 * t * t, 0, (i + 0.5) * 0.22], [1.6 * sc, 1.1 * sc, 0.22], 'accent');
+        p.rotation = [0, 0, 0.6 * t];
+        out.push(p);
+      }
+    } else {
+      const segs = 12;
+      for (let i = 0; i < segs; i++) {
+        const t = i / (segs - 1);
+        const p = part(`Mass Sweep ${i + 1}`, 'sphere',
+          [-1.4 + 2.8 * t, 0.5 * Math.sin(Math.PI * t), 0.45 + 0.8 * t * t],
+          [0.7 * (1 - 0.3 * t), 0.7 * (1 - 0.3 * t), 0.7 * (1 - 0.3 * t)], 'accent');
+        out.push(p);
+      }
+    }
+    setParts((ps) => [...ps, ...out]);
+    if (out[0]) setSelectedId(out[0].id);
+  };
   const modifier = (kind: 'mirrorX' | 'mirrorY' | 'array' | 'taper' | 'twist' | 'bend') => {
     record(`Modifier ${kind}`);
     if (!selected) { setMsg(L('Select a part first.', 'حدّد جزءًا أولًا.')); return; }
@@ -771,6 +801,15 @@ export default function ComponentStudio({ lang, initial, preset, onSave, onClose
             </p>
           </section>
           <section>
+            <h3 className="mb-1.5 text-xs font-bold uppercase opacity-60">{L('Freeform mass', 'كتلة حرة')}</h3>
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              <button type="button" className={btn} onClick={() => massPreset('loft')}>
+                {L('Mass Loft', 'كتلة لوفت')}</button>
+              <button type="button" className={btn} onClick={() => massPreset('sweep')}>
+                {L('Mass Sweep', 'كتلة سويب')}</button>
+              <button type="button" className={btn} onClick={() => massPreset('sphere')}>
+                {L('Mass Sphere', 'كتلة كروية')}</button>
+            </div>
             <h3 className="mb-1.5 text-xs font-bold uppercase opacity-60">{L('3D primitives', 'مجسمات 3D')}</h3>
             <div className="flex flex-wrap gap-1.5">
               {PRIMITIVES.map((pr) => (

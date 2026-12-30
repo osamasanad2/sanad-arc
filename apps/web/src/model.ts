@@ -158,6 +158,7 @@ export type CeilingComputedState = {
 export type MeshComputedState = {
   element_id: string; vertex_count: number; face_count: number; edge_count: number;
   edges: [number, number][]; surface_area_m2: number; volume_m3: number;
+  face_curvature?: number[];
   signed_volume_m3: number; is_closed: boolean; centroid: Point3;
   bounds_min: Point3; bounds_max: Point3; warnings: string[];
 };
@@ -330,7 +331,8 @@ export type Tool =
   | 'select' | 'move' | 'copy' | 'wall' | 'door' | 'window' | 'column' | 'floor' | 'beam' | 'pan'
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
   | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim' | 'component'
-  | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'discipline' | 'inPlace';
+  | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'massBox' | 'massSphere'
+  | 'massLoft' | 'massSweep' | 'discipline' | 'inPlace';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

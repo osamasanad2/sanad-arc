@@ -15,6 +15,7 @@ import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import ProjectControlsPanel, { loadControls, controlsVisible, CONTROLS_KEY, type ProjectControls } from './shell/ProjectControlsPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
+import { massEdgeStructure, massFaceWalls, massLevelFloors } from './shell/massConvert';
 import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
 import { loadTalk, phrases, speak } from './shell/talking';
@@ -79,6 +80,7 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
   wall: 'wall', floor: 'floor', column: 'column', beam: 'beam', door: 'door', window: 'window',
   stair: 'stair', roof: 'roof', ramp: 'ramp', ceiling: 'ceiling',
   meshBox: 'mesh', meshPlane: 'mesh', meshCylinder: 'mesh',
+  massBox: 'mesh', massSphere: 'mesh', massLoft: 'mesh', massSweep: 'mesh',
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
@@ -86,6 +88,7 @@ const SHORTCUT_TOOLS: Record<string, Tool> = {
   rm: 'room', rs: 'roomSeparator', tg: 'roomTag', st: 'stair', rf: 'roof', rp: 'ramp', ce: 'ceiling',
   mi: 'mirror', tr: 'trim', cmp: 'component',
   mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
+  mass: 'massBox', sphere: 'massSphere', loft: 'massLoft', sweep: 'massSweep',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -394,6 +397,7 @@ export default function App(): JSX.Element {
   const [drag, setDrag] = useState<DragState | null>(null);
   // SA-033 mesh sub-object editing state.
   const [meshMode, setMeshMode] = useState<MeshSubMode>('object');
+  const [curvatureShading, setCurvatureShading] = useState(false);
   const [meshSelection, setMeshSelection] = useState<MeshSelection>(null);
   // SA-020 responsive shell: below 1100px the side panels become overlay
   // drawers (closed by default) so the canvas always keeps the space.
@@ -2479,7 +2483,9 @@ export default function App(): JSX.Element {
       }
       return;
     }
-    if (tool === 'meshBox' || tool === 'meshPlane' || tool === 'meshCylinder') {
+    if (tool === 'meshBox' || tool === 'meshPlane' || tool === 'meshCylinder'
+      || tool === 'massBox' || tool === 'massSphere' || tool === 'massLoft'
+      || tool === 'massSweep') {
       // SA-033: core builds primitive geometry; UI sends intent only.
       const p = snap(raw, e.shiftKey);
       const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
@@ -2487,15 +2493,31 @@ export default function App(): JSX.Element {
       if (!levelId || !meshType) { setHint(t.hintDefaultsFirst); return; }
       const z = levelById(levelId)?.elevation ?? 0;
       const count = state.elements.filter((e2) => e2.kind.kind === 'mesh').length + 1;
+      // SA-072 freeform mass at building scale; drag its
+      // vertex/edge/face control points in plan or 3D to sculpt.
       const primitive = tool === 'meshBox'
         ? { primitive: 'box', origin: { x: p.x - 1, y: p.y - 1, z }, size: [2, 2, 2] }
         : tool === 'meshPlane'
           ? { primitive: 'plane', origin: { x: p.x - 2, y: p.y - 1.5, z }, width: 4, depth: 3 }
-          : { primitive: 'cylinder', origin: { x: p.x, y: p.y, z },
-              radius: 1, height: 3, segments: 24 };
+          : tool === 'massBox'
+            ? { primitive: 'mass_box', origin: { x: p.x - 6, y: p.y - 4, z },
+                size: [12, 8, 9], segments: 3 }
+            : tool === 'massSphere'
+              ? { primitive: 'sphere', origin: { x: p.x, y: p.y, z: z + 5 },
+                  radius: 5, segments: 32, rings: 24 }
+              : tool === 'massLoft'
+                ? { primitive: 'loft', origin: { x: p.x, y: p.y, z },
+                    width: 12, depth: 8, height: 15, twist_rad: 0.6,
+                    top_scale: 0.6, segments: 32, rings: 8 }
+                : tool === 'massSweep'
+                  ? { primitive: 'sweep', origin: { x: p.x - 10, y: p.y, z },
+                      length: 20, radius: 2.5, rise: 5, segments: 24, rings: 16 }
+                  : { primitive: 'cylinder', origin: { x: p.x, y: p.y, z },
+                      radius: 1, height: 3, segments: 24 };
       const id = crypto.randomUUID();
       const res = execute({ type: 'CreateMeshPrimitive', id,
-        name: `Mesh ${count}`, type_id: meshType.id, level: levelId,
+        name: tool.startsWith('mass') ? `Mass ${count}` : `Mesh ${count}`,
+        type_id: meshType.id, level: levelId,
         primitive, parameters: {} });
       if (res?.status === 'ok') { setSelectedId(id); setMeshMode('object'); setMeshSelection(null); }
       return;
@@ -3951,6 +3973,68 @@ export default function App(): JSX.Element {
           onEdit={(operation: MeshOperation) => {
             execute({ type: 'EditMesh', id: selected.id, operation });
             setMeshSelection(null);
+          }}
+          curvatureShading={curvatureShading}
+          onCurvatureShading={setCurvatureShading}
+          onConvertMass={(kind) => {
+            // SA-072 Revit-style mass conversion via Command Bus.
+            if (selected.kind.kind !== 'mesh' || !state) return;
+            const { vertices, faces } = selected.kind;
+            const edges = (state.meshes ?? [])
+              .find((m) => m.element_id === selected.id)?.edges ?? [];
+            let made = 0;
+            if (kind === 'walls' || kind === 'glass' || kind === 'curtain') {
+              const wallTypes = state.types.filter((ty) => ty.kind.family === 'wall');
+              const wallType = kind === 'glass'
+                ? wallTypes.find((ty) => /glass/i.test(ty.name)) ?? chosenType('wall')
+                : kind === 'curtain'
+                  ? wallTypes.find((ty) => /curtain/i.test(ty.name)) ?? chosenType('wall')
+                  : chosenType('wall');
+              if (!wallType) { setHint(t.hintDefaultsFirst); return; }
+              for (const w of massFaceWalls(vertices, faces, state.levels)) {
+                const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(),
+                  name: kind === 'curtain' ? 'Curtain Wall' : kind === 'glass' ? 'Glass Wall' : 'Mass Wall',
+                  kind: { kind: 'wall', type_id: wallType.id, start: w.start, end: w.end,
+                    base_level: w.baseLevel, top_level: w.topLevel,
+                    unconnected_height: w.topLevel ? null : w.height } });
+                if (res?.status === 'ok') made++;
+              }
+            } else if (kind === 'structure') {
+              const { columns, beams } = massEdgeStructure(vertices, edges, state.levels);
+              const colType = chosenType('column'); const beamType = chosenType('beam');
+              if (!colType || !beamType) { setHint(t.hintDefaultsFirst); return; }
+              for (const c of columns) {
+                const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(),
+                  name: 'Mass Column',
+                  kind: { kind: 'column', type_id: colType.id, base_level: c.baseLevel,
+                    top_level: c.topLevel,
+                    unconnected_height: c.topLevel ? null : c.height,
+                    position: c.position, rotation: 0 } });
+                if (res?.status === 'ok') made++;
+              }
+              for (const b of beams) {
+                const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(),
+                  name: 'Mass Beam',
+                  kind: { kind: 'beam', type_id: beamType.id, level: b.level,
+                    start: b.start, end: b.end, elevation_offset: b.elevationOffset } });
+                if (res?.status === 'ok') made++;
+              }
+            } else {
+              const floorType = chosenType('floor');
+              if (!floorType) { setHint(t.hintDefaultsFirst); return; }
+              for (const f of massLevelFloors(vertices, edges, state.levels)) {
+                const res = execute({ type: 'AddBimElement', id: crypto.randomUUID(),
+                  name: 'Mass Floor',
+                  kind: { kind: 'floor', type_id: floorType.id, level: f.level,
+                    boundary: f.boundary } });
+                if (res?.status === 'ok') made++;
+              }
+            }
+            setHint(made
+              ? (lang === 'ar' ? `حُوّلت الكتلة: أُنشئ ${made} عنصرًا ✓`
+                : `Mass converted: ${made} elements created ✓`)
+              : (lang === 'ar' ? 'لا عناصر قابلة للتحويل — جرّب تقسيم الواجهة أولًا'
+                : 'Nothing convertible — try Panelize facade first.'));
           }} />
       )}
       <div className="relative flex min-h-0 flex-1">
@@ -4114,7 +4198,7 @@ export default function App(): JSX.Element {
                   orientRequest={orientRequest} homeNonce={homeNonce} dark={dark}
                   sky={themeById(theme).sky} renderSettings={renderSettings} env={env}
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
-                  meshMode={meshMode} meshSelection={meshSelection} analysisOverlay={analysisOverlay} animFrame={animFrame} arRequest={arRequest} lang={lang}
+                  meshMode={meshMode} meshSelection={meshSelection} curvatureShading={curvatureShading} analysisOverlay={analysisOverlay} animFrame={animFrame} arRequest={arRequest} lang={lang}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
                   onMeshDrag={(id, delta, indices) => {
                     if (meshSelection && meshSelection.elementId === id) {
