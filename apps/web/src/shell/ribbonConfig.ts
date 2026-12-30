@@ -74,6 +74,7 @@ export const RIBBON: RibbonTab[] = [
       live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
       live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
       live('themeTool', 'settings', 'create:theme'),
+      live('customiseTool', 'settings', 'customise:open', 'UI'),
     ] },
     { id: 'camera', tools: [
       live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
@@ -95,6 +96,7 @@ export const RIBBON: RibbonTab[] = [
       live('createComponent', 'add', 'studio:open', 'STUDIO'),
     ] },
     { id: 'mesh', tools: [
+      live('pushPull', 'pushPull', 'tool:pushPull', 'PP'),
       live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
       live('meshPlane', 'meshPlane', 'tool:meshPlane', 'MP'),
       live('meshCylinder', 'meshCylinder', 'tool:meshCylinder', 'MC'),
@@ -265,7 +267,8 @@ export const RIBBON: RibbonTab[] = [
       live('createMaterial', 'material', 'create:material'),
       live('createDefaults', 'defaults', 'create:defaults')] },
     { id: 'settings', tools: [live('language', 'language', 'language'),
-      live('units', 'ruler', 'create:units'), live('themeTool', 'settings', 'create:theme')] },
+      live('units', 'ruler', 'create:units'), live('themeTool', 'settings', 'create:theme'),
+      live('customiseTool', 'settings', 'customise:open', 'UI')] },
     { id: 'data', tools: [live('designHistory', 'history', 'sevc:open'), live('projectControls', 'settings', 'controls:open'),
       planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
@@ -286,4 +289,5 @@ export const RIBBON: RibbonTab[] = [
 /** Live tools that work without an open project. */
 export const NO_PROJECT_ACTIONS = new Set([
   'new', 'open', 'language', 'help:about', 'help:shortcuts', 'help:website', 'help:docs',
+  'customise:open',
 ]);

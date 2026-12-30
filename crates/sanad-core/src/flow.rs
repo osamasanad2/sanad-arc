@@ -17,11 +17,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::bim::Point2;
 use crate::components::catalog_entry;
+use crate::mesh::{build_primitive, MeshPrimitive, MeshVertex};
 
 pub const MAX_NODES: usize = 200;
 pub const MAX_WIRES: usize = 400;
 pub const MAX_GEOMETRY: usize = 1000;
 pub const MAX_ARRAY_COUNT: u32 = 200;
+/// SA-074 grid limits (per axis / total points).
+pub const MAX_GRID_AXIS: u32 = 50;
+pub const MAX_GRID_POINTS: usize = 1000;
 
 /// One node on the Flow canvas. `x`/`y` are canvas layout only
 /// (pixels in the web UI); evaluation never reads them.
@@ -64,6 +68,43 @@ pub enum FlowNodeKind {
     /// Union of two geometry streams. Inputs: `a`, `b` (geometry,
     /// required). Output: `geometry`.
     Merge,
+    /// SA-074 parametric point grid. Inputs: `origin` (point,
+    /// optional, default 0,0), `count_x`/`count_y`/`spacing_x`/
+    /// `spacing_y` (number, optional). Output: `points`.
+    Grid {
+        count_x: u32,
+        count_y: u32,
+        spacing_x: f64,
+        spacing_y: f64,
+    },
+    /// SA-074 column generator. Inputs: `position` (points,
+    /// required — a single point promotes to a one-item list),
+    /// `height`/`width`/`depth` (number, optional). One column per
+    /// point. Output: `geometry`.
+    Column { height: f64, width: f64, depth: f64 },
+    /// SA-074 mass box (SA-072 `mass_box` primitive on bake).
+    /// Inputs: `position` (points, optional, default origin),
+    /// `width`/`depth`/`height` (number, optional). Position is the
+    /// footprint centre. Output: `geometry`.
+    MassBox { width: f64, depth: f64, height: f64 },
+    /// SA-074 lofted mass (SA-072 loft primitive on bake: bulged
+    /// superellipse profiles, twist, top scale). Inputs: `position`
+    /// (points, optional), `width`/`depth`/`height`/`twist_deg`/
+    /// `top_scale` (number, optional). Output: `geometry`.
+    Loft {
+        width: f64,
+        depth: f64,
+        height: f64,
+        twist_deg: f64,
+        top_scale: f64,
+        segments: u32,
+        rings: u32,
+    },
+    /// Unknown/future node kind from a saved graph: deserializes so
+    /// the graph loads, then evaluation rejects it with a visible
+    /// `flow.unknown_node_kind` error instead of crashing.
+    #[serde(other)]
+    Unknown,
 }
 
 impl FlowNodeKind {
@@ -76,6 +117,11 @@ impl FlowNodeKind {
             FlowNodeKind::Component { .. } => "component",
             FlowNodeKind::Array { .. } => "array",
             FlowNodeKind::Merge => "merge",
+            FlowNodeKind::Grid { .. } => "grid",
+            FlowNodeKind::Column { .. } => "column",
+            FlowNodeKind::MassBox { .. } => "mass_box",
+            FlowNodeKind::Loft { .. } => "loft",
+            FlowNodeKind::Unknown => "unknown",
         }
     }
 
@@ -90,7 +136,7 @@ impl FlowNodeKind {
                 ("height", "number", false),
             ],
             FlowNodeKind::Component { .. } => &[
-                ("position", "point", true),
+                ("position", "points", true),
                 ("rotation_deg", "number", false),
             ],
             FlowNodeKind::Array { .. } => &[
@@ -100,6 +146,34 @@ impl FlowNodeKind {
                 ("dy", "number", false),
             ],
             FlowNodeKind::Merge => &[("a", "geometry", true), ("b", "geometry", true)],
+            FlowNodeKind::Grid { .. } => &[
+                ("origin", "point", false),
+                ("count_x", "number", false),
+                ("count_y", "number", false),
+                ("spacing_x", "number", false),
+                ("spacing_y", "number", false),
+            ],
+            FlowNodeKind::Column { .. } => &[
+                ("position", "points", true),
+                ("height", "number", false),
+                ("width", "number", false),
+                ("depth", "number", false),
+            ],
+            FlowNodeKind::MassBox { .. } => &[
+                ("position", "points", false),
+                ("width", "number", false),
+                ("depth", "number", false),
+                ("height", "number", false),
+            ],
+            FlowNodeKind::Loft { .. } => &[
+                ("position", "points", false),
+                ("width", "number", false),
+                ("depth", "number", false),
+                ("height", "number", false),
+                ("twist_deg", "number", false),
+                ("top_scale", "number", false),
+            ],
+            FlowNodeKind::Unknown => &[],
         }
     }
 
@@ -108,10 +182,15 @@ impl FlowNodeKind {
         match self {
             FlowNodeKind::Number { .. } | FlowNodeKind::Slider { .. } => ("value", "number"),
             FlowNodeKind::Point { .. } => ("point", "point"),
+            FlowNodeKind::Grid { .. } => ("points", "points"),
             FlowNodeKind::Wall { .. }
             | FlowNodeKind::Component { .. }
             | FlowNodeKind::Array { .. }
-            | FlowNodeKind::Merge => ("geometry", "geometry"),
+            | FlowNodeKind::Merge
+            | FlowNodeKind::Column { .. }
+            | FlowNodeKind::MassBox { .. }
+            | FlowNodeKind::Loft { .. } => ("geometry", "geometry"),
+            FlowNodeKind::Unknown => ("unknown", "unknown"),
         }
     }
 }
@@ -148,6 +227,37 @@ pub enum FlowGeometry {
         position: Point2,
         rotation: f64,
     },
+    /// SA-074 real column (section width×depth, unconnected height).
+    Column {
+        position: Point2,
+        height: f64,
+        width: f64,
+        depth: f64,
+    },
+    /// SA-074 mass box; `position` is the footprint centre.
+    MassBox {
+        position: Point2,
+        width: f64,
+        depth: f64,
+        height: f64,
+    },
+    /// SA-074 lofted mass; `position` is the base centre.
+    Loft {
+        position: Point2,
+        width: f64,
+        depth: f64,
+        height: f64,
+        twist_rad: f64,
+        top_scale: f64,
+        segments: u32,
+        rings: u32,
+    },
+}
+
+/// Stable key for a column section, shared by core bake (lookup in
+/// `BakeFlow.column_types`) and the UI (type creation/reuse).
+pub fn column_section_key(width: f64, depth: f64) -> String {
+    format!("{width:.3}x{depth:.3}")
 }
 
 impl FlowGeometry {
@@ -155,6 +265,9 @@ impl FlowGeometry {
         match self {
             FlowGeometry::Wall { .. } => "wall",
             FlowGeometry::Component { .. } => "component",
+            FlowGeometry::Column { .. } => "column",
+            FlowGeometry::MassBox { .. } => "mass_box",
+            FlowGeometry::Loft { .. } => "loft",
         }
     }
 
@@ -175,6 +288,47 @@ impl FlowGeometry {
                 position: shift(position)?,
                 rotation: *rotation,
             },
+            FlowGeometry::Column {
+                position,
+                height,
+                width,
+                depth,
+            } => FlowGeometry::Column {
+                position: shift(position)?,
+                height: *height,
+                width: *width,
+                depth: *depth,
+            },
+            FlowGeometry::MassBox {
+                position,
+                width,
+                depth,
+                height,
+            } => FlowGeometry::MassBox {
+                position: shift(position)?,
+                width: *width,
+                depth: *depth,
+                height: *height,
+            },
+            FlowGeometry::Loft {
+                position,
+                width,
+                depth,
+                height,
+                twist_rad,
+                top_scale,
+                segments,
+                rings,
+            } => FlowGeometry::Loft {
+                position: shift(position)?,
+                width: *width,
+                depth: *depth,
+                height: *height,
+                twist_rad: *twist_rad,
+                top_scale: *top_scale,
+                segments: *segments,
+                rings: *rings,
+            },
         })
     }
 }
@@ -186,18 +340,126 @@ pub struct FlowNodeValue {
     pub summary: String,
 }
 
+/// SA-074 preview quantities: what Bake will create, computed in
+/// core from the terminal geometry (never in the UI). Volumes are
+/// geometric (section×height / enclosed mesh volume), not code
+/// quantities.
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct FlowQuantities {
+    pub total: usize,
+    pub walls: usize,
+    pub components: usize,
+    pub columns: usize,
+    pub mass_boxes: usize,
+    pub lofts: usize,
+    pub wall_length_m: f64,
+    pub wall_area_m2: f64,
+    pub column_volume_m3: f64,
+    pub mass_volume_m3: f64,
+}
+
+fn mesh_volume(primitive: &MeshPrimitive) -> f64 {
+    // Divergence theorem over fan-triangulated faces (same method as
+    // mesh::mesh_computed, without needing an element id).
+    let Ok((vertices, faces)) = build_primitive(primitive) else {
+        return 0.0;
+    };
+    let mut signed = 0.0;
+    for face in &faces {
+        if face.len() < 3 {
+            continue;
+        }
+        let a = vertices[face[0] as usize].to_array();
+        for i in 1..face.len() - 1 {
+            let b = vertices[face[i] as usize].to_array();
+            let c = vertices[face[i + 1] as usize].to_array();
+            signed += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                / 6.0;
+        }
+    }
+    signed.abs()
+}
+
+impl FlowQuantities {
+    pub fn of(geometry: &[FlowGeometry]) -> Self {
+        let mut q = FlowQuantities {
+            total: geometry.len(),
+            ..Default::default()
+        };
+        for item in geometry {
+            match item {
+                FlowGeometry::Wall { start, end, height } => {
+                    q.walls += 1;
+                    let length = start.distance_to(end);
+                    q.wall_length_m += length;
+                    q.wall_area_m2 += length * height;
+                }
+                FlowGeometry::Component { .. } => q.components += 1,
+                FlowGeometry::Column {
+                    height,
+                    width,
+                    depth,
+                    ..
+                } => {
+                    q.columns += 1;
+                    q.column_volume_m3 += width * depth * height;
+                }
+                FlowGeometry::MassBox {
+                    width,
+                    depth,
+                    height,
+                    ..
+                } => {
+                    q.mass_boxes += 1;
+                    q.mass_volume_m3 += width * depth * height;
+                }
+                FlowGeometry::Loft {
+                    position,
+                    width,
+                    depth,
+                    height,
+                    twist_rad,
+                    top_scale,
+                    segments,
+                    rings,
+                } => {
+                    q.lofts += 1;
+                    if let Ok(origin) = MeshVertex::new(position.x.value(), position.y.value(), 0.0)
+                    {
+                        q.mass_volume_m3 += mesh_volume(&MeshPrimitive::Loft {
+                            origin,
+                            width: *width,
+                            depth: *depth,
+                            height: *height,
+                            twist_rad: *twist_rad,
+                            top_scale: *top_scale,
+                            segments: *segments,
+                            rings: *rings,
+                        });
+                    }
+                }
+            }
+        }
+        q
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FlowEvaluation {
     /// Terminal geometry: generator outputs no other node consumes,
     /// in deterministic node order.
     pub geometry: Vec<FlowGeometry>,
     pub node_values: Vec<FlowNodeValue>,
+    /// SA-074 counts/quantities of `geometry` for preview-then-apply.
+    pub quantities: FlowQuantities,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Number(f64),
     Point(Point2),
+    Points(Vec<Point2>),
     Geometry(Vec<FlowGeometry>),
 }
 
@@ -206,6 +468,7 @@ impl Value {
         match self {
             Value::Number(_) => "number",
             Value::Point(_) => "point",
+            Value::Points(_) => "points",
             Value::Geometry(_) => "geometry",
         }
     }
@@ -214,14 +477,25 @@ impl Value {
         match self {
             Value::Number(n) => format!("{n:.2}"),
             Value::Point(p) => format!("({:.2}, {:.2})", p.x.value(), p.y.value()),
+            Value::Points(points) => format!("{} points", points.len()),
             Value::Geometry(items) => {
-                let walls = items.iter().filter(|g| g.tag() == "wall").count();
-                let comps = items.len() - walls;
-                match (walls, comps) {
-                    (0, 0) => "empty".to_string(),
-                    (w, 0) => format!("{w} wall{}", if w == 1 { "" } else { "s" }),
-                    (0, c) => format!("{c} component{}", if c == 1 { "" } else { "s" }),
-                    (w, c) => format!("{w} walls + {c} components"),
+                let q = FlowQuantities::of(items);
+                let mut parts = Vec::new();
+                for (count, label) in [
+                    (q.walls, "walls"),
+                    (q.components, "components"),
+                    (q.columns, "columns"),
+                    (q.mass_boxes, "mass boxes"),
+                    (q.lofts, "lofts"),
+                ] {
+                    if count > 0 {
+                        parts.push(format!("{count} {label}"));
+                    }
+                }
+                if parts.is_empty() {
+                    "empty".to_string()
+                } else {
+                    parts.join(" + ")
                 }
             }
         }
@@ -301,7 +575,10 @@ pub fn evaluate(graph: &FlowGraph) -> Result<FlowEvaluation, String> {
                     wire.to_port
                 )
             })?;
-        if input.1 != out_type {
+        // A single point promotes to a one-item points list (SA-074),
+        // so pre-SA-074 point→component wires keep working.
+        let compatible = input.1 == out_type || (input.1 == "points" && out_type == "point");
+        if !compatible {
             return Err(format!(
                 "flow.type_mismatch: '{}.{}' is {out_type} but '{}.{}' needs {}",
                 from.id, wire.from_port, to.id, wire.to_port, input.1
@@ -369,9 +646,11 @@ pub fn evaluate(graph: &FlowGraph) -> Result<FlowEvaluation, String> {
             geometry.len()
         ));
     }
+    let quantities = FlowQuantities::of(&geometry);
     Ok(FlowEvaluation {
         geometry,
         node_values,
+        quantities,
     })
 }
 
@@ -427,7 +706,52 @@ fn eval_node(
             )),
         }
     };
+    // Points list input: a wired points stream, or a single point
+    // promoted to one item. `required` mirrors the port table.
+    let points = |port: &str, required: bool| -> Result<Vec<Point2>, String> {
+        match input(port) {
+            Some(Value::Points(list)) => Ok(list.clone()),
+            Some(Value::Point(p)) => Ok(vec![*p]),
+            Some(other) => Err(format!(
+                "flow.type_mismatch: '{}.{}' needs points, got {}",
+                node.id,
+                port,
+                other.type_name()
+            )),
+            None if required => Err(format!(
+                "flow.missing_input: '{}.{}' must be wired",
+                node.id, port
+            )),
+            None => Ok(vec![Point2::new(0.0, 0.0)?]),
+        }
+    };
+    // Positive dimension with an explicit upper bound (visible
+    // out-of-range rejection, never silent clamping).
+    let dimension = |port: &str, fallback: f64, max: f64| -> Result<f64, String> {
+        let value = number(port, fallback)?;
+        if value <= 0.0 || value > max {
+            return Err(format!(
+                "flow.out_of_range: node '{}' {port} must be in (0, {max}] m, got {value}",
+                node.id
+            ));
+        }
+        Ok(value)
+    };
+    let count = |port: &str, fallback: u32, max: u32| -> Result<u32, String> {
+        let value = number(port, f64::from(fallback))?;
+        if value.fract() != 0.0 || value < 1.0 || value > f64::from(max) {
+            return Err(format!(
+                "flow.out_of_range: node '{}' {port} must be an integer in 1..={max}, got {value}",
+                node.id
+            ));
+        }
+        Ok(value as u32)
+    };
     match &node.kind {
+        FlowNodeKind::Unknown => Err(format!(
+            "flow.unknown_node_kind: node '{}' has an unknown kind (saved by a newer version?) — delete it or update Sanad Arc",
+            node.id
+        )),
         FlowNodeKind::Number { value } => Ok(Value::Number(finite(*value, "value")?)),
         FlowNodeKind::Slider { value, min, max } => {
             let (value, min, max) = (
@@ -478,13 +802,18 @@ fn eval_node(
                     "flow.unknown_component: '{component}' is not in the Sanad Components catalog"
                 ));
             }
-            let position = point("position")?;
+            let positions = points("position", true)?;
             let rotation = number("rotation_deg", *rotation_deg)?.to_radians();
-            Ok(Value::Geometry(vec![FlowGeometry::Component {
-                component: component.clone(),
-                position,
-                rotation,
-            }]))
+            Ok(Value::Geometry(
+                positions
+                    .into_iter()
+                    .map(|position| FlowGeometry::Component {
+                        component: component.clone(),
+                        position,
+                        rotation,
+                    })
+                    .collect(),
+            ))
         }
         FlowNodeKind::Array { count, dx, dy } => {
             let items = geometry("geometry")?;
@@ -521,6 +850,137 @@ fn eval_node(
                 ));
             }
             Ok(Value::Geometry(out))
+        }
+        FlowNodeKind::Grid {
+            count_x,
+            count_y,
+            spacing_x,
+            spacing_y,
+        } => {
+            let origin = match input("origin") {
+                Some(_) => point("origin")?,
+                None => Point2::new(0.0, 0.0)?,
+            };
+            let nx = count("count_x", *count_x, MAX_GRID_AXIS)?;
+            let ny = count("count_y", *count_y, MAX_GRID_AXIS)?;
+            if nx as usize * ny as usize > MAX_GRID_POINTS {
+                return Err(format!(
+                    "flow.out_of_range: grid node '{}' would make {} points, at most {MAX_GRID_POINTS}",
+                    node.id,
+                    nx as usize * ny as usize
+                ));
+            }
+            let sx = number("spacing_x", *spacing_x)?;
+            let sy = number("spacing_y", *spacing_y)?;
+            for (port, spacing, n) in [("spacing_x", sx, nx), ("spacing_y", sy, ny)] {
+                if spacing.abs() > 1000.0 || (n > 1 && spacing == 0.0) {
+                    return Err(format!(
+                        "flow.out_of_range: grid node '{}' {port} must be non-zero within ±1000 m when count > 1, got {spacing}",
+                        node.id
+                    ));
+                }
+            }
+            let mut out = Vec::with_capacity(nx as usize * ny as usize);
+            for j in 0..ny {
+                for i in 0..nx {
+                    out.push(Point2::new(
+                        origin.x.value() + sx * f64::from(i),
+                        origin.y.value() + sy * f64::from(j),
+                    )?);
+                }
+            }
+            Ok(Value::Points(out))
+        }
+        FlowNodeKind::Column {
+            height,
+            width,
+            depth,
+        } => {
+            let positions = points("position", true)?;
+            let height = dimension("height", *height, 200.0)?;
+            let width = dimension("width", *width, 5.0)?;
+            let depth = dimension("depth", *depth, 5.0)?;
+            Ok(Value::Geometry(
+                positions
+                    .into_iter()
+                    .map(|position| FlowGeometry::Column {
+                        position,
+                        height,
+                        width,
+                        depth,
+                    })
+                    .collect(),
+            ))
+        }
+        FlowNodeKind::MassBox {
+            width,
+            depth,
+            height,
+        } => {
+            let positions = points("position", false)?;
+            let width = dimension("width", *width, 500.0)?;
+            let depth = dimension("depth", *depth, 500.0)?;
+            let height = dimension("height", *height, 500.0)?;
+            Ok(Value::Geometry(
+                positions
+                    .into_iter()
+                    .map(|position| FlowGeometry::MassBox {
+                        position,
+                        width,
+                        depth,
+                        height,
+                    })
+                    .collect(),
+            ))
+        }
+        FlowNodeKind::Loft {
+            width,
+            depth,
+            height,
+            twist_deg,
+            top_scale,
+            segments,
+            rings,
+        } => {
+            let positions = points("position", false)?;
+            let width = dimension("width", *width, 500.0)?;
+            let depth = dimension("depth", *depth, 500.0)?;
+            let height = dimension("height", *height, 500.0)?;
+            let twist_deg = number("twist_deg", *twist_deg)?;
+            if twist_deg.abs() > 720.0 {
+                return Err(format!(
+                    "flow.out_of_range: loft node '{}' twist_deg must be within ±720, got {twist_deg}",
+                    node.id
+                ));
+            }
+            let top_scale = number("top_scale", *top_scale)?;
+            if top_scale <= 0.0 || top_scale > 5.0 {
+                return Err(format!(
+                    "flow.out_of_range: loft node '{}' top_scale must be in (0, 5], got {top_scale}",
+                    node.id
+                ));
+            }
+            if !(6..=64).contains(segments) || !(1..=32).contains(rings) {
+                return Err(format!(
+                    "flow.out_of_range: loft node '{}' segments must be 6..=64 and rings 1..=32",
+                    node.id
+                ));
+            }
+            Ok(Value::Geometry(
+                positions
+                    .into_iter()
+                    .map(|position| FlowGeometry::Loft {
+                        position,
+                        width,
+                        depth,
+                        height,
+                        twist_rad: twist_deg.to_radians(),
+                        top_scale,
+                        segments: *segments,
+                        rings: *rings,
+                    })
+                    .collect(),
+            ))
         }
     }
 }

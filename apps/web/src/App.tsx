@@ -1,21 +1,34 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import init, { SanadSession } from './wasm/sanad_wasm.js';
 import { SANAD_WASM_BASE64 } from './wasm/sanad_wasm_base64';
 import { stringsFor, type Lang } from './i18n';
 import { LOCALES, isLang, isRtl } from './locales';
 import { shellStrings } from './shell/i18n-shell';
 import Ribbon from './shell/Ribbon';
+import DockPanel from './shell/DockPanel';
+import CustomiseDialog from './shell/CustomiseDialog';
+import { layoutStrings } from './shell/i18n-layout';
+import {
+  clearLayout, clampPanelSize, defaultLayout, dockPanel, fallbackTab,
+  loadLayout, patchPanel, presetLayout, saveLayout,
+  type DockZone, type LayoutPreset, type LayoutState, type PanelId,
+  type PanelLayout,
+} from './shell/layout';
 import ProjectBrowser from './shell/ProjectBrowser';
 import PropertiesPalette from './shell/PropertiesPalette';
 import { CommandPalette, Dialogs, type CopyFloorRequest, type DialogKind } from './shell/dialogs';
 import { Icon } from './shell/icons';
-import { RIBBON, type TabId } from './shell/ribbonConfig';
+import { NO_PROJECT_ACTIONS, RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
 import DesignHistoryPanel from './shell/DesignHistoryPanel';
 import ProjectControlsPanel, { loadControls, controlsVisible, CONTROLS_KEY, type ProjectControls } from './shell/ProjectControlsPanel';
 import MeshPanel, { type MeshOperation } from './shell/MeshPanel';
 import { massEdgeStructure, massFaceWalls, massLevelFloors } from './shell/massConvert';
+import {
+  INFERENCE_STYLE, faceNormal, inferenceCandidates, inferenceLabel,
+  planPushPullDistance, snapPushPullDistance, type InferenceKind, type Pt3,
+} from './shell/inference';
 import AiPanel from './shell/AiPanel';
 import VoicePanel from './shell/VoicePanel';
 import { loadTalk, phrases, speak } from './shell/talking';
@@ -28,6 +41,7 @@ import ComponentStudio, { loadCustomLibrary, saveCustomLibrary,
 import EnvironmentPanel, { loadEnv, ENV_KEY, type EnvSettings } from './shell/EnvironmentPanel';
 import ComponentTypePicker, { type ComponentChoice } from './shell/ComponentTypePicker';
 import FlowPanel from './shell/FlowPanel';
+import { clearStoredFlowGraph, embedFlowGraph, extractFlowGraph } from './shell/flowStore';
 import LevelElevationPanel from './shell/LevelElevationPanel';
 import ClashPanel from './shell/ClashPanel';
 import PlanningPanel from './shell/PlanningPanel';
@@ -55,7 +69,7 @@ import {
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
   type ProjectState, type RefPointState, type Tool, type ViewDef, type AnalysisOverlay,
-  type StairShape,
+  type StairShape, type SevcPreview,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -89,6 +103,7 @@ const SHORTCUT_TOOLS: Record<string, Tool> = {
   mi: 'mirror', tr: 'trim', cmp: 'component',
   mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
   mass: 'massBox', sphere: 'massSphere', loft: 'massLoft', sweep: 'massSweep',
+  pp: 'pushPull',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -403,6 +418,54 @@ export default function App(): JSX.Element {
   // drawers (closed by default) so the canvas always keeps the space.
   const [browserOpen, setBrowserOpen] = useState(false);
   const [propsOpen, setPropsOpen] = useState(false);
+  // SA-076 dockable/customisable UI: layout persisted per browser
+  // (localStorage, versioned, corrupt data falls back to default).
+  // Narrow screens keep the SA-020 drawers; the saved wide layout
+  // applies again when the screen is wide.
+  const layoutKnown = useMemo(() => ({
+    tabIds: RIBBON.map((t) => t.id),
+    groupKeys: RIBBON.flatMap((t) => t.panels.map((pn) => `${t.id}:${pn.id}`)),
+    actions: [...new Set(RIBBON.flatMap((t) => t.panels.flatMap(
+      (pn) => pn.tools.map((tl) => tl.action)
+        .filter((a): a is string => Boolean(a)))))],
+  }), []);
+  const [layout, setLayout] = useState<LayoutState>(
+    () => loadLayout(window.localStorage, layoutKnown));
+  const [customiseOpen, setCustomiseOpen] = useState(false);
+  const [dragZone, setDragZone] = useState<DockZone | null>(null);
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 1100);
+  const skipLayoutSaveRef = useRef(false);
+  useEffect(() => {
+    const onResize = () => setNarrow(window.innerWidth <= 1100);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  useEffect(() => {
+    if (skipLayoutSaveRef.current) { skipLayoutSaveRef.current = false; return; }
+    saveLayout(window.localStorage, layout);
+  }, [layout]);
+  const patchLayoutPanel = useCallback((id: PanelId, patch: Partial<PanelLayout>) => {
+    setLayout((l) => {
+      const size = patch.width !== undefined || patch.height !== undefined
+        ? clampPanelSize(id, patch.width ?? l.panels[id].width,
+          patch.height ?? l.panels[id].height,
+          window.innerWidth, window.innerHeight)
+        : null;
+      return patchPanel(l, id, size ? { ...patch, ...size } : patch);
+    });
+  }, []);
+  const dockLayoutPanel = useCallback(
+    (id: PanelId, zone: DockZone, x?: number, y?: number) => {
+      setLayout((l) => dockPanel(l, id, zone, x, y));
+    }, []);
+  const applyLayoutPreset = useCallback((preset: LayoutPreset) => {
+    setLayout((l) => presetLayout(preset, l));
+  }, []);
+  const resetLayout = useCallback(() => {
+    skipLayoutSaveRef.current = true;
+    clearLayout(window.localStorage);
+    setLayout(defaultLayout(layoutKnown.tabIds));
+  }, [layoutKnown]);
   const suppressClickRef = useRef(false);
   const [hint, setHint] = useState<string | null>(null);
   const [savedLocally, setSavedLocally] = useState(false);
@@ -424,9 +487,21 @@ export default function App(): JSX.Element {
     return () => { cancelAnimationFrame(raf); window.removeEventListener('resize', measure); window.removeEventListener('scroll', measure, true); };
   }, [tool, activeTab]);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  // SA-076: hiding the active ribbon tab falls back to a visible one.
+  useEffect(() => {
+    setActiveTab((t) => fallbackTab(layout, t) as TabId);
+  }, [layout]);
   const [dialog, setDialog] = useState<DialogKind>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  // SA-075 time machine: read-only preview of a past version. While
+  // set, plan/3D render the snapshot and dispatch blocks every
+  // mutating op (see guard below) — no silent edits to a preview.
+  const [preview, setPreview] = useState<SevcPreview | null>(null);
+  const previewRef = useRef<SevcPreview | null>(null);
+  previewRef.current = preview;
+  // Set when an edit is attempted during preview (banner explains).
+  const [previewBlocked, setPreviewBlocked] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [controls, setControls] = useState<ProjectControls>(() => loadControls());
   const [aiMode, setAiMode] = useState<AiMode | 'image' | null>(null);
@@ -475,7 +550,16 @@ export default function App(): JSX.Element {
   const [ortho, setOrtho] = useState(false);
   // SA-047 strong snap marker (type + label) shown at the cursor.
   const [snapInfo, setSnapInfo] = useState<
-    { point: Point; kind: string; label: string } | null>(null);
+    { point: Point; kind: InferenceKind; label: string;
+      guide?: [Point, Point] } | null>(null);
+  // SA-073 Push/Pull: face picked, drag/armed distance preview only —
+  // the model is not mutated until commit dispatches EditMesh.
+  const [pushPull, setPushPull] = useState<{
+    elementId: string; face: number; normal: Pt3;
+    polygon: Point[]; startPlan: Point; startScreenY: number;
+    distance: number; typed: string; phase: 'drag' | 'armed';
+    moved: boolean;
+  } | null>(null);
   // SA-056: plan shows the active level solid, other levels ghosted
   // (underlay); All levels makes every level solid/selectable.
   const [showAllLevels, setShowAllLevels] = useState(false);
@@ -515,7 +599,9 @@ export default function App(): JSX.Element {
           try {
             const restored: CoreResponse = JSON.parse(
               session.handle(JSON.stringify({
-                contract_version: 1, op: 'load_state', project: JSON.parse(saved),
+                contract_version: 1, op: 'load_state',
+                // SA-074: flow graph rides inside the project payload.
+                project: extractFlowGraph(JSON.parse(saved)).project,
               })),
             );
             initial = restored;
@@ -543,10 +629,54 @@ export default function App(): JSX.Element {
   const dispatch = useCallback((request: unknown): CoreResponse | null => {
     const session = sessionRef.current;
     if (!session) return null;
+    // SA-075: while previewing a past version, only read-only ops (and
+    // branch creation, which does not touch the model) may run.
+    // Editing is blocked with a visible hint, never applied silently.
+    if (previewRef.current) {
+      const op = (request as { op?: string } | null)?.op ?? '';
+      const readOnly = [
+        'state', 'sevc_preview', 'sevc_compare', 'sevc_diff', 'sevc_branch',
+        'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
+        'sheet_view', 'schedule', 'analysis_run', 'planning_report',
+        'adk_report', 'export_ifc',
+      ];
+      if (!readOnly.includes(op)) {
+        setPreviewBlocked(true);
+        setHint(window.localStorage.getItem(LANG_KEY) === 'ar'
+          ? 'أنت تعاين نسخة سابقة (للقراءة فقط) — أنهِ المعاينة أولاً للتعديل.'
+          : 'Previewing a past version (read-only) — exit preview first to edit.');
+        return null;
+      }
+    }
     const next: CoreResponse = JSON.parse(session.handle(JSON.stringify(request)));
     setResponse(next);
     return next;
   }, []);
+  // SA-075: enter/leave time-machine preview. Entering asks the core
+  // for the snapshot (sevc_preview); the live model is untouched, so
+  // exiting restores it exactly. Previewing head = live model.
+  const onPreviewVersion = useCallback((rev: string | null) => {
+    if (!rev) { setPreview(null); previewRef.current = null; setPreviewBlocked(false); return; }
+    const res = dispatch({ contract_version: 1, op: 'sevc_preview', target: rev });
+    if (res?.status === 'ok' && res.sevc_preview && !res.sevc_preview.is_head) {
+      setPreview(res.sevc_preview);
+      setPreviewBlocked(false);
+      setSelection([]);
+    } else if (res?.status === 'ok') {
+      setPreview(null); previewRef.current = null;
+    }
+  }, [dispatch, setSelection]);
+  // SA-075 restore: exit preview, then existing rollback semantics
+  // (a NEW version with the old tree; history preserved).
+  const onRestoreVersion = useCallback((rev: string) => {
+    setPreview(null);
+    previewRef.current = null;
+    dispatch({
+      contract_version: 1, op: 'sevc_rollback', target: rev, message: '',
+      author: window.localStorage.getItem(AUTHOR_KEY) || 'engineer',
+      timestamp_ms: Date.now(),
+    });
+  }, [dispatch]);
   const execute = useCallback(
     (command: unknown) => dispatch({ contract_version: 1, op: 'execute', command }),
     [dispatch],
@@ -564,7 +694,8 @@ export default function App(): JSX.Element {
     const json = response.project_json;
     const timer = window.setTimeout(() => {
       try {
-        window.localStorage.setItem(STORAGE_KEY, json);
+        window.localStorage.setItem(STORAGE_KEY,
+          JSON.stringify(embedFlowGraph(JSON.parse(json))));
         if (response.sevc_json) window.localStorage.setItem(SEVC_KEY, response.sevc_json);
         setSavedLocally(true);
       } catch {
@@ -576,11 +707,13 @@ export default function App(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [response]);
 
-  const state = response?.state;
+  const liveState = response?.state;
+  // SA-075: views render the preview snapshot while time-travelling.
+  const state = preview?.state ?? liveState;
   // SA-053: speak new engineering warnings (Talking Sanad settings).
   const spokenWarningsRef = useRef(0);
   useEffect(() => {
-    const warnings = state?.warnings ?? [];
+    const warnings = liveState?.warnings ?? [];
     if (warnings.length > spokenWarningsRef.current && warnings.length > 0) {
       const talk = loadTalk();
       if (talk.speakWarnings && !talk.muted) {
@@ -589,7 +722,7 @@ export default function App(): JSX.Element {
     }
     spokenWarningsRef.current = warnings.length;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.warnings?.length]);
+  }, [liveState?.warnings?.length]);
   const error =
     response && response.status !== 'ok' ? (response.message ?? response.status) : null;
 
@@ -959,41 +1092,40 @@ export default function App(): JSX.Element {
     return { px: e.clientX - (rect?.left ?? 0), py: e.clientY - (rect?.top ?? 0) };
   };
 
-  // SA-047 strong magnetic snap: endpoint / midpoint / intersection /
-  // center / perpendicular / tangent / grid, with marker + label;
-  // Ortho (F8) locks H/V, otherwise polar tracking snaps to 15°.
+  // SA-047 strong magnetic snap + SA-073 inference: endpoint /
+  // midpoint / intersection / center / extension / parallel /
+  // perpendicular / tangent / grid, each with its own colour, shape
+  // and label (shell/inference.ts) and dashed guide lines for
+  // extension/parallel/perpendicular. Ortho (F8) locks H/V,
+  // otherwise polar tracking snaps to 15°. The endpoint-snap toggle
+  // governs all inferences; the grid toggle governs grid + the
+  // parallel distance step.
   const snap = useCallback(
     (p: Point, shift: boolean, excludeId?: string, referenceOverride?: Point): Point => {
       const tol = 16 / view.scale;
       const reference = referenceOverride ?? wallStart ?? floorPoints[floorPoints.length - 1];
-      const found = (point: Point, kind: string, label: string): Point => {
-        setSnapInfo({ point, kind, label });
+      const found = (point: Point, kind: InferenceKind, label?: string,
+        guide?: [Point, Point]): Point => {
+        setSnapInfo({ point, kind, label: label ?? inferenceLabel(kind, lang), guide });
         return point;
       };
       if (snapEndpoint) {
-        type Cand = { point: Point; kind: string; label: string; prio: number };
+        type Cand = { point: Point; kind: InferenceKind; label?: string;
+          prio: number; guide?: [Point, Point] };
         const cands: Cand[] = [];
         const segs: [Point, Point][] = [];
         for (const w of walls) {
           if (w.kind.kind !== 'wall' || w.id === excludeId) continue;
           const { start, end } = w.kind;
           segs.push([start, end]);
-          cands.push({ point: start, kind: 'endpoint', label: 'Endpoint', prio: 0 });
-          cands.push({ point: end, kind: 'endpoint', label: 'Endpoint', prio: 0 });
+          cands.push({ point: start, kind: 'endpoint', prio: 0 });
+          cands.push({ point: end, kind: 'endpoint', prio: 0 });
           cands.push({ point: { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 },
-            kind: 'midpoint', label: 'Midpoint', prio: 1 });
-          if (reference) {
-            const dx = end.x - start.x, dy = end.y - start.y;
-            const len2 = dx * dx + dy * dy;
-            if (len2 > 0) {
-              const t = ((reference.x - start.x) * dx + (reference.y - start.y) * dy) / len2;
-              if (t > 0.02 && t < 0.98) {
-                cands.push({ point: { x: start.x + t * dx, y: start.y + t * dy },
-                  kind: 'perpendicular', label: 'Perpendicular', prio: 3 });
-              }
-            }
-          }
+            kind: 'midpoint', prio: 1 });
         }
+        // SA-073 extension / parallel / perpendicular inference.
+        cands.push(...inferenceCandidates(p, reference ?? null, segs, tol,
+          snapGrid ? 0.1 : 0));
         for (let i = 0; i < segs.length; i++) {
           for (let j = i + 1; j < segs.length; j++) {
             const [a, b] = segs[i]; const [c, d] = segs[j];
@@ -1003,7 +1135,7 @@ export default function App(): JSX.Element {
             const u = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / den;
             if (t >= 0 && t <= 1 && u >= 0 && u <= 1) {
               cands.push({ point: { x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) },
-                kind: 'intersection', label: 'Intersection', prio: 0 });
+                kind: 'intersection', prio: 0 });
             }
           }
         }
@@ -1011,7 +1143,7 @@ export default function App(): JSX.Element {
           const k = el.kind;
           if (k.kind === 'column' || k.kind === 'component' || k.kind === 'room') {
             const c = k.kind === 'room' ? k.location : k.position;
-            cands.push({ point: c, kind: 'center', label: 'Center', prio: 1 });
+            cands.push({ point: c, kind: 'center', prio: 1 });
             if (reference && k.kind !== 'room') {
               // Tangent point on the element's circumscribed circle.
               const ty = state?.types.find((x) => x.id === k.type_id);
@@ -1027,7 +1159,7 @@ export default function App(): JSX.Element {
                   const ang = base + sgn * (Math.PI / 2 - Math.asin(Math.min(1, r / dc))) + (sgn > 0 ? 0 : 0);
                   void off;
                   cands.push({ point: { x: c.x + r * Math.cos(ang), y: c.y + r * Math.sin(ang) },
-                    kind: 'tangent', label: 'Tangent', prio: 3 });
+                    kind: 'tangent', prio: 3 });
                 }
               }
             }
@@ -1049,13 +1181,14 @@ export default function App(): JSX.Element {
           }
         }
         if (floorPoints.length > 0) {
-          cands.push({ point: floorPoints[0], kind: 'endpoint', label: 'Close', prio: 0 });
+          cands.push({ point: floorPoints[0], kind: 'endpoint',
+            label: lang === 'ar' ? 'إغلاق' : 'Close', prio: 0 });
         }
         const hits = cands
           .map((c) => ({ ...c, d: dist(p, c.point) }))
           .filter((c) => c.d <= tol)
           .sort((a, b) => a.prio - b.prio || a.d - b.d);
-        if (hits.length) return found({ ...hits[0].point }, hits[0].kind, hits[0].label);
+        if (hits.length) return found({ ...hits[0].point }, hits[0].kind, hits[0].label, hits[0].guide);
       }
       let q = snapGrid
         ? { x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 }
@@ -1081,13 +1214,40 @@ export default function App(): JSX.Element {
         }
       }
       if (snapGrid && (q.x !== p.x || q.y !== p.y)) {
-        return found(q, 'grid', 'Grid 0.1 m');
+        return found(q, 'grid', lang === 'ar' ? 'شبكة 0.1 م' : 'Grid 0.1 m');
       }
       setSnapInfo(null);
       return q;
     },
-    [walls, state, view.scale, ortho, wallStart, floorPoints, snapEndpoint, snapGrid],
+    [walls, state, view.scale, ortho, wallStart, floorPoints, snapEndpoint, snapGrid, lang],
   );
+
+  // SA-073 Push/Pull commit: exactly one EditMesh extrude_face via
+  // the Command Bus; the core recomputes the normal and validates.
+  // Negative distance pushes the face in. Preview never mutates.
+  const commitPushPull = useCallback((distance: number,
+    target?: { elementId: string; face: number }) => {
+    const pp = target ?? pushPull;
+    if (!pp) return;
+    setPushPull(null);
+    if (Math.abs(distance) < 0.005) {
+      setHint(lang === 'ar' ? 'دفع/سحب: المسافة صفر — لم يتغير شيء'
+        : 'Push/Pull: zero distance — nothing changed.');
+      return;
+    }
+    const res = execute({ type: 'EditMesh', id: pp.elementId,
+      operation: { operation: 'extrude_face', face: pp.face, distance } });
+    if (res?.status === 'ok') {
+      setSelection([pp.elementId]);
+      setMeshMode('face');
+      setMeshSelection({ elementId: pp.elementId, mode: 'face', indices: [pp.face] });
+      setHint(lang === 'ar'
+        ? `دفع/سحب ${distance > 0 ? '+' : ''}${distance.toFixed(2)} م ✓ — انقر وجهًا آخر أو Esc`
+        : `Push/Pull ${distance > 0 ? '+' : ''}${distance.toFixed(2)} m ✓ — click another face or Esc`);
+    } else {
+      setHint(res?.message ?? 'Push/Pull rejected by the core.');
+    }
+  }, [execute, lang, setSelection, pushPull]);
 
   const deleteSelected = useCallback(() => {
     if (selectedTagId) {
@@ -1280,7 +1440,8 @@ export default function App(): JSX.Element {
   const saveNow = useCallback(() => {
     if (!response?.project_json) return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, response.project_json);
+      window.localStorage.setItem(STORAGE_KEY,
+        JSON.stringify(embedFlowGraph(JSON.parse(response.project_json))));
       setSavedLocally(true);
       setHint(s.savedNow);
     } catch {
@@ -1291,7 +1452,8 @@ export default function App(): JSX.Element {
   // SA-057: native .sanad project file (header/version/checksum).
   const exportFile = useCallback(async () => {
     if (!response?.project_json || !state) return;
-    const text = await encodeSanad('project', JSON.parse(response.project_json));
+    const text = await encodeSanad('project',
+      embedFlowGraph(JSON.parse(response.project_json)));
     // SA-059: native save dialog inside the Tauri desktop shell.
     if (isDesktop()) {
       await desktopSaveSanad(`${state.name || 'sanad-project'}.sanad`, text);
@@ -1321,7 +1483,8 @@ export default function App(): JSX.Element {
           setHint(t.hintInvalidFile);
           return;
         }
-        const project = decoded.payload;
+        // SA-074: restore the embedded flow graph (if any) with the project.
+        const project = extractFlowGraph(decoded.payload).project;
         const res = dispatch({ contract_version: 1, op: 'load_state', project });
         if (res?.status === 'ok') {
           setSelectedId(null);
@@ -1364,6 +1527,7 @@ export default function App(): JSX.Element {
     if (state?.initialized) {
       dispatch({ contract_version: 1, op: 'reset' });
       window.localStorage.removeItem(STORAGE_KEY);
+      clearStoredFlowGraph();
       setSavedLocally(false);
       setSelectedId(null);
       setWallStart(null);
@@ -1751,10 +1915,11 @@ export default function App(): JSX.Element {
     setMirrorAxis(null);
     setTrimTarget(null);
     setDrag(null);
+    setPushPull(null);
     // SA-032 door/window + SA-042 Modify parity: select/move/copy/
     // mirror/trim edit directly in 3D; creation tools return to plan.
     if (next === 'grid') { openSitePlan(); return; }
-    const edit3dTools: Tool[] = ['door', 'window', 'select', 'move', 'copy', 'mirror', 'trim', 'pan'];
+    const edit3dTools: Tool[] = ['door', 'window', 'select', 'move', 'copy', 'mirror', 'trim', 'pan', 'pushPull'];
     if (viewMode === '3d' && !edit3dTools.includes(next)) {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
@@ -1867,6 +2032,7 @@ export default function App(): JSX.Element {
       case 'import:open': setImportOpen(true); setFileMenuOpen(false); break;
       case 'sevc:open': setHistoryOpen(true); break;
       case 'controls:open': setControlsOpen(true); break;
+      case 'customise:open': setCustomiseOpen(true); break;
       case 'ai:open': setAiMode('ask'); break;
       case 'ai:propose': setAiMode('propose'); break;
       case 'ai:check': setAiMode('check'); break;
@@ -1933,6 +2099,7 @@ export default function App(): JSX.Element {
       MB: 'meshBox', MESHBOX: 'meshBox', MP: 'meshPlane', MESHPLANE: 'meshPlane',
       MC: 'meshCylinder', MESHCYLINDER: 'meshCylinder',
       MI: 'mirror', MIRROR: 'mirror', TR: 'trim', TRIM: 'trim', EXTEND: 'trim',
+      PP: 'pushPull', PUSHPULL: 'pushPull', EXTRUDE: 'pushPull',
     };
     if (toolCommands[cmd]) {
       if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
@@ -2007,6 +2174,14 @@ export default function App(): JSX.Element {
   // and returns to Select (highlighted); Esc cancels the current
   // segment/step first, then returns to Select.
   const finishCommand = useCallback(() => {
+    if (tool === 'pushPull' && pushPull) {
+      // Enter commits the typed distance if any, else the drag one;
+      // stay on the tool for the next face (SketchUp behaviour).
+      const typed = Number(pushPull.typed);
+      commitPushPull(pushPull.typed && Number.isFinite(typed)
+        ? typed : pushPull.distance);
+      return;
+    }
     if (tool === 'inPlace' && inPlacePoints.length >= 2) { finishInPlace(); }
     else if (floorPoints.length >= 3) { closeFloor(); }
     else if (tool === 'discipline' && disciplinePoints.length >= 3) {
@@ -2018,8 +2193,14 @@ export default function App(): JSX.Element {
     setSketchAnchor(null); setArcClicks([]);
     activateTool('select');
     setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
-  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace]);
+  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull]);
   const cancelStep = useCallback(() => {
+    if (pushPull) {
+      setPushPull(null);
+      setHint(lang === 'ar' ? 'أُلغي الدفع/السحب — لم يتغير النموذج'
+        : 'Push/Pull cancelled — model unchanged.');
+      return;
+    }
     if (arcClicks.length) { setArcClicks((pts) => pts.slice(0, -1)); return; }
     if (sketchAnchor) { setSketchAnchor(null); return; }
     if (inPlacePoints.length) { setInPlacePoints((pts) => pts.slice(0, -1)); return; }
@@ -2036,7 +2217,7 @@ export default function App(): JSX.Element {
     setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
     activateTool('select');
   }, [floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
-    mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor]);
+    mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2053,6 +2234,20 @@ export default function App(): JSX.Element {
         e.preventDefault(); cancelStep(); return;
       }
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+      // SA-073: typing a number during Push/Pull sets exact distance.
+      if (e.type === 'keydown' && pushPull && !e.ctrlKey && !e.metaKey
+          && (/^[0-9.\-]$/.test(e.key) || e.key === 'Backspace')) {
+        e.preventDefault();
+        setPushPull((pp) => {
+          if (!pp) return pp;
+          const typed = e.key === 'Backspace' ? pp.typed.slice(0, -1)
+            : (pp.typed + e.key).slice(0, 10);
+          const v = Number(typed);
+          return { ...pp, typed,
+            distance: typed && Number.isFinite(v) ? v : pp.distance };
+        });
+        return;
+      }
       if (e.code === 'Space') spaceRef.current = e.type === 'keydown';
       if (e.type !== 'keydown') return;
       if (e.key === 'F8') { e.preventDefault(); setOrtho((v) => !v); return; }
@@ -2118,7 +2313,7 @@ export default function App(): JSX.Element {
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
     newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection,
-    tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks]);
+    tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks, pushPull]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     if (!controlsVisible(controls, el)) return false;
@@ -2377,6 +2572,44 @@ export default function App(): JSX.Element {
     let i = 1;
     while (used.has(String(i))) i++;
     return String(i);
+  }
+
+  /** SA-073 plan Push/Pull face pick: containing face with the
+   * highest centroid (top face wins over bottom); vertical faces
+   * project to a plan line, so fall back to the nearest projected
+   * face edge within tolerance. Mesh/mass faces only. */
+  function pickPushPullFace(raw: Point):
+    { elementId: string; face: number; normal: Pt3; polygon: Point[] } | null {
+    if (!state) return null;
+    const tol = Math.max(0.25, 12 / view.scale);
+    type Hit = { elementId: string; face: number; normal: Pt3;
+      polygon: Point[]; z: number; d: number };
+    const inside: Hit[] = [];
+    const nearEdge: Hit[] = [];
+    for (const el of state.elements.filter(elementVisible)) {
+      if (el.kind.kind !== 'mesh') continue;
+      const mk = el.kind;
+      mk.faces.forEach((face, fi) => {
+        const polygon = face.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }));
+        const normal = faceNormal(mk.vertices, face);
+        if (!normal) return;
+        const z = face.reduce((sum, i) => sum + mk.vertices[i].z, 0) / face.length;
+        if (pointInPolygon(raw, polygon)) {
+          inside.push({ elementId: el.id, face: fi, normal, polygon, z, d: 0 });
+          return;
+        }
+        for (let i = 0; i < polygon.length; i++) {
+          const d = segmentProjection(raw, polygon[i],
+            polygon[(i + 1) % polygon.length]).d;
+          if (d <= tol) nearEdge.push({ elementId: el.id, face: fi, normal, polygon, z, d });
+        }
+      });
+    }
+    inside.sort((a, b) => b.z - a.z);
+    nearEdge.sort((a, b) => a.d - b.d);
+    const hit = inside[0] ?? nearEdge[0];
+    return hit ? { elementId: hit.elementId, face: hit.face,
+      normal: hit.normal, polygon: hit.polygon } : null;
   }
 
   function onPlanClick(e: React.MouseEvent): void {
@@ -2910,8 +3143,36 @@ export default function App(): JSX.Element {
       panRef.current = { px, py, view, moved: false };
       return;
     }
-    // SA-020: drag editing with select/move/copy tools (left button).
     if (e.button !== 0 || !state?.initialized) return;
+    // SA-073 Push/Pull in plan: press on a mesh/mass face starts the
+    // drag; a click without drag arms it (move + click commits, or
+    // type a distance + Enter). Pressing again while armed commits.
+    if (tool === 'pushPull') {
+      const { px, py } = eventPoint(e);
+      if (pushPull?.phase === 'armed') {
+        suppressClickRef.current = true;
+        const typed = Number(pushPull.typed);
+        commitPushPull(pushPull.typed && Number.isFinite(typed)
+          ? typed : pushPull.distance);
+        return;
+      }
+      const raw = toPlan(px, py);
+      const hit = pickPushPullFace(raw);
+      if (!hit) {
+        setHint(lang === 'ar'
+          ? 'دفع/سحب يعمل على أوجه المش/الكتلة فقط — انقر وجه كتلة (الجدران بمقابض السماكة)'
+          : 'Push/Pull works on mesh/mass faces only — click a mass face (walls use thickness grips).');
+        return;
+      }
+      setSelection([hit.elementId]);
+      setMeshMode('face');
+      setMeshSelection({ elementId: hit.elementId, mode: 'face', indices: [hit.face] });
+      setPushPull({ ...hit, startPlan: raw, startScreenY: py,
+        distance: 0, typed: '', phase: 'drag', moved: false });
+      setHint(null);
+      return;
+    }
+    // SA-020: drag editing with select/move/copy tools (left button).
     if (tool !== 'select' && tool !== 'move' && tool !== 'copy') return;
     if (tool === 'select' && !hitTest(toPlan(...(() => { const q = eventPoint(e); return [q.px, q.py] as const; })()))) {
       const { px, py } = eventPoint(e);
@@ -3012,6 +3273,19 @@ export default function App(): JSX.Element {
       return;
     }
     const raw = toPlan(px, py);
+    if (pushPull && tool === 'pushPull') {
+      // Live preview distance only; model untouched until commit.
+      if (!pushPull.typed) {
+        const distance = snapPushPullDistance(planPushPullDistance(
+          pushPull.normal, pushPull.startPlan, raw,
+          pushPull.startScreenY, py, view.scale), snapGrid);
+        setPushPull({ ...pushPull, distance,
+          moved: pushPull.moved || Math.abs(distance) > 0.001 });
+      }
+      setCursor(raw);
+      setSnapInfo(null);
+      return;
+    }
     if (tagDrag) {
       setTagDrag({ ...tagDrag, pos: snap(raw, e.shiftKey), moved: true });
       setCursor(snap(raw, e.shiftKey));
@@ -3072,6 +3346,18 @@ export default function App(): JSX.Element {
     setCursor(snap(raw, e.shiftKey));
   }
   function onMouseUp(): void {
+    if (pushPull && tool === 'pushPull' && pushPull.phase === 'drag') {
+      suppressClickRef.current = true;
+      if (pushPull.moved && Math.abs(pushPull.distance) >= 0.005) {
+        commitPushPull(pushPull.distance);
+      } else {
+        // Click without drag: arm it — move, then click / type+Enter.
+        setPushPull({ ...pushPull, phase: 'armed', distance: 0 });
+        setHint(lang === 'ar'
+          ? 'حرّك للسحب/الدفع ثم انقر، أو اكتب مسافة + Enter، Esc للإلغاء'
+          : 'Move to push/pull, then click — or type a distance + Enter. Esc cancels.');
+      }
+    }
     if (gripDrag) {
       const finished = gripDrag;
       setGripDrag(null);
@@ -3313,6 +3599,140 @@ export default function App(): JSX.Element {
     ? (state?.types ?? []).filter((ty) => ty.kind.family === toolFamily) : [];
   const qatBtn = 'rounded p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
+  // SA-076 dockable panels: content is the existing Browser /
+  // Properties / Modify UI unchanged; DockPanel + layout decide
+  // where each one lives (dock left/right/top/bottom or float).
+  const ls = layoutStrings(lang);
+  const sketching = (tool === 'roof' || tool === 'floor' || tool === 'ceiling'
+    || tool === 'wall') && viewMode !== '3d';
+  const modifyHorizontal = narrow || layout.panels.modify.dock === 'top'
+    || layout.panels.modify.dock === 'bottom'
+    || (layout.panels.modify.dock === 'float' && layout.panels.modify.width >= 320);
+  const qatTools = layout.quickAccess.map((action) => {
+    for (const tab of RIBBON) {
+      for (const panel of tab.panels) {
+        const found = panel.tools.find((tl) => tl.action === action);
+        if (found) return found;
+      }
+    }
+    return null;
+  }).filter((tl): tl is NonNullable<typeof tl> => Boolean(tl));
+  const openProperties = () => {
+    setPropsOpen(true);
+    if (!narrow) {
+      patchLayoutPanel('properties', { hidden: false, collapsed: false, pinned: true });
+    }
+  };
+
+  const modifyContent = (
+    <div role="toolbar" aria-label={s.modifyBar}
+      className={modifyHorizontal
+        ? 'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-0.5'
+        : 'flex min-h-0 flex-1 flex-col items-stretch gap-1 overflow-y-auto px-1 py-1'}>
+      {([
+        ['add', s.tools.add, () => activateTool('wall'), tool === 'wall'],
+        ['select', s.tools.select, () => activateTool('select'), tool === 'select'],
+        ['move', s.tools.move, () => { activateTool('move'); setModifyPanel('move'); }, tool === 'move'],
+        ['copy', s.tools.copy, () => { activateTool('copy'); setModifyPanel('copy'); }, tool === 'copy'],
+        ['copyFloor', s.tools.copyFloor, () => dispatchAction('create:copyFloor'), dialog === 'copyFloor'],
+        ['rotate', s.tools.rotate, () => setModifyPanel('rotate'), modifyPanel === 'rotate'],
+        ['mirror', s.tools.mirror, () => { activateTool('mirror'); setModifyPanel('mirror'); }, tool === 'mirror'],
+        ['array', s.tools.array, () => setModifyPanel('array'), modifyPanel === 'array'],
+        ['trim', s.tools.trim, () => activateTool('trim'), tool === 'trim'],
+        ['align', s.alignVertical, () => alignSelected(true), false],
+        ['align', s.alignHorizontal, () => alignSelected(false), false],
+        ['offset', s.tools.offset, () => setModifyPanel('offset'), modifyPanel === 'offset'],
+        ['delete', s.tools.delete, () => deleteSelected(), false],
+      ] as [string, string, () => void, boolean][]).map(([icon, label, onClick, active], i) => (
+        <button key={`${icon}-${i}`} type="button" disabled={!hasProject}
+          title={label} aria-label={label} aria-pressed={active}
+          onClick={onClick}
+          className={`flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[13px] ${
+            active ? 'bg-sky-600 font-medium text-white'
+              : 'text-slate-700 hover:bg-slate-200'} disabled:cursor-not-allowed disabled:opacity-40`}>
+          <Icon name={icon} size={17} />
+          <span className={modifyHorizontal ? 'max-[1100px]:hidden' : ''}>{label}</span>
+        </button>
+      ))}
+      <span className={`${modifyHorizontal ? 'ms-auto' : 'mt-auto text-center'} shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700`} dir="ltr">
+        {s.selectedCount.replace('{n}', String(selectedIds.length))}
+      </span>
+    </div>
+  );
+
+  const panelContent: Record<PanelId, ReactNode> = {
+    browser: (
+      <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
+        selectedDimensionId={selectedDimensionId}
+        onSelectDimension={(id) => { setSelectedDimensionId(id); setSelectedId(null); setBrowserOpen(false); }}
+        onEditLevel={(level) => { setEditLevel(level); setDialog('editLevel'); setBrowserOpen(false); }}
+        onEditGrid={(grid) => { setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
+        onDeleteGrid={(grid) => execute({ type: 'DeleteGrid', id: grid.id })}
+        onSelect={(id) => { setSelectedId(id); setSelectedDimensionId(null); }}
+        onRenameElement={startRename}
+        onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
+        onOpen3d={() => { open3d(); setBrowserOpen(false); }}
+        activeLevelId={activeLevelId} viewMode={viewMode} hideTitle={!narrow} />
+    ),
+    properties: (
+      <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
+        selected={selected} infoRows={selectedInfo} error={error}
+        onExecute={(command) => execute(command)}
+        onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
+        onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
+        onRenameProject={(name) => execute({ type: 'RenameProject', name })}
+        onAddMaterial={() => setMaterialsOpen(true)}
+        liveDims={liveDims} onLiveDim={commitLiveDim}
+        activeViewName={activeView ? viewName(activeView) : s.none}
+        scaleLabel={scalePreset.label} />
+    ),
+    modify: modifyContent,
+  };
+  const panelTitle = (id: PanelId): string => (id === 'browser' ? s.browser
+    : id === 'properties' ? s.properties : s.modifyBar);
+  const renderPanel = (id: PanelId, stacked = false): ReactNode => {
+    if (!narrow && layout.panels[id].hidden) return null;
+    // SA-069 preserved in every dock/float position: while sketching,
+    // the sketch bar takes the Modify strip's place.
+    if (id === 'modify' && sketching) return null;
+    return (
+      <DockPanel key={id} id={id} title={panelTitle(id)}
+        layout={layout.panels[id]} strings={ls} rtl={rtl} narrow={narrow}
+        inlineHeader={id === 'modify' && modifyHorizontal}
+        stacked={stacked}
+        drawerOpen={id === 'browser' ? browserOpen : propsOpen}
+        onDrawerClose={() => (id === 'browser'
+          ? setBrowserOpen(false) : setPropsOpen(false))}
+        closeLabel={s.close}
+        onPatch={(patch) => patchLayoutPanel(id, patch)}
+        onDock={(zone, x, y) => dockLayoutPanel(id, zone, x, y)}
+        onDragZone={setDragZone}>
+        {panelContent[id]}
+      </DockPanel>
+    );
+  };
+  const zonePanels = (zone: DockZone): PanelId[] => (narrow ? []
+    : (['browser', 'properties', 'modify'] as PanelId[])
+      .filter((id) => layout.panels[id].dock === zone && !layout.panels[id].hidden));
+  const sideColumn = (zone: 'left' | 'right'): ReactNode => {
+    const ids = zonePanels(zone);
+    if (ids.length === 0) return null;
+    const expanded = ids.filter((id) => !layout.panels[id].collapsed
+      && layout.panels[id].pinned).length;
+    return (
+      <div className="flex min-h-0 shrink-0 flex-col">
+        {ids.map((id) => renderPanel(id, expanded > 1))}
+      </div>
+    );
+  };
+  const dockIndicatorCls: Record<DockZone, string> = {
+    left: 'left-2 top-1/2 h-44 w-24 -translate-y-1/2',
+    right: 'right-2 top-1/2 h-44 w-24 -translate-y-1/2',
+    top: 'left-1/2 top-2 h-16 w-56 -translate-x-1/2',
+    bottom: 'bottom-2 left-1/2 h-16 w-56 -translate-x-1/2',
+    float: 'left-1/2 top-1/2 h-24 w-44 -translate-x-1/2 -translate-y-1/2',
+  };
+
   return (
     <div className={`${dark ? 'dark ' : ''}theme-${theme} flex h-[100dvh] flex-col overflow-hidden text-slate-900`}
       style={{ background: 'var(--sa-bg)' }} dir={rtl ? 'rtl' : 'ltr'}>
@@ -3364,6 +3784,17 @@ export default function App(): JSX.Element {
             className={`${qatBtn} text-slate-200 hover:bg-slate-700`}
             title={`${s.tools.redo} (Ctrl+Y)`} aria-label={s.tools.redo}
             onClick={() => dispatchAction('redo')}><Icon name="redo" size={18} /></button>
+          {/* SA-076 Quick Access favourites (Customise UI picks) */}
+          {qatTools.map((toolDef) => (
+            <button key={toolDef.action} type="button"
+              data-testid={`qat-${toolDef.action}`}
+              disabled={!hasProject && !NO_PROJECT_ACTIONS.has(toolDef.action!)}
+              title={s.tools[toolDef.id]} aria-label={s.tools[toolDef.id]}
+              onClick={() => dispatchAction(toolDef.action!)}
+              className={`${qatBtn} text-amber-300 hover:bg-slate-700`}>
+              <Icon name={toolDef.icon} size={18} />
+            </button>
+          ))}
           <button type="button" disabled={!hasProject} aria-pressed={viewMode === '3d'}
             className={`ms-1 flex shrink-0 items-center gap-1 rounded px-2 py-1 text-sm font-semibold ${
               viewMode === '3d' ? 'bg-sky-500 text-white' : 'bg-slate-700 text-slate-100 hover:bg-slate-600'
@@ -3400,6 +3831,13 @@ export default function App(): JSX.Element {
         <span className={`ms-auto text-xs font-medium max-[1100px]:hidden ${savedLocally ? 'text-emerald-300' : 'text-amber-300'}`}>
           {hasProject ? (savedLocally ? t.savedLocally : t.notSaved) : ''}
         </span>
+        <button type="button" onClick={() => setCustomiseOpen(true)}
+          data-testid="customise-open"
+          title={ls.customiseTip} aria-label={ls.customise}
+          className="ms-2 flex shrink-0 items-center gap-1.5 rounded-full bg-slate-800 px-2.5 py-1 text-[13px] font-semibold text-slate-100 hover:bg-slate-700">
+          <Icon name="settings" size={15} />
+          <span className="max-[1100px]:hidden">{ls.customise}</span>
+        </button>
         <button type="button" aria-pressed={dark}
           title={dark ? t.lightMode : t.darkMode} aria-label={dark ? t.lightMode : t.darkMode}
           onClick={() => setDark(!dark)}
@@ -3436,6 +3874,9 @@ export default function App(): JSX.Element {
             if (tab === 'file') setFileMenuOpen(!fileMenuOpen);
             else { setActiveTab(tab); setFileMenuOpen(false); }
           }}
+          tabOrder={layout.tabOrder as TabId[]}
+          hiddenTabs={layout.hiddenTabs} hiddenGroups={layout.hiddenGroups}
+          allGroupsHiddenText={ls.allGroupsHidden}
           onAction={dispatchAction} />
         {fileMenuOpen && (
           <div className="absolute start-2 top-full z-40 w-64 rounded-b-lg border border-slate-300 bg-white py-1 shadow-xl">
@@ -3505,49 +3946,13 @@ export default function App(): JSX.Element {
         </div>
       )}
 
-      {/* SA-032 Modify strip: full-length bar directly under the
-          ribbon. SA-069 (owner-approved contextual behaviour, like
-          Revit): while a sketch/draw tool is active the Modify
-          strip hides and the sketch commands above take its place;
-          finishing/cancelling returns to Select, so Modify returns
-          automatically. */}
-      {!((tool === 'roof' || tool === 'floor' || tool === 'ceiling' || tool === 'wall')
-        && viewMode !== '3d') && (
-      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-300 bg-slate-100 px-2 py-1"
-        role="toolbar" aria-label={s.modifyBar}>
-        <span className="me-1 shrink-0 text-[12px] font-semibold uppercase tracking-wide text-slate-500">
-          {s.modifyBar}
-        </span>
-        {([
-          ['add', s.tools.add, () => activateTool('wall'), tool === 'wall'],
-          ['select', s.tools.select, () => activateTool('select'), tool === 'select'],
-          ['move', s.tools.move, () => { activateTool('move'); setModifyPanel('move'); }, tool === 'move'],
-          ['copy', s.tools.copy, () => { activateTool('copy'); setModifyPanel('copy'); }, tool === 'copy'],
-          ['copyFloor', s.tools.copyFloor, () => dispatchAction('create:copyFloor'), dialog === 'copyFloor'],
-          ['rotate', s.tools.rotate, () => setModifyPanel('rotate'), modifyPanel === 'rotate'],
-          ['mirror', s.tools.mirror, () => { activateTool('mirror'); setModifyPanel('mirror'); }, tool === 'mirror'],
-          ['array', s.tools.array, () => setModifyPanel('array'), modifyPanel === 'array'],
-          ['trim', s.tools.trim, () => activateTool('trim'), tool === 'trim'],
-          ['align', s.alignVertical, () => alignSelected(true), false],
-          ['align', s.alignHorizontal, () => alignSelected(false), false],
-          ['offset', s.tools.offset, () => setModifyPanel('offset'), modifyPanel === 'offset'],
-          ['delete', s.tools.delete, () => deleteSelected(), false],
-        ] as [string, string, () => void, boolean][]).map(([icon, label, onClick, active], i) => (
-          <button key={`${icon}-${i}`} type="button" disabled={!hasProject}
-            title={label} aria-label={label} aria-pressed={active}
-            onClick={onClick}
-            className={`flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[13px] ${
-              active ? 'bg-sky-600 font-medium text-white'
-                : 'text-slate-700 hover:bg-slate-200'} disabled:cursor-not-allowed disabled:opacity-40`}>
-            <Icon name={icon} size={17} />
-            <span className="max-[1100px]:hidden">{label}</span>
-          </button>
-        ))}
-        <span className="ms-auto shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700" dir="ltr">
-          {s.selectedCount.replace('{n}', String(selectedIds.length))}
-        </span>
-      </div>
-      )}
+      {/* SA-032 Modify strip, SA-076 dockable: top = its classic
+          place under the ribbon; it can also dock bottom/left/right
+          or float. SA-069 preserved everywhere: while sketching the
+          sketch bar above takes its place (renderPanel hides it). */}
+      {narrow ? renderPanel('modify')
+        : zonePanels('top').filter((id) => id === 'modify')
+          .map((id) => renderPanel(id))}
 
       {/* SA-047 contextual bar: clicking an element shows its full
           contextual menu at top (edit/type/material/duplicate/modify/
@@ -3563,8 +3968,8 @@ export default function App(): JSX.Element {
           </span>
           {([
             [lang === 'ar' ? 'تحرير / خصائص' : 'Edit / Properties',
-              () => setPropsOpen(true)],
-            [lang === 'ar' ? 'النوع' : 'Type', () => setPropsOpen(true)],
+              () => openProperties()],
+            [lang === 'ar' ? 'النوع' : 'Type', () => openProperties()],
             [lang === 'ar' ? 'الخامة' : 'Material',
               () => dispatchAction('materials:open')],
             [lang === 'ar' ? 'تكرار' : 'Duplicate',
@@ -3629,7 +4034,7 @@ export default function App(): JSX.Element {
                 <li key={`${w.code}-${w.element_id}-${i}`} className="flex items-center">
                   <button type="button"
                     className="w-full rounded-lg bg-white/70 px-2.5 py-1 text-start hover:bg-white"
-                    onClick={() => { setSelection([w.element_id]); setPropsOpen(true); }}>
+                    onClick={() => { setSelection([w.element_id]); openProperties(); }}>
                     <b>{w.element_name}</b> · {w.message}
                     <span className="ms-2 font-mono text-[11px] opacity-60">{w.code}</span>
                   </button>
@@ -4037,35 +4442,20 @@ export default function App(): JSX.Element {
                 : 'Nothing convertible — try Panelize facade first.'));
           }} />
       )}
-      <div className="relative flex min-h-0 flex-1">
+      {/* SA-076 panels docked top (horizontal strips) */}
+      {zonePanels('top').filter((id) => id !== 'modify')
+        .map((id) => renderPanel(id))}
+      {/* dir=ltr: dock left/right are PHYSICAL edges, identical in
+          EN and AR; panel/canvas content sets its own direction. */}
+      <div className="relative flex min-h-0 flex-1" dir="ltr">
         {(browserOpen || propsOpen) && (
           <button type="button" aria-label={s.close}
             className="fixed inset-0 z-30 bg-slate-900/40 min-[1101px]:hidden"
             onClick={() => { setBrowserOpen(false); setPropsOpen(false); }} />
         )}
-        <div className={`relative flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:start-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
-          browserOpen ? 'max-[1100px]:translate-x-0'
-            : rtl ? 'max-[1100px]:translate-x-full' : 'max-[1100px]:-translate-x-full'
-        }`}>
-          <button type="button" aria-label={s.close} title={s.close}
-            onClick={() => setBrowserOpen(false)}
-            className="absolute end-2 top-2 z-50 rounded bg-white p-1.5 text-slate-600 shadow min-[1101px]:hidden">
-            <Icon name="close" size={18} />
-          </button>
-          <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
-            selectedDimensionId={selectedDimensionId}
-            onSelectDimension={(id) => { setSelectedDimensionId(id); setSelectedId(null); setBrowserOpen(false); }}
-            onEditLevel={(level) => { setEditLevel(level); setDialog('editLevel'); setBrowserOpen(false); }}
-            onEditGrid={(grid) => { setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
-            onDeleteGrid={(grid) => execute({ type: 'DeleteGrid', id: grid.id })}
-            onSelect={(id) => { setSelectedId(id); setSelectedDimensionId(null); }}
-            onRenameElement={startRename}
-            onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
-            onOpen3d={() => { open3d(); setBrowserOpen(false); }}
-            activeLevelId={activeLevelId} viewMode={viewMode} />
-        </div>
+        {narrow ? renderPanel('browser') : sideColumn('left')}
 
-        <section className="flex min-h-[200px] min-w-0 flex-1 flex-col bg-white">
+        <section dir={rtl ? 'rtl' : 'ltr'} className="flex min-h-[200px] min-w-0 flex-1 flex-col bg-white">
           {/* View tabs */}
           <div className="flex shrink-0 items-end gap-0.5 overflow-x-auto border-b border-slate-300 bg-slate-100 px-2 pt-1">
             {openViews.map((v) => (
@@ -4098,6 +4488,34 @@ export default function App(): JSX.Element {
             <CommandLine prompt={t.commandPrompt} placeholder={t.commandPlaceholder}
               echo={error ?? hint ?? (viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint)}
               onCommand={runCommandLine} />
+            {preview && (
+              <div data-testid="sevc-preview-banner" role="status"
+                dir={rtl ? 'rtl' : 'ltr'}
+                className="absolute left-1/2 top-12 z-30 flex max-w-[94%] -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-full border border-amber-500 bg-amber-100/95 px-4 py-1.5 text-sm font-medium text-amber-950 shadow-lg dark:bg-amber-950/95 dark:text-amber-100">
+                <span>
+                  {lang === 'ar'
+                    ? `معاينة النسخة «${preview.message}» (${preview.author}) — ليست النموذج الحالي، للقراءة فقط`
+                    : `Previewing version “${preview.message}” (${preview.author}) — not current, read-only`}
+                  {previewBlocked && (
+                    <strong data-testid="sevc-preview-blocked" className="block text-red-700 dark:text-red-300">
+                      {lang === 'ar'
+                        ? 'التعديل محظور أثناء المعاينة — أنهِ المعاينة أولاً.'
+                        : 'Editing is blocked during preview — exit preview first.'}
+                    </strong>
+                  )}
+                </span>
+                <button type="button" data-testid="sevc-banner-exit"
+                  onClick={() => onPreviewVersion(null)}
+                  className="rounded-full border border-amber-700 px-2.5 py-0.5 text-xs font-semibold">
+                  {lang === 'ar' ? 'إنهاء المعاينة' : 'Exit preview'}
+                </button>
+                <button type="button" data-testid="sevc-banner-restore"
+                  onClick={() => onRestoreVersion(preview.rev)}
+                  className="rounded-full bg-amber-500 px-2.5 py-0.5 text-xs font-semibold text-white">
+                  {lang === 'ar' ? 'استعادة هذه النسخة' : 'Restore this version'}
+                </button>
+              </div>
+            )}
             {hasProject && activeView && (
               <ViewCube s={s} mode={viewMode} orientation={cubeOrientation}
                 onOrient={(o) => setOrientRequest({ ...o, nonce: Date.now() + Math.random() })}
@@ -4162,7 +4580,7 @@ export default function App(): JSX.Element {
                   onEditRotate={edit3dRotate} onEditMirror={edit3dMirror}
                   onEditScale={edit3dScale} onWallGrip={edit3dWallGrip}
                   onTrimPick={edit3dTrim}
-                  hint={tool === 'door' || tool === 'window' ? t.toolsList[tool].hint : s.edit3dHint}
+                  hint={tool === 'door' || tool === 'window' || tool === 'pushPull' ? t.toolsList[tool].hint : s.edit3dHint}
                   placementTool={tool === 'door' || tool === 'window' ? tool : null}
                   openingSize={(() => {
                     const type = (tool === 'door' || tool === 'window') ? chosenType(tool) : undefined;
@@ -4200,6 +4618,26 @@ export default function App(): JSX.Element {
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
                   meshMode={meshMode} meshSelection={meshSelection} curvatureShading={curvatureShading} analysisOverlay={analysisOverlay} animFrame={animFrame} arRequest={arRequest} lang={lang}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
+                  onPushPull={(id, face, distance) =>
+                    commitPushPull(distance, { elementId: id, face })}
+                  onPushPullPick={(id, face) => {
+                    const el = state?.elements.find((x) => x.id === id);
+                    if (!el || el.kind.kind !== 'mesh') return;
+                    const normal = faceNormal(el.kind.vertices, el.kind.faces[face] ?? []);
+                    if (!normal) return;
+                    setSelection([id]);
+                    setMeshMode('face');
+                    setMeshSelection({ elementId: id, mode: 'face', indices: [face] });
+                    setPushPull({ elementId: id, face, normal,
+                      polygon: (el.kind.faces[face] ?? []).map((i) => ({
+                        x: el.kind.kind === 'mesh' ? el.kind.vertices[i].x : 0,
+                        y: el.kind.kind === 'mesh' ? el.kind.vertices[i].y : 0 })),
+                      startPlan: { x: 0, y: 0 }, startScreenY: 0,
+                      distance: 0, typed: '', phase: 'armed', moved: false });
+                    setHint(lang === 'ar'
+                      ? 'اكتب مسافة + Enter للدفع/السحب الدقيق، أو اسحب الوجه، Esc للإلغاء'
+                      : 'Type a distance + Enter for exact Push/Pull, or drag the face. Esc cancels.');
+                  }}
                   onMeshDrag={(id, delta, indices) => {
                     if (meshSelection && meshSelection.elementId === id) {
                       execute({ type: 'EditMesh', id, operation: {
@@ -4861,12 +5299,56 @@ export default function App(): JSX.Element {
                   {cursor && !wallStart && floorPoints.length === 0 && (
                     <circle {...circleProps(toScreen(cursor))} r={3} fill="none" stroke="#2563eb" />
                   )}
+                  {pushPull && tool === 'pushPull' && (() => {
+                    // SA-073 ghost preview: face polygon offset along
+                    // its plan-projected normal by the drag distance
+                    // (top/bottom faces offset ~0 in plan, so the
+                    // dashed outline + readout carry the preview).
+                    const off = { x: pushPull.normal.x * pushPull.distance,
+                      y: pushPull.normal.y * pushPull.distance };
+                    const pts = (o: Point) => pushPull.polygon
+                      .map((q) => { const c = toScreen({ x: q.x + o.x, y: q.y + o.y });
+                        return `${c.x},${c.y}`; }).join(' ');
+                    const centroid = pushPull.polygon.reduce(
+                      (a, q) => ({ x: a.x + q.x / pushPull.polygon.length,
+                        y: a.y + q.y / pushPull.polygon.length }), { x: 0, y: 0 });
+                    const labelAt = toScreen({ x: centroid.x + off.x, y: centroid.y + off.y });
+                    const text = `${pushPull.typed
+                      ? `${pushPull.typed} m`
+                      : `${pushPull.distance > 0 ? '+' : ''}${pushPull.distance.toFixed(2)} m`}`
+                      + (Math.abs(pushPull.normal.z) >= Math.hypot(pushPull.normal.x, pushPull.normal.y)
+                        ? (pushPull.distance >= 0 ? ' ↑' : ' ↓') : '');
+                    return (
+                      <g pointerEvents="none">
+                        <polygon points={pts({ x: 0, y: 0 })} fill="#f59e0b"
+                          fillOpacity={0.25} stroke="#d97706" strokeWidth={2} />
+                        {pushPull.polygon.map((q, i) => {
+                          const a = toScreen(q);
+                          const b = toScreen({ x: q.x + off.x, y: q.y + off.y });
+                          return <line key={i} x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                            stroke="#d97706" strokeWidth={1.5} strokeDasharray="4 3" />;
+                        })}
+                        <polygon points={pts(off)} fill="#f59e0b" fillOpacity={0.35}
+                          stroke="#b45309" strokeWidth={2} strokeDasharray="6 3" />
+                        <rect x={labelAt.x + 10} y={labelAt.y - 24}
+                          width={text.length * 7.5 + 14} height={20} rx={10} fill="#92400e" />
+                        <text x={labelAt.x + 17} y={labelAt.y - 10} fontSize={12}
+                          fontWeight="bold" fill="#fff">{text}</text>
+                      </g>
+                    );
+                  })()}
                   {snapInfo && (() => {
                     const c = toScreen(snapInfo.point);
                     const r = 9;
-                    const stroke = '#d97706';
+                    const stroke = INFERENCE_STYLE[snapInfo.kind].color;
+                    const guide = snapInfo.guide
+                      ? [toScreen(snapInfo.guide[0]), toScreen(snapInfo.guide[1])] : null;
                     return (
                       <g pointerEvents="none">
+                        {guide && (
+                          <line x1={guide[0].x} y1={guide[0].y}
+                            x2={guide[1].x} y2={guide[1].y} stroke={stroke}
+                            strokeWidth={1.5} strokeDasharray="6 4" />)}
                         {snapInfo.kind === 'endpoint' && (
                           <rect x={c.x - r} y={c.y - r} width={2 * r} height={2 * r}
                             fill="none" stroke={stroke} strokeWidth={2} />)}
@@ -4881,11 +5363,17 @@ export default function App(): JSX.Element {
                         {(snapInfo.kind === 'perpendicular' || snapInfo.kind === 'ortho') && (
                           <path d={`M ${c.x - r} ${c.y + r} L ${c.x - r} ${c.y - r} L ${c.x + r} ${c.y - r}`}
                             fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {snapInfo.kind === 'extension' && (
+                          <polygon points={`${c.x},${c.y - r} ${c.x + r},${c.y} ${c.x},${c.y + r} ${c.x - r},${c.y}`}
+                            fill="none" stroke={stroke} strokeWidth={2} />)}
+                        {snapInfo.kind === 'parallel' && (
+                          <path d={`M ${c.x - r} ${c.y + r} L ${c.x + r} ${c.y - r} M ${c.x - r} ${c.y + r - 7} L ${c.x + r - 7} ${c.y - r} M ${c.x - r + 7} ${c.y + r} L ${c.x + r} ${c.y - r + 7}`}
+                            fill="none" stroke={stroke} strokeWidth={2} />)}
                         {(snapInfo.kind === 'tangent' || snapInfo.kind === 'polar' || snapInfo.kind === 'grid') && (
                           <circle cx={c.x} cy={c.y} r={r} fill="none" stroke={stroke}
                             strokeWidth={2} strokeDasharray="4 3" />)}
                         <rect x={c.x + 12} y={c.y - 22} width={snapInfo.label.length * 7 + 12}
-                          height={18} rx={9} fill="#92400e" />
+                          height={18} rx={9} fill={stroke} />
                         <text x={c.x + 18} y={c.y - 9} fontSize={11} fontWeight="bold" fill="#fff">
                           {snapInfo.label}
                         </text>
@@ -4915,6 +5403,9 @@ export default function App(): JSX.Element {
                   </span>
                   <span>{Math.round(view.scale)} px/m</span>
                   {wallStart && cursor && <span>{uLen(dist(wallStart, cursor))}</span>}
+                  {pushPull && <span>Push/Pull {pushPull.typed
+                    ? `${pushPull.typed} m`
+                    : `${pushPull.distance > 0 ? '+' : ''}${pushPull.distance.toFixed(2)} m`}</span>}
                   {floorPoints.length > 0 && <span>floor: {floorPoints.length} pts</span>}
                   {drag?.moved && (
                     <span>{drag.mode} Δx {uLen(drag.offset.x)} · Δy {uLen(drag.offset.y)}</span>
@@ -4925,27 +5416,12 @@ export default function App(): JSX.Element {
           </div>
         </section>
 
-        <div className={`relative flex shrink-0 transition-transform max-[1100px]:fixed max-[1100px]:inset-y-0 max-[1100px]:end-0 max-[1100px]:z-40 max-[1100px]:shadow-2xl max-[1100px]:[&>aside]:h-full max-[1100px]:[&>aside]:max-w-[85vw] ${
-          propsOpen ? 'max-[1100px]:translate-x-0'
-            : rtl ? 'max-[1100px]:-translate-x-full' : 'max-[1100px]:translate-x-full'
-        }`}>
-        <button type="button" aria-label={s.close} title={s.close}
-          onClick={() => setPropsOpen(false)}
-          className="absolute end-2 top-2 z-50 rounded bg-white p-1.5 text-slate-600 shadow min-[1101px]:hidden">
-          <Icon name="close" size={18} />
-        </button>
-        <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
-          selected={selected} infoRows={selectedInfo} error={error}
-          onExecute={(command) => execute(command)}
-          onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
-          onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
-          onRenameProject={(name) => execute({ type: 'RenameProject', name })}
-          onAddMaterial={() => setMaterialsOpen(true)}
-          liveDims={liveDims} onLiveDim={commitLiveDim}
-          activeViewName={activeView ? viewName(activeView) : s.none}
-          scaleLabel={scalePreset.label} />
-        </div>
+        {narrow ? renderPanel('properties') : sideColumn('right')}
       </div>
+
+      {/* SA-076 panels docked bottom / floating over the canvas */}
+      {zonePanels('bottom').map((id) => renderPanel(id))}
+      {zonePanels('float').map((id) => renderPanel(id))}
 
       {/* SA-040 Design History timeline strip: always visible,
           glowing entry engineers cannot miss; click opens panel. */}
@@ -5003,6 +5479,14 @@ export default function App(): JSX.Element {
             {s.toggleProperties}
           </button>
         </span>
+        {/* SA-076: Customise stays reachable on narrow screens too
+            (the header button can overflow off a phone-width bar). */}
+        <button type="button" onClick={() => setCustomiseOpen(true)}
+          data-testid="customise-open-footer"
+          title={ls.customiseTip} aria-label={ls.customise}
+          className="flex shrink-0 items-center gap-1 rounded bg-slate-700 px-2 py-0.5 text-slate-100 hover:bg-slate-600">
+          <Icon name="settings" size={13} />{ls.customise}
+        </button>
         <span className={`min-w-0 flex-1 truncate max-[1100px]:min-w-40 ${error ? 'text-red-300' : ''}`}
           role={error ? 'alert' : undefined} dir={error ? 'ltr' : undefined}
           title={error ?? hint ?? undefined}>
@@ -5233,12 +5717,38 @@ export default function App(): JSX.Element {
       {historyOpen && response && (
         <DesignHistoryPanel response={response} lang={lang} author={author}
           onAuthor={(a) => { setAuthor(a); window.localStorage.setItem(AUTHOR_KEY, a); }}
-          dispatch={dispatch} onClose={() => setHistoryOpen(false)} />
+          dispatch={dispatch} onClose={() => setHistoryOpen(false)}
+          previewRev={preview?.rev ?? null} onPreview={onPreviewVersion}
+          onRestore={onRestoreVersion} />
       )}
       {animPreset && (
         <AnimationPanel key={animPreset} lang={lang} env={env} dispatch={dispatch}
           cameraAngles={cubeOrientation} preset={animPreset}
           onFrame={setAnimFrame} onClose={() => setAnimPreset(null)} />
+      )}
+      {/* SA-076 dock target indicators while dragging a panel */}
+      {dragZone && !narrow && (
+        <div aria-hidden="true" data-testid="dock-indicators"
+          className="pointer-events-none fixed inset-0 z-50">
+          {(['left', 'right', 'top', 'bottom', 'float'] as DockZone[]).map((zone) => (
+            <div key={zone} data-zone={zone}
+              className={`absolute flex items-center justify-center rounded-xl border-2 border-dashed text-[13px] font-bold ${dockIndicatorCls[zone]} ${
+                dragZone === zone
+                  ? 'border-sky-500 bg-sky-500/25 text-sky-900'
+                  : 'border-slate-400/60 bg-slate-500/10 text-slate-600'}`}>
+              {ls.dockHere[zone]}
+            </div>
+          ))}
+        </div>
+      )}
+      {customiseOpen && (
+        <CustomiseDialog lang={lang} s={s} layout={layout}
+          onChange={(next) => {
+            setLayout(next);
+            setActiveTab((t) => fallbackTab(next, t) as TabId);
+          }}
+          onPreset={applyLayoutPreset} onReset={resetLayout}
+          onClose={() => setCustomiseOpen(false)} />
       )}
       {paletteOpen && (
         <CommandPalette s={s} hasProject={hasProject}

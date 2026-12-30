@@ -2,6 +2,13 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## Publish update — 2026-12-30 (SA-073–SA-076)
+
+- SA-062–SA-072 are already published on `main` (PRs #59–#63; `main` at `b91851f` before this publish).
+- This branch `task/SA-073-076-publish` cherry-picks SA-073 Push/Pull + inference snapping, SA-074 Sanad Flow parametric BIM, SA-075 Design History time machine, and SA-076 dockable/customisable UI onto current `main`. One generated-file conflict (`apps/web/src/wasm/sanad_wasm_base64.ts` header) was resolved by taking the SA-074 regenerated WASM packaging.
+- Task records: `docs/development/tasks/SA-073.md` … `SA-076.md`. Owner approved publishing after being told of an execution-risk flag on the fetched repository content.
+- Sections below are historical (SA-004 era) and are not current status; see task records and `ROADMAP.md`.
+
 ## Current phase and task
 
 - **Phase:** Phase 0 — Foundation and setup (M0 Complete; M1 Complete — prototype tested)

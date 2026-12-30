@@ -336,6 +336,8 @@ fn bake_flow_creates_elements_atomically_and_replays() {
         level: lid(L0),
         wall_type: Some(tid(WALL_TYPE)),
         component_types: component_types.clone(),
+        column_types: BTreeMap::new(),
+        mesh_type: None,
         name_prefix: "Flow".into(),
     };
     ok(&mut h, &command);
@@ -369,6 +371,8 @@ fn bake_flow_creates_elements_atomically_and_replays() {
             level: lid(L0),
             wall_type: Some(tid(WALL_TYPE)),
             component_types: component_types.clone(),
+            column_types: BTreeMap::new(),
+            mesh_type: None,
             name_prefix: "Flow".into(),
         },
         "flow.id_count",
@@ -381,6 +385,8 @@ fn bake_flow_creates_elements_atomically_and_replays() {
             level: lid(L0),
             wall_type: Some(tid(WALL_TYPE)),
             component_types: BTreeMap::new(),
+            column_types: BTreeMap::new(),
+            mesh_type: None,
             name_prefix: "Flow".into(),
         },
         "flow.missing_component_type",
@@ -724,4 +730,361 @@ fn clash_covers_discipline_kinds_duct_wall_pipe_duct() {
         "mechanical".to_string(),
         1
     )));
+}
+
+// ---- SA-074 parametric BIM nodes ------------------------------------
+
+/// Slider spacing 5 → grid 3×2 → columns; mass box + loft merged.
+fn parametric_graph() -> FlowGraph {
+    FlowGraph {
+        nodes: vec![
+            node(
+                "sp",
+                FlowNodeKind::Slider {
+                    value: 5.0,
+                    min: 2.0,
+                    max: 9.0,
+                },
+            ),
+            node("org", FlowNodeKind::Point { x: 1.0, y: 2.0 }),
+            node(
+                "grid",
+                FlowNodeKind::Grid {
+                    count_x: 3,
+                    count_y: 2,
+                    spacing_x: 5.0,
+                    spacing_y: 4.0,
+                },
+            ),
+            node(
+                "col",
+                FlowNodeKind::Column {
+                    height: 3.2,
+                    width: 0.4,
+                    depth: 0.4,
+                },
+            ),
+            node(
+                "mass",
+                FlowNodeKind::MassBox {
+                    width: 10.0,
+                    depth: 6.0,
+                    height: 9.0,
+                },
+            ),
+            node(
+                "loft",
+                FlowNodeKind::Loft {
+                    width: 8.0,
+                    depth: 8.0,
+                    height: 20.0,
+                    twist_deg: 30.0,
+                    top_scale: 0.7,
+                    segments: 24,
+                    rings: 8,
+                },
+            ),
+            node("m1", FlowNodeKind::Merge),
+            node("m2", FlowNodeKind::Merge),
+        ],
+        wires: vec![
+            wire("sp", "value", "grid", "spacing_x"),
+            wire("org", "point", "grid", "origin"),
+            wire("grid", "points", "col", "position"),
+            wire("col", "geometry", "m1", "a"),
+            wire("mass", "geometry", "m1", "b"),
+            wire("m1", "geometry", "m2", "a"),
+            wire("loft", "geometry", "m2", "b"),
+        ],
+    }
+}
+
+#[test]
+fn flow_grid_columns_mass_loft_and_quantities() {
+    let evaluation = evaluate(&parametric_graph()).unwrap();
+    let q = &evaluation.quantities;
+    assert_eq!((q.total, q.columns, q.mass_boxes, q.lofts), (8, 6, 1, 1));
+    // 6 columns × 0.4×0.4×3.2; mass 10×6×9=540 plus positive loft volume.
+    assert!((q.column_volume_m3 - 6.0 * 0.16 * 3.2).abs() < 1e-9);
+    assert!(q.mass_volume_m3 > 540.0, "{}", q.mass_volume_m3);
+    let columns: Vec<_> = evaluation
+        .geometry
+        .iter()
+        .filter_map(|g| match g {
+            FlowGeometry::Column { position, .. } => Some(*position),
+            _ => None,
+        })
+        .collect();
+    // Row-major from origin (1,2), slider spacing_x=5, spacing_y=4.
+    assert_eq!(columns[0], pt(1.0, 2.0));
+    assert_eq!(columns[1], pt(6.0, 2.0));
+    assert_eq!(columns[5], pt(11.0, 6.0));
+    // Moving the slider re-evaluates deterministically.
+    let mut graph = parametric_graph();
+    graph.nodes[0].kind = FlowNodeKind::Slider {
+        value: 7.0,
+        min: 2.0,
+        max: 9.0,
+    };
+    let evaluation = evaluate(&graph).unwrap();
+    match &evaluation.geometry[2] {
+        FlowGeometry::Column { position, .. } => assert_eq!(*position, pt(15.0, 2.0)),
+        other => panic!("{other:?}"),
+    }
+    // Wall quantities on the SA-037 demo: 3 walls × 6 m × 3 m high.
+    let q = evaluate(&demo_graph()).unwrap().quantities;
+    assert_eq!((q.walls, q.components), (3, 1));
+    assert!((q.wall_length_m - 18.0).abs() < 1e-9);
+    assert!((q.wall_area_m2 - 54.0).abs() < 1e-9);
+}
+
+#[test]
+fn bake_flow_grid_columns_and_mass_creates_real_elements() {
+    let mut h = setup();
+    // Mesh type for mass/loft bake.
+    ok(
+        &mut h,
+        &Command::CreateType {
+            id: tid(30),
+            name: "Flow Mass".into(),
+            kind: TypeKind::Mesh { material_id: None },
+            parameters: Parameters::new(),
+        },
+    );
+    let mut column_types = BTreeMap::new();
+    column_types.insert(
+        sanad_core::flow::column_section_key(0.4, 0.4),
+        tid(COLUMN_TYPE),
+    );
+    let command = Command::BakeFlow {
+        graph: parametric_graph(),
+        ids: (400..408).map(eid).collect(),
+        level: lid(L0),
+        wall_type: None,
+        component_types: BTreeMap::new(),
+        column_types: column_types.clone(),
+        mesh_type: Some(tid(30)),
+        name_prefix: "Flow".into(),
+    };
+    ok(&mut h, &command);
+    let kinds: Vec<&str> = h
+        .project()
+        .elements()
+        .iter()
+        .map(|e| e.kind().tag())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "column").count(), 6);
+    assert_eq!(kinds.iter().filter(|k| **k == "mesh").count(), 2);
+    // Column carries type + height + section provenance.
+    let column = h
+        .project()
+        .elements()
+        .iter()
+        .find(|e| e.kind().tag() == "column")
+        .unwrap();
+    match column.kind() {
+        ElementKind::Column {
+            type_id,
+            unconnected_height,
+            position,
+            ..
+        } => {
+            assert_eq!(*type_id, tid(COLUMN_TYPE));
+            assert_eq!(unconnected_height.unwrap().value(), 3.2);
+            assert_eq!(*position, pt(1.0, 2.0));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(column.parameters().contains_key("section"));
+    // Mass mesh sits on the bake level (z from 0) with real vertices.
+    let mass = h
+        .project()
+        .elements()
+        .iter()
+        .find(|e| e.name().contains("Mass"))
+        .unwrap();
+    match mass.kind() {
+        ElementKind::Mesh {
+            vertices,
+            faces,
+            level,
+            ..
+        } => {
+            assert_eq!(*level, Some(lid(L0)));
+            assert!(!vertices.is_empty() && !faces.is_empty());
+            let zmin = vertices
+                .iter()
+                .map(|v| v.z.value())
+                .fold(f64::MAX, f64::min);
+            let zmax = vertices
+                .iter()
+                .map(|v| v.z.value())
+                .fold(f64::MIN, f64::max);
+            assert!((zmin - 0.0).abs() < 1e-9 && (zmax - 9.0).abs() < 1e-9);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Missing column/mesh types reject untouched.
+    invalid(
+        &mut h,
+        &Command::BakeFlow {
+            graph: parametric_graph(),
+            ids: (500..508).map(eid).collect(),
+            level: lid(L0),
+            wall_type: None,
+            component_types: BTreeMap::new(),
+            column_types: BTreeMap::new(),
+            mesh_type: Some(tid(30)),
+            name_prefix: "Flow".into(),
+        },
+        "flow.missing_column_type",
+    );
+    invalid(
+        &mut h,
+        &Command::BakeFlow {
+            graph: parametric_graph(),
+            ids: (510..518).map(eid).collect(),
+            level: lid(L0),
+            wall_type: None,
+            component_types: BTreeMap::new(),
+            column_types,
+            mesh_type: None,
+            name_prefix: "Flow".into(),
+        },
+        "flow.missing_mesh_type",
+    );
+}
+
+#[test]
+fn flow_invalid_graphs_rejected_visibly() {
+    // Points into a point port: type mismatch (promotion is one-way).
+    let graph = FlowGraph {
+        nodes: vec![
+            node(
+                "g",
+                FlowNodeKind::Grid {
+                    count_x: 2,
+                    count_y: 2,
+                    spacing_x: 3.0,
+                    spacing_y: 3.0,
+                },
+            ),
+            node("w", FlowNodeKind::Wall { height: 3.0 }),
+        ],
+        wires: vec![wire("g", "points", "w", "start")],
+    };
+    assert!(evaluate(&graph)
+        .unwrap_err()
+        .starts_with("flow.type_mismatch"));
+    // Column without position: missing required input.
+    let graph = FlowGraph {
+        nodes: vec![node(
+            "c",
+            FlowNodeKind::Column {
+                height: 3.0,
+                width: 0.4,
+                depth: 0.4,
+            },
+        )],
+        wires: vec![],
+    };
+    assert!(evaluate(&graph)
+        .unwrap_err()
+        .starts_with("flow.missing_input"));
+    // Out-of-range parameters.
+    for kind in [
+        FlowNodeKind::Grid {
+            count_x: 0,
+            count_y: 2,
+            spacing_x: 3.0,
+            spacing_y: 3.0,
+        },
+        FlowNodeKind::Grid {
+            count_x: 51,
+            count_y: 2,
+            spacing_x: 3.0,
+            spacing_y: 3.0,
+        },
+        FlowNodeKind::Grid {
+            count_x: 3,
+            count_y: 2,
+            spacing_x: 0.0,
+            spacing_y: 3.0,
+        },
+        FlowNodeKind::MassBox {
+            width: -1.0,
+            depth: 6.0,
+            height: 9.0,
+        },
+        FlowNodeKind::Loft {
+            width: 8.0,
+            depth: 8.0,
+            height: 20.0,
+            twist_deg: 900.0,
+            top_scale: 0.7,
+            segments: 24,
+            rings: 8,
+        },
+    ] {
+        let graph = FlowGraph {
+            nodes: vec![node("n", kind)],
+            wires: vec![],
+        };
+        let err = evaluate(&graph).unwrap_err();
+        assert!(err.starts_with("flow.out_of_range"), "{err}");
+    }
+    // Column section out of range via wired number.
+    let graph = FlowGraph {
+        nodes: vec![
+            node("p", FlowNodeKind::Point { x: 0.0, y: 0.0 }),
+            node("big", FlowNodeKind::Number { value: 99.0 }),
+            node(
+                "c",
+                FlowNodeKind::Column {
+                    height: 3.0,
+                    width: 0.4,
+                    depth: 0.4,
+                },
+            ),
+        ],
+        wires: vec![
+            wire("p", "point", "c", "position"),
+            wire("big", "value", "c", "width"),
+        ],
+    };
+    assert!(evaluate(&graph)
+        .unwrap_err()
+        .starts_with("flow.out_of_range"));
+    // Unknown node kind from a newer saved graph: loads, rejects
+    // with a visible error, never crashes.
+    let graph: FlowGraph = serde_json::from_str(
+        r#"{"nodes":[{"id":"x","kind":{"node":"future_thing","v":1},"x":0,"y":0}],"wires":[]}"#,
+    )
+    .unwrap();
+    assert!(evaluate(&graph)
+        .unwrap_err()
+        .starts_with("flow.unknown_node_kind"));
+    // Grid → component places one component per point.
+    let graph = FlowGraph {
+        nodes: vec![
+            node(
+                "g",
+                FlowNodeKind::Grid {
+                    count_x: 2,
+                    count_y: 3,
+                    spacing_x: 4.0,
+                    spacing_y: 4.0,
+                },
+            ),
+            node(
+                "s",
+                FlowNodeKind::Component {
+                    component: "sofa".into(),
+                    rotation_deg: 0.0,
+                },
+            ),
+        ],
+        wires: vec![wire("g", "points", "s", "position")],
+    };
+    assert_eq!(evaluate(&graph).unwrap().quantities.components, 6);
 }

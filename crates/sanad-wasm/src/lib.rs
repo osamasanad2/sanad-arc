@@ -3,7 +3,8 @@
 //! Request:  `{ "contract_version": 1,
 //!              "op": "execute"|"undo"|"redo"|"state"|"load_state"|"reset"|"export_ifc"|
 //!              "sevc_commit"|"sevc_branch"|"sevc_checkout"|"sevc_tag"|"sevc_rollback"|
-//!              "sevc_merge"|"sevc_diff"|"sevc_import"|"dry_run"|"import_file",
+//!              "sevc_merge"|"sevc_diff"|"sevc_import"|"sevc_preview"|"sevc_compare"|
+//!              "dry_run"|"import_file",
 //!              "project": <serialized Project, load_state only>,
 //!              "command": { "type": "CreateProject"|"AddElement"|
 //!              "RenameProject"|"RenameElement"|"RemoveElement"|
@@ -37,7 +38,7 @@ use sanad_core::model::{ElementId, Project};
 use sanad_core::planning::{planning_report, PlanningInput, PlanningReport};
 use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
-use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff};
+use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff, VersionCompare};
 use sanad_core::sheets::{schedule, sheet_projection, ScheduleTable, SheetProjection, SheetView};
 use sanad_core::units::{Angle, Length, Quantity};
 use serde::{Deserialize, Serialize};
@@ -326,6 +327,10 @@ enum CommandDto {
         wall_type: Option<Uuid>,
         #[serde(default)]
         component_types: std::collections::BTreeMap<String, Uuid>,
+        #[serde(default)]
+        column_types: std::collections::BTreeMap<String, Uuid>,
+        #[serde(default)]
+        mesh_type: Option<Uuid>,
         #[serde(default)]
         name_prefix: String,
     },
@@ -621,6 +626,8 @@ impl From<CommandDto> for Command {
                 level,
                 wall_type,
                 component_types,
+                column_types,
+                mesh_type,
                 name_prefix,
             } => Command::BakeFlow {
                 graph,
@@ -631,6 +638,11 @@ impl From<CommandDto> for Command {
                     .into_iter()
                     .map(|(k, v)| (k, TypeId::new(v)))
                     .collect(),
+                column_types: column_types
+                    .into_iter()
+                    .map(|(k, v)| (k, TypeId::new(v)))
+                    .collect(),
+                mesh_type: mesh_type.map(TypeId::new),
                 name_prefix,
             },
         }
@@ -712,6 +724,23 @@ struct SevcDto {
     tags: Vec<String>,
     commits: Vec<SevcCommitDto>,
     pending_commands: usize,
+    /// SA-075: first-parent history of the current branch,
+    /// oldest -> newest (time-machine slider scope).
+    branch_history: Vec<String>,
+}
+
+/// SA-075 one-shot preview payload (sevc_preview only): the model at
+/// a past version. The response `state` stays the LIVE model; this
+/// preview state is render-only and mutates nothing in the core.
+#[derive(Serialize)]
+struct SevcPreviewDto {
+    rev: String,
+    message: String,
+    author: String,
+    timestamp_ms: i64,
+    is_head: bool,
+    state: StateDto,
+    takeoff_totals: Vec<QuantityTotal>,
 }
 
 #[derive(Serialize)]
@@ -741,6 +770,11 @@ struct Response {
     sevc_diff: Option<SemanticDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sevc_conflicts: Option<Vec<MergeConflict>>,
+    /// SA-075 one-shot payloads (sevc_preview / sevc_compare only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sevc_preview: Option<SevcPreviewDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sevc_compare: Option<VersionCompare>,
     /// Additive within contract v1 (SA-028): AI proposal preview,
     /// present only on `dry_run` responses. Nothing was applied.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -807,6 +841,9 @@ pub struct SessionCore {
     /// One-shot diff/conflict payloads for the next response.
     last_diff: Option<SemanticDiff>,
     last_conflicts: Option<Vec<MergeConflict>>,
+    /// SA-075: (rev, snapshot project) for the next response only.
+    last_sevc_preview: Option<(String, Project)>,
+    last_sevc_compare: Option<VersionCompare>,
     /// One-shot SA-028 proposal preview for the next response.
     last_preview: Option<AiPreviewDto>,
     last_sun: Option<sanad_core::environment::SunPosition>,
@@ -835,6 +872,8 @@ impl SessionCore {
             pending: Vec::new(),
             last_diff: None,
             last_conflicts: None,
+            last_sevc_preview: None,
+            last_sevc_compare: None,
             last_preview: None,
             last_sun: None,
             last_flow: None,
@@ -1190,6 +1229,32 @@ impl SessionCore {
                 self.last_diff = Some(self.repo.diff(&from, &target)?);
                 Ok(())
             }
+            // SA-075 time machine: preview a past version read-only.
+            // Head, pending commands, undo history and the live model
+            // are untouched; the snapshot rides in `sevc_preview`.
+            "sevc_preview" => {
+                let project = self.repo.project_at(&target)?;
+                let rev = self.repo.resolve(&target)?;
+                self.last_sevc_preview = Some((rev, project));
+                Ok(())
+            }
+            // SA-075 compare A (`from`) vs B (`target`, default head).
+            // Optional planning input prices both snapshots with the
+            // same current user unit prices (labelled in the UI).
+            "sevc_compare" => {
+                let from = request
+                    .from
+                    .clone()
+                    .ok_or_else(|| "sevc_compare requires from".to_string())?;
+                let to = if target.is_empty() {
+                    self.repo.current_branch().to_string()
+                } else {
+                    target.clone()
+                };
+                self.last_sevc_compare =
+                    Some(self.repo.compare(&from, &to, request.planning.as_ref())?);
+                Ok(())
+            }
             "sevc_import" => {
                 let json = request
                     .sevc_json
@@ -1201,10 +1266,13 @@ impl SessionCore {
             }
             other => Err(format!("unknown op: {other}")),
         })();
-        match result {
+        let response = match result {
             Ok(()) => self.respond("ok", None),
             Err(message) => self.respond("invalid", Some(message)),
-        }
+        };
+        self.last_sevc_preview = None;
+        self.last_sevc_compare = None;
+        response
     }
 
     fn respond(&self, status: &'static str, message: Option<String>) -> String {
@@ -1223,52 +1291,7 @@ impl SessionCore {
             status,
             message,
             revision: self.revision,
-            state: StateDto {
-                initialized: project.is_initialized(),
-                id: project.is_initialized().then(|| project.id().to_string()),
-                name: project.name().to_string(),
-                elements: project
-                    .elements()
-                    .iter()
-                    .map(|e| ElementDto {
-                        id: e.id().value().to_string(),
-                        name: e.name().to_string(),
-                        kind: e.kind().clone(),
-                        parameters: e.parameters().clone(),
-                    })
-                    .collect(),
-                levels: project.levels().to_vec(),
-                grids: project.grids().to_vec(),
-                materials: project.materials().to_vec(),
-                types: project.types().to_vec(),
-                dimensions: project
-                    .dimensions()
-                    .iter()
-                    .map(|d: &AlignedDimension| DimensionDto {
-                        id: d.id.value().to_string(),
-                        a: d.a,
-                        b: d.b,
-                        offset: d.offset.value(),
-                        level: d.level.map(|l| l.value().to_string()),
-                        value: project.dimension_value(d.id),
-                        a_point: project.resolve_ref_point(&d.a),
-                        b_point: project.resolve_ref_point(&d.b),
-                    })
-                    .collect(),
-                wall_footprints: wall_footprints(project),
-                rooms: project.rooms_computed(),
-                stairs: project.stairs_computed(),
-                roofs: project.roofs_computed(),
-                ramps: project.ramps_computed(),
-                ceilings: project.ceilings_computed(),
-                component_catalog: component_catalog(),
-                components: project.components_computed(),
-                meshes: project.meshes_computed(),
-                discipline_catalog: discipline_catalog(),
-                disciplines: project.disciplines_computed(),
-                warnings: project.engineering_warnings(),
-                room_tags: project.room_tags().to_vec(),
-            },
+            state: state_dto(project),
             takeoff: project_takeoff(project),
             takeoff_totals: takeoff_totals(project),
             project_json: project
@@ -1308,10 +1331,28 @@ impl SessionCore {
                     })
                     .collect(),
                 pending_commands: self.pending.len(),
+                branch_history: self
+                    .repo
+                    .branch_history(self.repo.current_branch())
+                    .map(|chain| chain.iter().map(|c| c.id.clone()).collect())
+                    .unwrap_or_default(),
             },
             sevc_json: serde_json::to_string(&self.repo).unwrap_or_default(),
             sevc_diff: self.last_diff.clone(),
             sevc_conflicts: self.last_conflicts.clone(),
+            sevc_preview: self.last_sevc_preview.as_ref().map(|(rev, snapshot)| {
+                let commit = self.repo.get_commit(rev);
+                SevcPreviewDto {
+                    rev: rev.clone(),
+                    message: commit.map(|c| c.message.clone()).unwrap_or_default(),
+                    author: commit.map(|c| c.author.clone()).unwrap_or_default(),
+                    timestamp_ms: commit.map(|c| c.timestamp_ms).unwrap_or(0),
+                    is_head: self.repo.head_commit().map(|c| &c.id) == Some(rev),
+                    state: state_dto(snapshot),
+                    takeoff_totals: takeoff_totals(snapshot),
+                }
+            }),
+            sevc_compare: self.last_sevc_compare.clone(),
             ai_preview: self.last_preview.clone(),
             sun: self.last_sun,
             flow: self.last_flow.clone(),
@@ -1328,6 +1369,58 @@ impl SessionCore {
         serde_json::to_string(&response).unwrap_or_else(|_| {
             "{\"contract_version\":1,\"status\":\"malformed\",\"message\":\"serialization failed\",\"revision\":0,\"state\":{\"initialized\":false,\"id\":null,\"name\":\"\",\"elements\":[]},\"can_undo\":false,\"can_redo\":false}".into()
         })
+    }
+}
+
+
+/// Build the render DTO for any project value (live model or an
+/// SA-075 preview snapshot) — one code path, no UI reconstruction.
+fn state_dto(project: &Project) -> StateDto {
+    StateDto {
+            initialized: project.is_initialized(),
+            id: project.is_initialized().then(|| project.id().to_string()),
+            name: project.name().to_string(),
+            elements: project
+                .elements()
+                .iter()
+                .map(|e| ElementDto {
+                    id: e.id().value().to_string(),
+                    name: e.name().to_string(),
+                    kind: e.kind().clone(),
+                    parameters: e.parameters().clone(),
+                })
+                .collect(),
+            levels: project.levels().to_vec(),
+            grids: project.grids().to_vec(),
+            materials: project.materials().to_vec(),
+            types: project.types().to_vec(),
+            dimensions: project
+                .dimensions()
+                .iter()
+                .map(|d: &AlignedDimension| DimensionDto {
+                    id: d.id.value().to_string(),
+                    a: d.a,
+                    b: d.b,
+                    offset: d.offset.value(),
+                    level: d.level.map(|l| l.value().to_string()),
+                    value: project.dimension_value(d.id),
+                    a_point: project.resolve_ref_point(&d.a),
+                    b_point: project.resolve_ref_point(&d.b),
+                })
+                .collect(),
+            wall_footprints: wall_footprints(project),
+            rooms: project.rooms_computed(),
+            stairs: project.stairs_computed(),
+            roofs: project.roofs_computed(),
+            ramps: project.ramps_computed(),
+            ceilings: project.ceilings_computed(),
+            component_catalog: component_catalog(),
+            components: project.components_computed(),
+            meshes: project.meshes_computed(),
+            discipline_catalog: discipline_catalog(),
+            disciplines: project.disciplines_computed(),
+            warnings: project.engineering_warnings(),
+            room_tags: project.room_tags().to_vec(),
     }
 }
 
@@ -1898,6 +1991,74 @@ mod tests {
         assert!(ifc.contains("IFCPROJECT("));
         assert!(ifc.contains("'Tower'"));
     }
+    #[test]
+    fn sevc_preview_compare_branch_from_past_flow() {
+        // SA-075: preview/compare are read-only; branch-from wires `from`.
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let exec = |s: &mut SessionCore, command: String| {
+            parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )))
+        };
+        exec(&mut s, format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#));
+        exec(&mut s, format!(r#"{{"type":"AddElement","id":"22222222-2222-4222-8222-222222222222","project_id":"{pid}","name":"Wall A"}}"#));
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"sanad","message":"v1","timestamp_ms":1000}"#));
+        let v1 = r["sevc"]["head"].as_str().unwrap().to_string();
+        exec(&mut s, format!(r#"{{"type":"AddElement","id":"33333333-3333-4333-8333-333333333333","project_id":"{pid}","name":"Column C1"}}"#));
+        // One pending (uncommitted) command before previewing.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"omar","message":"v2","timestamp_ms":2000}"#));
+        let v2 = r["sevc"]["head"].as_str().unwrap().to_string();
+        exec(&mut s, format!(r#"{{"type":"RenameElement","id":"22222222-2222-4222-8222-222222222222","name":"Wall A2"}}"#));
+        let revision_before = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#))["revision"].clone();
+        // Preview v1: snapshot has 1 element, live state keeps 2,
+        // head/pending/revision untouched.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_preview","target":"{v1}"}}"#)));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["sevc_preview"]["rev"], v1);
+        assert_eq!(r["sevc_preview"]["is_head"], false);
+        assert_eq!(r["sevc_preview"]["state"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
+        assert_eq!(r["sevc"]["head"], v2);
+        assert_eq!(r["sevc"]["pending_commands"], 1);
+        assert_eq!(r["revision"], revision_before);
+        assert_eq!(r["sevc"]["branch_history"].as_array().unwrap().len(), 2);
+        assert_eq!(r["sevc"]["branch_history"][0], v1);
+        // One-shot: next plain response carries no preview payload.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        assert!(r.get("sevc_preview").is_none());
+        // Invalid preview rev errors, live state intact.
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_preview","target":"deadbeef"}"#));
+        assert_eq!(r["status"], "invalid");
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
+        // Compare v1 vs head with planning prices supplied.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_compare","from":"{v1}","target":"main","planning":{{"prices":{{}},"currency":"EGP"}}}}"#)));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["sevc_compare"]["a"]["element_total"], 1);
+        assert_eq!(r["sevc_compare"]["b"]["element_total"], 2);
+        assert_eq!(r["sevc_compare"]["a"]["counts_by_kind"]["generic"], 1);
+        assert_eq!(r["sevc_compare"]["b"]["counts_by_kind"]["generic"], 2);
+        assert_eq!(r["sevc_compare"]["a"]["cost_currency"], "EGP");
+        assert_eq!(r["sevc"]["pending_commands"], 1);
+        // Branch from v1 (past), duplicate name errors, main untouched.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_branch","name":"option-b","from":"{v1}","author":"layla","timestamp_ms":3000}}"#)));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["sevc"]["head"], v2);
+        assert_eq!(r["sevc"]["current_branch"], "main");
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"sevc_branch","name":"option-b","from":"{v1}","author":"layla","timestamp_ms":3100}}"#)));
+        assert_eq!(r["status"], "invalid");
+        assert!(r["message"].as_str().unwrap().contains("branch_exists"));
+        // Checkout the past branch: model is v1 (pending edit gone with
+        // the branch switch, as with any checkout).
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_checkout","name":"option-b","author":"layla","timestamp_ms":3200}"#));
+        assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(r["sevc"]["branch_history"].as_array().unwrap().len(), 1);
+    }
+
     #[test]
     fn sevc_commit_branch_rollback_merge_conflict_flow() {
         let mut s = SessionCore::new();

@@ -18,6 +18,12 @@ export interface RibbonProps {
   canRedo: boolean;
   hasSelection: boolean;
   fileMenuOpen: boolean;
+  /** SA-076 customisation: display order + hidden tabs/groups.
+   *  Tools/actions themselves are unchanged. */
+  tabOrder?: TabId[];
+  hiddenTabs?: string[];
+  hiddenGroups?: string[];
+  allGroupsHiddenText?: string;
 }
 
 function toolState(
@@ -72,11 +78,27 @@ export function RibbonButton({ tool, p, small }: {
 }
 
 export default function Ribbon(p: RibbonProps): JSX.Element {
-  const tab = RIBBON.find((t) => t.id === p.activeTab) ?? RIBBON[2];
+  // SA-076: honour the owner's tab order/visibility. If the active
+  // tab was hidden, fall back to the first visible ribbon tab so the
+  // ribbon body never strands on a hidden tab.
+  const order = p.tabOrder ?? RIBBON.map((t) => t.id);
+  const ordered = order
+    .map((id) => RIBBON.find((t) => t.id === id))
+    .filter((t): t is (typeof RIBBON)[number] => Boolean(t));
+  const stripTabs = ordered.filter(
+    (t) => !['file', 'edit', 'view'].includes(t.id)
+      && !(p.hiddenTabs ?? []).includes(t.id));
+  const active = RIBBON.find((t) => t.id === p.activeTab);
+  const tab = active && (['file', 'edit', 'view'].includes(active.id)
+    || stripTabs.some((t) => t.id === active.id))
+    ? active
+    : (stripTabs[0] ?? RIBBON[2]);
+  const visiblePanels = tab.panels.filter(
+    (panel) => !(p.hiddenGroups ?? []).includes(`${tab.id}:${panel.id}`));
   return (
     <div className="shrink-0 border-b border-slate-300 bg-slate-50">
       <div className="flex items-end gap-0.5 overflow-x-auto px-2 pt-1" role="tablist">
-        {RIBBON.filter((t) => !['file', 'edit', 'view'].includes(t.id)).map((t) => (
+        {stripTabs.map((t) => (
           <button
             key={t.id}
             type="button"
@@ -98,7 +120,12 @@ export default function Ribbon(p: RibbonProps): JSX.Element {
         ))}
       </div>
       <div className="flex items-stretch gap-1 overflow-x-auto border-t border-slate-300 bg-white px-2 py-1">
-        {tab.panels.map((panel) => (
+        {visiblePanels.length === 0 && (
+          <div className="flex items-center px-2 py-3 text-[13px] text-slate-500">
+            {p.allGroupsHiddenText ?? ''}
+          </div>
+        )}
+        {visiblePanels.map((panel) => (
           <div
             key={panel.id}
             className="flex shrink-0 flex-col border-e border-slate-200 pe-1 last:border-e-0"

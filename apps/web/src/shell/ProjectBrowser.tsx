@@ -22,6 +22,8 @@ interface Props {
   onEditLevel: (level: LevelState) => void;
   onEditGrid: (grid: GridState) => void;
   onDeleteGrid: (grid: GridState) => void;
+  /** SA-076: the dock header already shows the title. */
+  hideTitle?: boolean;
 }
 
 function Node({ label, children, defaultOpen = true }: {
@@ -94,9 +96,11 @@ export default function ProjectBrowser(p: Props): JSX.Element {
     <aside className="flex w-64 shrink-0 flex-col"
       style={{ background: 'linear-gradient(200deg, var(--sa-surface) 0%, var(--sa-surface-2) 100%)',
         borderInlineEnd: '3px solid var(--sa-accent)', boxShadow: 'var(--sa-shadow-lg)' }}>
-      <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
-        {p.s.browser}
-      </div>
+      {!p.hideTitle && (
+        <div className="border-b border-slate-200 px-3 py-2 text-[13px] font-semibold text-slate-800">
+          {p.s.browser}
+        </div>
+      )}
       <div className="border-b border-slate-200 p-2">
         <input value={query} onChange={(e) => setQuery(e.target.value)}
           placeholder={p.s.searchBrowser}

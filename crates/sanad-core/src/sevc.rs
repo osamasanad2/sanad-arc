@@ -40,6 +40,8 @@ use serde_json::{json, Map, Value};
 
 use crate::command::Command;
 use crate::model::Project;
+use crate::planning::{planning_report, PlanningInput};
+use crate::quantities::{project_takeoff, Measure};
 
 // ---------------------------------------------------------------- SHA-256
 
@@ -205,6 +207,49 @@ pub struct SemanticDiff {
     pub from: Option<ObjectId>,
     pub to: Option<ObjectId>,
     pub entries: Vec<DiffEntry>,
+}
+
+
+/// SA-075: one aggregated quantity row of a version snapshot
+/// (element kind x measure), from the deterministic takeoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotQuantity {
+    pub kind: String,
+    pub measure: Measure,
+    pub unit: String,
+    pub value: f64,
+}
+
+/// SA-075: deterministic summary of one version snapshot for the
+/// time-machine compare view. Cost is present only when the caller
+/// supplies planning input (user unit prices — snapshots do not store
+/// prices, so both sides are priced with the same current prices and
+/// the UI must label it that way; unpriced lines are reported, never
+/// silently treated as market rates).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotSummary {
+    pub rev: ObjectId,
+    pub message: String,
+    pub author: String,
+    pub timestamp_ms: i64,
+    pub element_total: usize,
+    pub counts_by_kind: BTreeMap<String, usize>,
+    pub level_count: usize,
+    pub grid_count: usize,
+    pub quantities: Vec<SnapshotQuantity>,
+    pub cost_total: Option<f64>,
+    pub cost_currency: Option<String>,
+    pub unpriced_lines: Option<usize>,
+}
+
+/// SA-075: side-by-side comparison of two versions (A vs B) with the
+/// semantic diff between them. Read-only: neither version, the head,
+/// nor pending work is touched.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionCompare {
+    pub a: SnapshotSummary,
+    pub b: SnapshotSummary,
+    pub diff: SemanticDiff,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -928,6 +973,107 @@ impl Repository {
         })
     }
 
+
+    /// SA-075: first-parent history of a branch, oldest -> newest —
+    /// the time-machine slider's scope. Merge side-branches are not
+    /// inlined; their commits stay reachable via `log`/diff/compare.
+    pub fn branch_history(&self, branch: &str) -> Result<Vec<&Commit>, String> {
+        let mut tip = self
+            .branches
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| err("unknown_branch", branch))?;
+        let mut chain = Vec::new();
+        loop {
+            let commit = self
+                .commits
+                .get(&tip)
+                .ok_or_else(|| err("unknown_revision", &tip))?;
+            chain.push(commit);
+            match commit.parents.first() {
+                Some(parent) => tip = parent.clone(),
+                None => break,
+            }
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// SA-075: summarize one version snapshot (counts, quantities,
+    /// optional cost with caller-supplied prices). Read-only.
+    pub fn snapshot_summary(
+        &self,
+        rev: &str,
+        planning: Option<&PlanningInput>,
+    ) -> Result<SnapshotSummary, String> {
+        let id = self.resolve(rev)?;
+        let commit = &self.commits[&id];
+        let project = self.project_at_tree(&commit.tree)?;
+        let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+        let mut kind_of: BTreeMap<String, &'static str> = BTreeMap::new();
+        for element in project.elements() {
+            *counts_by_kind.entry(element.kind().tag().to_string()).or_insert(0) += 1;
+            kind_of.insert(element.id().value().to_string(), element.kind().tag());
+        }
+        let mut grouped: BTreeMap<(String, Measure), SnapshotQuantity> = BTreeMap::new();
+        for line in project_takeoff(&project) {
+            let kind = kind_of
+                .get(&line.element_id.value().to_string())
+                .copied()
+                .unwrap_or("generic")
+                .to_string();
+            let row = grouped
+                .entry((kind.clone(), line.measure))
+                .or_insert_with(|| SnapshotQuantity {
+                    kind,
+                    measure: line.measure,
+                    unit: line.unit.to_string(),
+                    value: 0.0,
+                });
+            row.value += line.value;
+        }
+        let (cost_total, cost_currency, unpriced_lines) = match planning {
+            Some(input) => {
+                let report = planning_report(&project, input)?;
+                (
+                    Some(report.grand_total),
+                    Some(report.currency),
+                    Some(report.unpriced_lines),
+                )
+            }
+            None => (None, None, None),
+        };
+        Ok(SnapshotSummary {
+            rev: id,
+            message: commit.message.clone(),
+            author: commit.author.clone(),
+            timestamp_ms: commit.timestamp_ms,
+            element_total: project.elements().len(),
+            counts_by_kind,
+            level_count: project.levels().len(),
+            grid_count: project.grids().len(),
+            quantities: grouped.into_values().collect(),
+            cost_total,
+            cost_currency,
+            unpriced_lines,
+        })
+    }
+
+    /// SA-075: compare two versions side by side. Read-only; invalid
+    /// revisions error without touching the repository.
+    pub fn compare(
+        &self,
+        a: &str,
+        b: &str,
+        planning: Option<&PlanningInput>,
+    ) -> Result<VersionCompare, String> {
+        Ok(VersionCompare {
+            a: self.snapshot_summary(a, planning)?,
+            b: self.snapshot_summary(b, planning)?,
+            diff: self.diff(a, b)?,
+        })
+    }
+
     /// Provenance of one entity: commits (newest first) whose tree
     /// changed that entity relative to their first parent.
     pub fn entity_history(&self, key: &str) -> Vec<&Commit> {
@@ -1224,4 +1370,132 @@ mod tests {
             "Wall B"
         );
     }
+    /// SA-075 fixture: v1 = one 5 m wall (h 3, t 0.2); v2 = + column
+    /// 0.3x0.3 h 3. Returns (repo, v1, v2).
+    fn two_version_repo() -> (Repository, ObjectId, ObjectId) {
+        use crate::bim::{ElementKind, LevelId, Parameters, Point2, TypeId, TypeKind};
+        use crate::history::CommandHistory;
+        use crate::units::{Angle, Length, Quantity};
+        let u = Uuid::from_u128;
+        let q = |v: f64| Quantity::<Length>::try_new(v).unwrap();
+        let mut h = CommandHistory::new();
+        let ok = |h: &mut CommandHistory, c: &Command| {
+            assert_eq!(h.execute(c), ValidationResult::Ok, "{c:?}");
+        };
+        ok(&mut h, &Command::CreateProject { id: u(1), name: "Villa".into() });
+        for (id, name, e) in [(10, "L0", 0.0), (11, "L1", 3.0)] {
+            ok(&mut h, &Command::CreateLevel {
+                id: LevelId::new(u(id)), name: name.into(), elevation: q(e) });
+        }
+        ok(&mut h, &Command::CreateType {
+            id: TypeId::new(u(20)), name: "Wall 200".into(),
+            kind: TypeKind::Wall { thickness: q(0.2), material_id: None },
+            parameters: Parameters::new() });
+        ok(&mut h, &Command::CreateType {
+            id: TypeId::new(u(21)), name: "Column 0.3".into(),
+            kind: TypeKind::Column { width: q(0.3), depth: q(0.3), material_id: None },
+            parameters: Parameters::new() });
+        ok(&mut h, &Command::AddBimElement {
+            id: ElementId::new(u(100)), name: "Wall A".into(),
+            kind: ElementKind::Wall {
+                type_id: TypeId::new(u(20)),
+                start: Point2::new(0.0, 0.0).unwrap(),
+                end: Point2::new(5.0, 0.0).unwrap(),
+                base_level: LevelId::new(u(10)),
+                top_level: Some(LevelId::new(u(11))),
+                unconnected_height: None,
+            },
+            parameters: Parameters::new() });
+        let mut repo = Repository::new();
+        let v1 = repo.commit(h.project(), "sanad", 1000, "walls", vec![]).unwrap();
+        ok(&mut h, &Command::AddBimElement {
+            id: ElementId::new(u(101)), name: "Column C1".into(),
+            kind: ElementKind::Column {
+                type_id: TypeId::new(u(21)),
+                base_level: LevelId::new(u(10)),
+                top_level: Some(LevelId::new(u(11))),
+                unconnected_height: None,
+                position: Point2::new(1.0, 1.0).unwrap(),
+                rotation: Quantity::<Angle>::try_new(0.0).unwrap(),
+            },
+            parameters: Parameters::new() });
+        let v2 = repo.commit(h.project(), "omar", 2000, "add column", vec![]).unwrap();
+        (repo, v1, v2)
+    }
+
+    #[test]
+    fn preview_is_read_only_and_branch_from_past_keeps_original_line() {
+        let (mut repo, v1, v2) = two_version_repo();
+        let head_before = repo.head_commit().unwrap().id.clone();
+        let attribution_before = repo.attribution_log().len();
+        // Preview (project_at) v1: wall only, nothing mutated.
+        let preview = repo.project_at(&v1).unwrap();
+        assert_eq!(preview.elements().len(), 1);
+        assert_eq!(preview.elements()[0].name(), "Wall A");
+        assert_eq!(repo.head_commit().unwrap().id, head_before);
+        assert_eq!(repo.current_branch(), "main");
+        assert_eq!(repo.attribution_log().len(), attribution_before);
+        // Slider scope: first-parent history oldest -> newest.
+        let history: Vec<&str> = repo.branch_history("main").unwrap()
+            .iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(history, ["walls", "add column"]);
+        assert!(repo.branch_history("nope").is_err());
+        // Branch from the past version; original line untouched.
+        let target = repo.create_branch("option-b", Some(&v1), "layla", 3000).unwrap();
+        assert_eq!(target, v1);
+        assert_eq!(repo.branches()["main"], v2);
+        assert_eq!(repo.head_commit().unwrap().id, v2);
+        let branch_project = repo.checkout_branch("option-b", "layla", 3100).unwrap();
+        assert_eq!(branch_project.elements().len(), 1);
+        // Duplicate / invalid names and unknown revs error visibly.
+        assert!(repo.create_branch("option-b", Some(&v1), "a", 1)
+            .unwrap_err().starts_with("sevc.branch_exists"));
+        assert!(repo.create_branch("bad name", Some(&v1), "a", 1)
+            .unwrap_err().starts_with("sevc.invalid_branch_name"));
+        assert!(repo.create_branch("ok-name", Some("deadbeef"), "a", 1)
+            .unwrap_err().starts_with("sevc.unknown_revision"));
+        assert!(repo.project_at("deadbeef").is_err());
+    }
+
+    #[test]
+    fn compare_counts_quantities_cost_and_invalid_rev() {
+        let (repo, v1, v2) = two_version_repo();
+        let mut input = PlanningInput::default();
+        // Wall priced by net area, column by volume (planning keys).
+        input.prices.insert("architecture:wall 200:area".into(), 100.0);
+        input.prices.insert("structure:column 0.3:volume".into(), 1000.0);
+        let cmp = repo.compare(&v1, &v2, Some(&input)).unwrap();
+        assert_eq!(cmp.a.element_total, 1);
+        assert_eq!(cmp.b.element_total, 2);
+        assert_eq!(cmp.a.counts_by_kind.get("wall"), Some(&1));
+        assert_eq!(cmp.a.counts_by_kind.get("column"), None);
+        assert_eq!(cmp.b.counts_by_kind.get("column"), Some(&1));
+        let qty = |s: &SnapshotSummary, kind: &str, m: Measure| {
+            s.quantities.iter().find(|r| r.kind == kind && r.measure == m)
+                .map(|r| r.value)
+        };
+        assert_eq!(qty(&cmp.a, "wall", Measure::Length), Some(5.0));
+        assert_eq!(qty(&cmp.a, "wall", Measure::Area), Some(15.0));
+        assert_eq!(qty(&cmp.b, "wall", Measure::Area), Some(15.0));
+        assert_eq!(qty(&cmp.a, "column", Measure::Volume), None);
+        let col_vol = qty(&cmp.b, "column", Measure::Volume).unwrap();
+        assert!((col_vol - 0.27).abs() < 1e-9, "{col_vol}");
+        assert_eq!(qty(&cmp.b, "column", Measure::Count), Some(1.0));
+        // Cost with the same user prices both sides: 15*100, +0.27*1000.
+        assert_eq!(cmp.a.cost_total, Some(1500.0));
+        assert!((cmp.b.cost_total.unwrap() - 1770.0).abs() < 1e-6);
+        assert_eq!(cmp.a.cost_currency.as_deref(), Some("EGP"));
+        assert_eq!(cmp.a.unpriced_lines, Some(0));
+        // Semantic diff rides along: the column was added.
+        assert_eq!(cmp.diff.entries.len(), 1);
+        assert_eq!(cmp.diff.entries[0].change, ChangeKind::Added);
+        // Without prices, cost is honestly absent, not zero-fabricated.
+        let no_cost = repo.compare(&v1, &v2, None).unwrap();
+        assert_eq!(no_cost.a.cost_total, None);
+        // Invalid revisions error; repository untouched.
+        assert!(repo.compare(&v1, "deadbeef", None).is_err());
+        assert!(repo.compare("deadbeef", &v2, None).is_err());
+        assert_eq!(repo.head_commit().unwrap().id, v2);
+    }
+
 }

@@ -9,7 +9,7 @@ use crate::bim::{
     MaterialCategory, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use crate::components::catalog_entry;
-use crate::flow::{evaluate as evaluate_flow, FlowGeometry, FlowGraph};
+use crate::flow::{column_section_key, evaluate as evaluate_flow, FlowGeometry, FlowGraph};
 use crate::import::ImportPlan;
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
 use crate::model::{Element, ElementId, Project};
@@ -336,6 +336,13 @@ pub enum Command {
         level: LevelId,
         wall_type: Option<TypeId>,
         component_types: BTreeMap<String, TypeId>,
+        /// SA-074: column section key (`flow::column_section_key`)
+        /// → column type with that section, created by the caller.
+        #[serde(default)]
+        column_types: BTreeMap<String, TypeId>,
+        /// SA-074: mesh type for baked mass-box/loft elements.
+        #[serde(default)]
+        mesh_type: Option<TypeId>,
         name_prefix: String,
     },
     /// Import a parsed exchange file (SA-048 IFC/OBJ/glTF/STL/DXF/
@@ -351,6 +358,7 @@ pub enum Command {
 
 /// Build every element a `BakeFlow` command would add, or the stable
 /// error that rejects the batch untouched.
+#[allow(clippy::too_many_arguments)]
 fn baked_flow_elements(
     project: &Project,
     graph: &FlowGraph,
@@ -358,14 +366,17 @@ fn baked_flow_elements(
     level: LevelId,
     wall_type: Option<TypeId>,
     component_types: &BTreeMap<String, TypeId>,
+    column_types: &BTreeMap<String, TypeId>,
+    mesh_type: Option<TypeId>,
     name_prefix: &str,
 ) -> Result<Vec<Element>, String> {
     if !project.is_initialized() {
         return Err("project.not_initialized: project not initialized".into());
     }
-    if project.level(level).is_none() {
+    let Some(bake_level) = project.level(level) else {
         return Err("flow.unknown_level: bake level does not exist".into());
-    }
+    };
+    let base_z = bake_level.elevation.value();
     let evaluation = evaluate_flow(graph)?;
     if evaluation.geometry.is_empty() {
         return Err("flow.empty: graph generates no geometry to bake".into());
@@ -428,6 +439,98 @@ fn baked_flow_elements(
                         position: *position,
                         rotation: Quantity::try_new(*rotation)?,
                         elevation_offset: Quantity::try_new(entry.elevation_offset_m)?,
+                    },
+                )
+            }
+            FlowGeometry::Column {
+                position,
+                height,
+                width,
+                depth,
+            } => {
+                let key = column_section_key(*width, *depth);
+                let type_id = column_types.get(&key).copied().ok_or_else(|| {
+                    format!("flow.missing_column_type: no column type supplied for section {key} m")
+                })?;
+                parameters.insert(
+                    "section".to_string(),
+                    ParameterValue::Text(format!("{key} m")),
+                );
+                (
+                    format!("{prefix} Column {}", index + 1),
+                    ElementKind::Column {
+                        type_id,
+                        base_level: level,
+                        top_level: None,
+                        unconnected_height: Some(Quantity::try_new(*height)?),
+                        position: *position,
+                        rotation: Quantity::try_new(0.0)?,
+                    },
+                )
+            }
+            FlowGeometry::MassBox {
+                position,
+                width,
+                depth,
+                height,
+            } => {
+                let type_id = mesh_type.ok_or_else(|| {
+                    "flow.missing_mesh_type: graph generates mass/loft but no mesh type was supplied"
+                        .to_string()
+                })?;
+                let origin = crate::mesh::MeshVertex::new(
+                    position.x.value() - width / 2.0,
+                    position.y.value() - depth / 2.0,
+                    base_z,
+                )?;
+                let (vertices, faces) = build_primitive(&MeshPrimitive::MassBox {
+                    origin,
+                    size: [*width, *depth, *height],
+                    segments: 2,
+                })?;
+                (
+                    format!("{prefix} Mass {}", index + 1),
+                    ElementKind::Mesh {
+                        type_id,
+                        level: Some(level),
+                        vertices,
+                        faces,
+                    },
+                )
+            }
+            FlowGeometry::Loft {
+                position,
+                width,
+                depth,
+                height,
+                twist_rad,
+                top_scale,
+                segments,
+                rings,
+            } => {
+                let type_id = mesh_type.ok_or_else(|| {
+                    "flow.missing_mesh_type: graph generates mass/loft but no mesh type was supplied"
+                        .to_string()
+                })?;
+                let origin =
+                    crate::mesh::MeshVertex::new(position.x.value(), position.y.value(), base_z)?;
+                let (vertices, faces) = build_primitive(&MeshPrimitive::Loft {
+                    origin,
+                    width: *width,
+                    depth: *depth,
+                    height: *height,
+                    twist_rad: *twist_rad,
+                    top_scale: *top_scale,
+                    segments: *segments,
+                    rings: *rings,
+                })?;
+                (
+                    format!("{prefix} Loft {}", index + 1),
+                    ElementKind::Mesh {
+                        type_id,
+                        level: Some(level),
+                        vertices,
+                        faces,
                     },
                 )
             }
@@ -2768,6 +2871,8 @@ impl Command {
                 level,
                 wall_type,
                 component_types,
+                column_types,
+                mesh_type,
                 name_prefix,
             } => {
                 let built = match baked_flow_elements(
@@ -2777,6 +2882,8 @@ impl Command {
                     *level,
                     *wall_type,
                     component_types,
+                    column_types,
+                    *mesh_type,
                     name_prefix,
                 ) {
                     Ok(built) => built,
@@ -3391,6 +3498,8 @@ impl CommandBus {
                 level,
                 wall_type,
                 component_types,
+                column_types,
+                mesh_type,
                 name_prefix,
             } => {
                 if ids
@@ -3406,6 +3515,8 @@ impl CommandBus {
                     *level,
                     *wall_type,
                     component_types,
+                    column_types,
+                    *mesh_type,
                     name_prefix,
                 )
                 .expect("validation guaranteed the bake builds");
