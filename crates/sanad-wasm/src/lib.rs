@@ -334,6 +334,69 @@ enum CommandDto {
         #[serde(default)]
         name_prefix: String,
     },
+    // Additive within contract v1 (SA-078 complete Modify strip).
+    ScaleElements {
+        ids: Vec<Uuid>,
+        pivot: Point2,
+        factor: f64,
+        #[serde(default)]
+        scale_z: bool,
+    },
+    StretchElements {
+        ids: Vec<Uuid>,
+        min: Point2,
+        max: Point2,
+        delta: Point2,
+    },
+    LengthenElement {
+        id: Uuid,
+        near: Point2,
+        delta: Quantity<Length>,
+    },
+    SplitElement {
+        id: Uuid,
+        new_id: Uuid,
+        at: Point2,
+    },
+    JoinElements {
+        first_id: Uuid,
+        second_id: Uuid,
+    },
+    CornerEdit {
+        first_id: Uuid,
+        second_id: Uuid,
+        new_ids: Vec<Uuid>,
+        fillet: bool,
+        size: Quantity<Length>,
+    },
+    CornerProfile {
+        id: Uuid,
+        vertex: usize,
+        fillet: bool,
+        size: Quantity<Length>,
+    },
+    ExplodeElement {
+        id: Uuid,
+        new_ids: Vec<Uuid>,
+        #[serde(default)]
+        mesh_type: Option<Uuid>,
+    },
+    ArrayCopies {
+        source_id: Uuid,
+        new_ids: Vec<Uuid>,
+        mode: sanad_core::modify::ArrayMode,
+    },
+    OffsetProfile {
+        source_id: Uuid,
+        new_id: Uuid,
+        distance: Quantity<Length>,
+    },
+    TrimExtendMode {
+        id: Uuid,
+        boundary_start: Point2,
+        boundary_end: Point2,
+        mode: sanad_core::modify::TrimMode,
+    },
 }
 
 #[derive(Deserialize)]
@@ -645,6 +708,17 @@ impl From<CommandDto> for Command {
                 mesh_type: mesh_type.map(TypeId::new),
                 name_prefix,
             },
+            CommandDto::ScaleElements { ids, pivot, factor, scale_z } => Command::ScaleElements { ids: ids.into_iter().map(ElementId::new).collect(), pivot, factor, scale_z },
+            CommandDto::StretchElements { ids, min, max, delta } => Command::StretchElements { ids: ids.into_iter().map(ElementId::new).collect(), min, max, delta },
+            CommandDto::LengthenElement { id, near, delta } => Command::LengthenElement { id: ElementId::new(id), near, delta },
+            CommandDto::SplitElement { id, new_id, at } => Command::SplitElement { id: ElementId::new(id), new_id: ElementId::new(new_id), at },
+            CommandDto::JoinElements { first_id, second_id } => Command::JoinElements { first_id: ElementId::new(first_id), second_id: ElementId::new(second_id) },
+            CommandDto::CornerEdit { first_id, second_id, new_ids, fillet, size } => Command::CornerEdit { first_id: ElementId::new(first_id), second_id: ElementId::new(second_id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), fillet, size },
+            CommandDto::CornerProfile { id, vertex, fillet, size } => Command::CornerProfile { id: ElementId::new(id), vertex, fillet, size },
+            CommandDto::ExplodeElement { id, new_ids, mesh_type } => Command::ExplodeElement { id: ElementId::new(id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), mesh_type: mesh_type.map(TypeId::new) },
+            CommandDto::ArrayCopies { source_id, new_ids, mode } => Command::ArrayCopies { source_id: ElementId::new(source_id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), mode },
+            CommandDto::OffsetProfile { source_id, new_id, distance } => Command::OffsetProfile { source_id: ElementId::new(source_id), new_id: ElementId::new(new_id), distance },
+            CommandDto::TrimExtendMode { id, boundary_start, boundary_end, mode } => Command::TrimExtendMode { id: ElementId::new(id), boundary_start, boundary_end, mode },
         }
     }
 }

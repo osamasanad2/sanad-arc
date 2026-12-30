@@ -18,6 +18,10 @@ import ProjectBrowser from './shell/ProjectBrowser';
 import PropertiesPalette from './shell/PropertiesPalette';
 import { CommandPalette, Dialogs, type CopyFloorRequest, type DialogKind } from './shell/dialogs';
 import { Icon } from './shell/icons';
+import {
+  MODIFY_ALIASES, MODIFY_GROUPS, MODIFY_LABELS, isLinear, isProfile,
+  modifyDisabledReason, modifyHint, modifyLabel, type ModifyToolId,
+} from './shell/modifyTools';
 import { NO_PROJECT_ACTIONS, RIBBON, type TabId } from './shell/ribbonConfig';
 import ViewCube, { type CubeOrientation } from './shell/ViewCube';
 import CommandLine from './shell/CommandLine';
@@ -95,6 +99,13 @@ const TOOL_FAMILY: Partial<Record<Tool, Family>> = {
   stair: 'stair', roof: 'roof', ramp: 'ramp', ceiling: 'ceiling',
   meshBox: 'mesh', meshPlane: 'mesh', meshCylinder: 'mesh',
   massBox: 'mesh', massSphere: 'mesh', massLoft: 'mesh', massSweep: 'mesh',
+};
+// SA-078 two-letter Modify sequences (single letters live on the
+// command line, where Enter confirms — M/S/E/F/J/X/O).
+const SHORTCUT_MODIFY: Record<string, ModifyToolId> = {
+  ro: 'rotate', ar: 'array', al: 'alignRef', ex: 'extend', sc: 'scale',
+  br: 'split', ma: 'matchType', ep: 'editProfile', cs: 'createSimilar',
+  jo: 'join', ch: 'chamfer', fi: 'fillet', xp: 'explode', pi: 'pin',
 };
 const SHORTCUT_TOOLS: Record<string, Tool> = {
   wa: 'wall', dr: 'door', wn: 'window', cl: 'column', fl: 'floor', bm: 'beam',
@@ -369,7 +380,9 @@ export default function App(): JSX.Element {
   } | null>(null);
   const [mirrorAxis, setMirrorAxis] = useState<Point | null>(null);
   // SA-042 Modify options bar (AutoCAD/Revit-style floating panel).
-  type ModifyPanel = 'mirror' | 'array' | 'rotate' | 'copy' | 'offset' | 'move';
+  type ModifyPanel = 'mirror' | 'array' | 'rotate' | 'copy' | 'offset' | 'move'
+    | 'scale' | 'stretch' | 'lengthen' | 'chamfer' | 'fillet' | 'paint'
+    | 'measure' | 'editProfile' | 'alignRef' | 'split' | 'join' | 'explode';
   const [modifyPanel, setModifyPanel] = useState<ModifyPanel | null>(null);
   const activateToolRef = useRef<(tool: Tool) => void>(() => undefined);
   const [modifyOpts, setModifyOpts] = useState({
@@ -382,7 +395,23 @@ export default function App(): JSX.Element {
     copyCount: 1, copyStepX: 2, copyStepY: 0, copyStepZ: 0,
     offsetDistance: 0.5, offsetSide: 'left' as 'left' | 'right',
     moveDistance: 1, moveDirection: 0, moveZ: 0,
+    // SA-078 complete Modify options.
+    scaleFactor: 1.5, scaleZ: false,
+    stretchDx: 1, stretchDy: 0,
+    lengthenDelta: 0.5,
+    cornerSize: 0.5,
+    arrayKind: 'rectangular' as 'rectangular' | 'polar' | 'path',
+    polarCount: 5, polarAngle: 360, pathCount: 4,
+    paintMaterialId: '',
+    alignAxis: 'x' as 'x' | 'y',
+    profileVertex: 0, profileX: 0, profileY: 0,
   });
+  // SA-078 verb-first pick modes for the new Modify tools: the strip
+  // button arms a pick, canvas clicks complete it (Esc cancels).
+  const [modifyPick, setModifyPick] = useState<ModifyToolId | null>(null);
+  const [pickFirst, setPickFirst] = useState<Point | null>(null);
+  const [pickTargetId, setPickTargetId] = useState<string | null>(null);
+  const [measurePts, setMeasurePts] = useState<Point[]>([]);
   // SA-032 wall thickness edge-grip drag (preview; core on release).
   const [gripDrag, setGripDrag] = useState<{
     wallId: string; typeId: string; thickness: number;
@@ -1272,7 +1301,7 @@ export default function App(): JSX.Element {
     });
     for (const id of ordered) execute({ type: 'DeleteElement', id });
     setSelection([]);
-  }, [selected, selectedIds, selectedDimensionId, selectedTagId, execute, state, setSelection]);
+  }, [selected, selectedIds, selectedDimensionId, selectedTagId, execute, state, setSelection, controls]);
 
   const closeFloor = useCallback(() => {
     // SA-030: floor/roof/ceiling share the polygon tool; roof sits on
@@ -1871,6 +1900,507 @@ export default function App(): JSX.Element {
       y: modifyOpts.moveDistance * Math.sin(a), z: modifyOpts.moveZ });
   }, [selectionIdsNow, modifyOpts, edit3dMove, s]);
 
+
+  // ---- SA-078 complete Modify strip (Revit + AutoCAD tools) ----
+  // Every tool dispatches real core commands (one undo step each);
+  // pick modes arm on the strip button and complete on canvas clicks.
+  const ar = lang === 'ar';
+  const guardPinned = (ids: string[]): boolean => {
+    const pinned = ids.filter((id) => controls.assignments[id]?.locked);
+    if (!pinned.length) return false;
+    setHint(ar
+      ? `${pinned.length} عنصر مثبّت — فك التثبيت أولًا (أداة التثبيت).`
+      : `${pinned.length} pinned element(s) — unpin first (Pin tool).`);
+    return true;
+  };
+  const armPick = (toolId: ModifyToolId, panel?: ModifyPanel | null) => {
+    setModifyPick(toolId);
+    setPickFirst(null);
+    setPickTargetId(null);
+    if (panel !== undefined) setModifyPanel(panel);
+    setHint(modifyHint(toolId, lang));
+  };
+  const disarmPick = () => {
+    setModifyPick(null);
+    setPickFirst(null);
+    setPickTargetId(null);
+  };
+  const selectedElements = (): ElementState[] => {
+    const ids = selectionIdsNow();
+    return (state?.elements ?? []).filter((el) => ids.includes(el.id));
+  };
+  const explodeCount = (el: ElementState): number | null => {
+    if (el.kind.kind === 'component')
+      return (state?.components ?? []).find((c) => c.element_id === el.id)?.parts.length ?? null;
+    if (el.kind.kind === 'mesh') return el.kind.faces.length;
+    if (isProfile(el) && 'boundary' in el.kind) return el.kind.boundary.length;
+    if (el.kind.kind === 'discipline' && el.kind.shape.shape === 'polygon')
+      return el.kind.shape.boundary.length;
+    return null;
+  };
+  const applyExplode = (el: ElementState) => {
+    const count = explodeCount(el);
+    if (!count) { setHint(modifyHint('explode', lang)); return; }
+    if (guardPinned([el.id])) return;
+    const newIds = Array.from({ length: count }, () => crypto.randomUUID());
+    const res = execute({ type: 'ExplodeElement', id: el.id, new_ids: newIds,
+      mesh_type: defaults?.mesh?.id ?? null });
+    if (res?.status === 'ok') {
+      setSelection(newIds);
+      setHint(ar ? `تم تفكيك «${el.name}» إلى ${count} جزءًا قابلًا للتحرير ✓`
+        : `Exploded “${el.name}” into ${count} editable part(s) ✓`);
+    }
+  };
+  const applyScale = () => {
+    const ids = selectionIdsNow();
+    if (!ids.length) { setHint(s.needSelection); return; }
+    if (guardPinned(ids)) return;
+    const res = execute({ type: 'ScaleElements', ids, pivot: selectionCentroid(),
+      factor: modifyOpts.scaleFactor, scale_z: modifyOpts.scaleZ });
+    if (res?.status === 'ok')
+      setHint(ar ? `تم التحجيم ×${modifyOpts.scaleFactor} ✓`
+        : `Scaled ×${modifyOpts.scaleFactor} ✓`);
+  };
+  const applyArrayKind = () => {
+    if (modifyOpts.arrayKind === 'rectangular') { applyArrayOptions(); return; }
+    const sourceId = selectedId ?? selectedIds[0];
+    if (!sourceId || !state) { setHint(s.needSelection); return; }
+    if (guardPinned([sourceId])) return;
+    if (modifyOpts.arrayKind === 'polar') {
+      const count = Math.max(1, Math.floor(modifyOpts.polarCount));
+      const res = execute({ type: 'ArrayCopies', source_id: sourceId,
+        new_ids: Array.from({ length: count }, () => crypto.randomUUID()),
+        mode: { mode: 'polar', center: selectionCentroid(), count,
+          total_angle: modifyOpts.polarAngle * Math.PI / 180 } });
+      if (res?.status === 'ok')
+        setHint(ar ? `مصفوفة قطبية: ${count} نسخة ✓` : `Polar array: ${count} copies ✓`);
+      return;
+    }
+    // Path array: path = selected element anchor → +X run; the user
+    // picks the real path with two clicks (armPick('array')).
+    armPick('array', 'array');
+    setHint(ar ? 'مصفوفة على مسار: انقر بداية المسار ثم نهايته'
+      : 'Path array: click the path start, then its end');
+  };
+  const togglePin = () => {
+    const ids = selectionIdsNow();
+    if (!ids.length) { setHint(s.needSelection); return; }
+    const allPinned = ids.every((id) => controls.assignments[id]?.locked);
+    const assignments = { ...controls.assignments };
+    for (const id of ids) assignments[id] = { ...assignments[id], locked: !allPinned };
+    const next = { ...controls, assignments };
+    setControls(next);
+    window.localStorage.setItem(CONTROLS_KEY, JSON.stringify(next));
+    setHint(allPinned
+      ? (ar ? `فُك تثبيت ${ids.length} عنصر ✓` : `Unpinned ${ids.length} element(s) ✓`)
+      : (ar ? `ثُبّت ${ids.length} عنصر — لن يُنقل أو يُحذف أو يُعدَّل ✓`
+        : `Pinned ${ids.length} element(s) — move/delete/modify will refuse ✓`));
+  };
+  const createSimilar = () => {
+    const el = selectedElements()[0];
+    if (!el || !state) { setHint(s.needSelection); return; }
+    const kind = el.kind;
+    const familyTool: Partial<Record<string, Tool>> = {
+      wall: 'wall', floor: 'floor', column: 'column', beam: 'beam',
+      door: 'door', window: 'window', stair: 'stair', roof: 'roof',
+      ramp: 'ramp', ceiling: 'ceiling', room_separator: 'roomSeparator',
+    };
+    if (kind.kind === 'component') {
+      const type = typeById(kind.type_id);
+      const key = type?.kind.family === 'component' ? type.kind.component : null;
+      const entry = key
+        ? (state.component_catalog ?? []).find((c) => c.key === key)
+        : undefined;
+      if (!entry) { setHint(modifyHint('createSimilar', lang)); return; }
+      setPendingComponent({ entry, rotationDeg: 0 });
+      activateTool('component');
+    } else if (kind.kind === 'discipline') {
+      const type = typeById(kind.type_id);
+      const item = type?.kind.family === 'discipline' ? type.kind.item : null;
+      const entry = item
+        ? (state.discipline_catalog ?? []).find((c) => c.item === item)
+        : undefined;
+      if (!entry) { setHint(modifyHint('createSimilar', lang)); return; }
+      setPendingDiscipline({ entry });
+      setDisciplinePoints([]);
+      activateTool('discipline');
+    } else if (familyTool[kind.kind]) {
+      if ('type_id' in kind) {
+        const type = typeById(kind.type_id);
+        if (type) setTypeChoice((c) => ({ ...c, [type.kind.family]: type.id }));
+      }
+      activateTool(familyTool[kind.kind]!);
+    } else {
+      setHint(modifyHint('createSimilar', lang));
+      return;
+    }
+    setHint(ar ? `إنشاء مماثل لـ«${el.name}» — انقر للوضع`
+      : `Create Similar to “${el.name}” — click to place`);
+  };
+  // Fillet arc segment count, mirroring the core formula so the UI
+  // supplies exactly the new ids the core expects.
+  const cornerNewIds = (a: ElementState, b: ElementState, fillet: boolean): string[] => {
+    if (!fillet) return [crypto.randomUUID()];
+    const seg = (el: ElementState): [Point, Point] | null => {
+      const k = el.kind;
+      if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'room_separator'
+          || k.kind === 'stair' || k.kind === 'ramp') return [k.start, k.end];
+      if (k.kind === 'discipline' && k.shape.shape === 'segment')
+        return [k.shape.start, k.shape.end];
+      return null;
+    };
+    const sa = seg(a);
+    const sb = seg(b);
+    if (!sa || !sb) return [crypto.randomUUID()];
+    const dir = (p: [Point, Point]) => {
+      const len = Math.hypot(p[1].x - p[0].x, p[1].y - p[0].y) || 1;
+      return { x: (p[1].x - p[0].x) / len, y: (p[1].y - p[0].y) / len };
+    };
+    const da = dir(sa);
+    const db = dir(sb);
+    const angle = Math.acos(Math.max(-1, Math.min(1, da.x * db.x + da.y * db.y)));
+    const sweep = Math.PI - angle;
+    const segments = Math.max(2, Math.min(24,
+      Math.ceil(sweep / (Math.PI / 12) - 1e-9)));
+    return Array.from({ length: segments }, () => crypto.randomUUID());
+  };
+  const runModifyTool = (toolId: ModifyToolId) => {
+    if (!state?.initialized) { setHint(s.needProject); return; }
+    const ids = selectionIdsNow();
+    const els = selectedElements();
+    const reason = modifyDisabledReason(toolId, els, lang);
+    if (reason) { setHint(reason); return; }
+    switch (toolId) {
+      case 'add': disarmPick(); activateTool('wall'); break;
+      case 'select': disarmPick(); activateTool('select'); break;
+      case 'measure': setMeasurePts([]); armPick('measure', 'measure'); break;
+      case 'pin': togglePin(); break;
+      case 'move':
+        if (guardPinned(ids)) break;
+        disarmPick(); activateTool('move'); setModifyPanel('move'); break;
+      case 'copy': disarmPick(); activateTool('copy'); setModifyPanel('copy'); break;
+      case 'copyFloor': setDialog('copyFloor'); break;
+      case 'rotate':
+        if (guardPinned(ids)) break;
+        setModifyPanel('rotate'); setHint(modifyHint('rotate', lang)); break;
+      case 'mirror':
+        if (guardPinned(ids)) break;
+        disarmPick(); activateTool('mirror'); setModifyPanel('mirror'); break;
+      case 'array': setModifyPanel('array'); setHint(modifyHint('array', lang)); break;
+      case 'scale': setModifyPanel('scale'); setHint(modifyHint('scale', lang)); break;
+      case 'alignV':
+        if (!guardPinned(ids)) alignSelected(true); break;
+      case 'alignH':
+        if (!guardPinned(ids)) alignSelected(false); break;
+      case 'alignRef':
+        if (!ids.length) { setHint(s.needSelection); break; }
+        if (guardPinned(ids)) break;
+        armPick('alignRef', 'alignRef'); break;
+      case 'offset': setModifyPanel('offset'); setHint(modifyHint('offset', lang)); break;
+      case 'trim': armPick('trim', null); break;
+      case 'extend': armPick('extend', null); break;
+      case 'stretch':
+        if (!ids.length) { setHint(s.needSelection); break; }
+        if (guardPinned(ids)) break;
+        armPick('stretch', 'stretch'); break;
+      case 'lengthen': armPick('lengthen', 'lengthen'); break;
+      case 'split': armPick('split', 'split'); break;
+      case 'join':
+        if (!ids.length) { setHint(s.needSelection); break; }
+        armPick('join', 'join'); break;
+      case 'chamfer': armPick('chamfer', 'chamfer'); break;
+      case 'fillet': armPick('fillet', 'fillet'); break;
+      case 'explode':
+        if (els.length === 1) applyExplode(els[0]);
+        else armPick('explode', 'explode');
+        break;
+      case 'matchType':
+        if (!ids.length) { setHint(s.needSelection); break; }
+        armPick('matchType', null); break;
+      case 'createSimilar': createSimilar(); break;
+      case 'paint': armPick('paint', 'paint'); break;
+      case 'editProfile': armPick('editProfile', 'editProfile'); break;
+      case 'delete': deleteSelected(); break;
+    }
+  };
+  const runModifyToolRef = useRef(runModifyTool);
+  runModifyToolRef.current = runModifyTool;
+
+  // Canvas clicks while a Modify pick is armed. Returns true when
+  // the click was consumed (plan handler must not fall through).
+  const handleModifyPick = (raw: Point, shift: boolean): boolean => {
+    if (!modifyPick || !state) return false;
+    const pick = modifyPick;
+    const hit = hitTest(raw);
+    const ids = selectionIdsNow();
+    if (pick === 'measure') {
+      const point = refPointAt(raw, shift).point;
+      const pts = [...measurePts, point].slice(-2);
+      setMeasurePts(pts);
+      if (pts.length === 2) {
+        const d = dist(pts[0], pts[1]);
+        setHint(ar
+          ? `المسافة ${d.toFixed(3)} م · ΔX ${(pts[1].x - pts[0].x).toFixed(3)} · ΔY ${(pts[1].y - pts[0].y).toFixed(3)} — انقر لقياس جديد، Esc للإنهاء`
+          : `Distance ${d.toFixed(3)} m · ΔX ${(pts[1].x - pts[0].x).toFixed(3)} · ΔY ${(pts[1].y - pts[0].y).toFixed(3)} — click to measure again, Esc to finish`);
+        setMeasurePts([]);
+      } else {
+        setHint(ar ? 'قياس: انقر النقطة الثانية' : 'Measure: click the second point');
+      }
+      return true;
+    }
+    if (pick === 'array') {
+      // Path array: two clicks define the path.
+      const point = snap(raw, shift);
+      if (!pickFirst) { setPickFirst(point); return true; }
+      const sourceId = selectedId ?? selectedIds[0];
+      if (sourceId && !guardPinned([sourceId])) {
+        const count = Math.max(1, Math.floor(modifyOpts.pathCount));
+        const res = execute({ type: 'ArrayCopies', source_id: sourceId,
+          new_ids: Array.from({ length: count }, () => crypto.randomUUID()),
+          mode: { mode: 'path', path: [pickFirst, point], count } });
+        if (res?.status === 'ok')
+          setHint(ar ? `مصفوفة على مسار: ${count} نسخة ✓`
+            : `Path array: ${count} copies ✓`);
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'stretch') {
+      const point = snap(raw, shift);
+      if (!pickFirst) {
+        setPickFirst(point);
+        setHint(ar ? 'مطّ: انقر ركن النافذة الثاني' : 'Stretch: click the second window corner');
+        return true;
+      }
+      if (!pickTargetId) {
+        // Second corner stored in measurePts[0] slot via pickTargetId flag.
+        setMeasurePts([point]);
+        setPickTargetId('window');
+        setHint(ar ? 'مطّ: انقر نقطة الوصول لمركز النافذة'
+          : 'Stretch: click the move-to point for the window centre');
+        return true;
+      }
+      const corner2 = measurePts[0] ?? point;
+      const centre = { x: (pickFirst.x + corner2.x) / 2, y: (pickFirst.y + corner2.y) / 2 };
+      const delta = { x: point.x - centre.x, y: point.y - centre.y };
+      if (!guardPinned(ids)) {
+        const res = execute({ type: 'StretchElements', ids,
+          min: pickFirst, max: corner2, delta });
+        if (res?.status === 'ok')
+          setHint(ar ? 'تم المطّ ✓' : 'Stretched ✓');
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'trim' || pick === 'extend') {
+      const mode = pick === 'trim' ? 'trim' : 'extend';
+      if (!pickTargetId) {
+        const target = hit && isLinear(hit) ? hit
+          : selectedElements().find(isLinear);
+        if (!target) { setHint(modifyHint(pick, lang)); return true; }
+        if (hit && hit.id !== target.id) {
+          // Selection was the target; this click is the boundary.
+          const segs = elementSegments(hit);
+          if (segs.length && !guardPinned([target.id]))
+            execute({ type: 'TrimExtendMode', id: target.id,
+              boundary_start: segs[0][0], boundary_end: segs[0][1], mode });
+          disarmPick();
+          return true;
+        }
+        setPickTargetId(target.id);
+        setSelection([target.id]);
+        setHint(ar ? 'انقر عنصر الحد أو نقطة على خط الحد'
+          : 'Click the boundary element or a point on the boundary line');
+        return true;
+      }
+      if (!guardPinned([pickTargetId])) {
+        if (hit && hit.id !== pickTargetId) {
+          const segs = elementSegments(hit);
+          if (segs.length)
+            execute({ type: 'TrimExtendMode', id: pickTargetId,
+              boundary_start: segs[0][0], boundary_end: segs[0][1], mode });
+        } else {
+          execute({ type: 'TrimExtendMode', id: pickTargetId,
+            boundary_start: { x: raw.x, y: raw.y - 1 },
+            boundary_end: { x: raw.x, y: raw.y + 1 }, mode });
+        }
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'lengthen') {
+      const target = hit && isLinear(hit) ? hit : selectedElements().find(isLinear);
+      if (!target) { setHint(modifyHint('lengthen', lang)); return true; }
+      if (!guardPinned([target.id])) {
+        const res = execute({ type: 'LengthenElement', id: target.id,
+          near: raw, delta: modifyOpts.lengthenDelta });
+        if (res?.status === 'ok')
+          setHint(ar ? `تم تعديل الطول بمقدار ${modifyOpts.lengthenDelta} م ✓ — انقر نهاية أخرى أو Esc`
+            : `Length changed by ${modifyOpts.lengthenDelta} m ✓ — click another end or Esc`);
+      }
+      return true;
+    }
+    if (pick === 'split') {
+      const target = hit && isLinear(hit) ? hit : selectedElements().find(isLinear);
+      if (!target) { setHint(modifyHint('split', lang)); return true; }
+      if (!guardPinned([target.id])) {
+        const newId = crypto.randomUUID();
+        const res = execute({ type: 'SplitElement', id: target.id,
+          new_id: newId, at: raw });
+        if (res?.status === 'ok') {
+          setSelection([target.id, newId]);
+          setHint(ar ? 'تم التقسيم إلى عنصرين ✓' : 'Split into two elements ✓');
+        }
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'join') {
+      const first = selectedElements()[0];
+      if (!first || !hit || hit.id === first.id) {
+        setHint(modifyHint('join', lang));
+        return true;
+      }
+      if (!guardPinned([first.id, hit.id])) {
+        const res = execute({ type: 'JoinElements',
+          first_id: first.id, second_id: hit.id });
+        if (res?.status === 'ok') {
+          setSelection([first.id]);
+          setHint(ar ? 'تم الدمج ✓' : 'Joined ✓');
+        }
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'chamfer' || pick === 'fillet') {
+      const fillet = pick === 'fillet';
+      const first = selectedElements()[0];
+      if (first && isProfile(first)) {
+        // Profile corner: nearest boundary vertex to the click.
+        const boundary = 'boundary' in first.kind ? first.kind.boundary
+          : first.kind.kind === 'discipline' && first.kind.shape.shape === 'polygon'
+            ? first.kind.shape.boundary : [];
+        let vertex = 0;
+        let best = Infinity;
+        boundary.forEach((pt, i) => {
+          const d = dist(raw, pt);
+          if (d < best) { best = d; vertex = i; }
+        });
+        if (!guardPinned([first.id])) {
+          const res = execute({ type: 'CornerProfile', id: first.id,
+            vertex, fillet, size: modifyOpts.cornerSize });
+          if (res?.status === 'ok')
+            setHint(ar ? 'تم تعديل الركن ✓' : 'Corner edited ✓');
+        }
+        disarmPick();
+        return true;
+      }
+      if (!first || !isLinear(first) || !hit || hit.id === first.id || !isLinear(hit)) {
+        setHint(modifyHint(pick, lang));
+        return true;
+      }
+      if (!guardPinned([first.id, hit.id])) {
+        const res = execute({ type: 'CornerEdit', first_id: first.id,
+          second_id: hit.id, new_ids: cornerNewIds(first, hit, fillet),
+          fillet, size: modifyOpts.cornerSize });
+        if (res?.status === 'ok')
+          setHint(ar ? 'تم تعديل الركن ✓' : 'Corner edited ✓');
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'explode') {
+      if (hit) applyExplode(hit);
+      else setHint(modifyHint('explode', lang));
+      disarmPick();
+      return true;
+    }
+    if (pick === 'alignRef') {
+      const reference = hit && !ids.includes(hit.id)
+        ? anchorPoints(hit.kind)[0] ?? raw : raw;
+      if (!guardPinned(ids)) {
+        const res = execute({ type: 'AlignElements', ids,
+          vertical: modifyOpts.alignAxis === 'x',
+          reference: modifyOpts.alignAxis === 'x' ? reference.x : reference.y });
+        if (res?.status === 'ok')
+          setHint(ar ? 'تمت المحاذاة إلى المرجع ✓' : 'Aligned to reference ✓');
+      }
+      disarmPick();
+      return true;
+    }
+    if (pick === 'matchType') {
+      const source = selectedElements()[0];
+      if (!source || !('type_id' in source.kind)) { disarmPick(); return true; }
+      if (!hit || hit.id === source.id) { setHint(modifyHint('matchType', lang)); return true; }
+      if (guardPinned([hit.id])) return true;
+      const res = execute({ type: 'ChangeType', id: hit.id,
+        type_id: source.kind.type_id });
+      if (res?.status === 'ok')
+        setHint(ar ? `طُبّق النوع على «${hit.name}» ✓ — انقر أهدافًا أخرى أو Esc`
+          : `Type applied to “${hit.name}” ✓ — click more targets or Esc`);
+      return true;
+    }
+    if (pick === 'paint') {
+      if (!modifyOpts.paintMaterialId) {
+        setHint(ar ? 'اختر خامة في لوحة الدهان أولًا' : 'Pick a material in the Paint panel first');
+        return true;
+      }
+      if (!hit || !('type_id' in hit.kind)) { setHint(modifyHint('paint', lang)); return true; }
+      if (guardPinned([hit.id])) return true;
+      const res = execute({ type: 'SetTypeMaterial', type_id: hit.kind.type_id,
+        material_id: modifyOpts.paintMaterialId });
+      if (res?.status === 'ok')
+        setHint(ar ? `دُهن نوع «${hit.name}» ✓ — انقر عناصر أخرى أو Esc`
+          : `Painted the type of “${hit.name}” ✓ — click more or Esc`);
+      return true;
+    }
+    if (pick === 'editProfile') {
+      const target = hit && (isProfile(hit) || hit.kind.kind === 'wall')
+        ? hit : selectedElements()[0];
+      if (!target) { setHint(modifyHint('editProfile', lang)); return true; }
+      const points = target.kind.kind === 'wall'
+        ? [target.kind.start, target.kind.end]
+        : 'boundary' in target.kind ? target.kind.boundary
+        : target.kind.kind === 'discipline' && target.kind.shape.shape === 'polygon'
+          ? target.kind.shape.boundary : [];
+      let vertex = 0;
+      let best = Infinity;
+      points.forEach((pt, i) => {
+        const d = dist(raw, pt);
+        if (d < best) { best = d; vertex = i; }
+      });
+      setSelection([target.id]);
+      setModifyOpts((o) => ({ ...o, profileVertex: vertex,
+        profileX: points[vertex]?.x ?? 0, profileY: points[vertex]?.y ?? 0 }));
+      setHint(ar ? `الركن ${vertex + 1} من «${target.name}» — عيّن X/Y في اللوحة وطبّق`
+        : `Vertex ${vertex + 1} of “${target.name}” — set X/Y in the panel and Apply`);
+      return true;
+    }
+    return false;
+  };
+  const applyEditProfile = () => {
+    const el = selectedElements()[0];
+    if (!el || guardPinned([el.id])) return;
+    const point = { x: modifyOpts.profileX, y: modifyOpts.profileY };
+    let kind: ElementKind | null = null;
+    if (el.kind.kind === 'wall') {
+      kind = modifyOpts.profileVertex === 0
+        ? { ...el.kind, start: point } : { ...el.kind, end: point };
+    } else if ('boundary' in el.kind) {
+      const boundary = el.kind.boundary.map((pt, i) =>
+        i === modifyOpts.profileVertex ? point : pt);
+      kind = { ...el.kind, boundary };
+    } else if (el.kind.kind === 'discipline' && el.kind.shape.shape === 'polygon') {
+      const boundary = el.kind.shape.boundary.map((pt, i) =>
+        i === modifyOpts.profileVertex ? point : pt);
+      kind = { ...el.kind, shape: { ...el.kind.shape, boundary } };
+    }
+    if (!kind) { setHint(modifyHint('editProfile', lang)); return; }
+    const res = execute({ type: 'UpdateElement', id: el.id, kind });
+    if (res?.status === 'ok')
+      setHint(ar ? 'تم تحرير المقطع ✓' : 'Profile edited ✓');
+  };
+
   // SA-048: import an exchange file through the core (IFC/OBJ/glTF/
   // GLB/STL/DXF/ASCII FBX). Proprietary files return export guidance
   // from the core. Imported items are editable model elements.
@@ -1903,6 +2433,7 @@ export default function App(): JSX.Element {
   }, [state?.initialized, execute, createDefaults, dispatch, activeLevelId, baseLevelId, open3d]);
 
   const activateTool = useCallback((next: Tool) => {
+    setModifyPick(null); setPickFirst(null); setPickTargetId(null);
     setTool(next);
     setWallStart(null);
     setFloorPoints([]);
@@ -1957,13 +2488,14 @@ export default function App(): JSX.Element {
     }
     if (action.startsWith('modify:')) {
       const what = action.slice(7);
+      // SA-078: every Modify strip tool is reachable from the ribbon.
+      if (what === 'align') { runModifyToolRef.current('alignRef'); return; }
+      if (what in MODIFY_LABELS) {
+        runModifyToolRef.current(what as ModifyToolId);
+        return;
+      }
       if (!selectedIds.length && !selectedId) { setHint(s.needSelection); return; }
-      if (what === 'align') {
-        // Default vertical; horizontal via ModifyBar buttons.
-        alignSelected(true);
-      } else if (what === 'rotate' || what === 'array' || what === 'offset') {
-        setModifyPanel(what);
-      } else setDialog(what as DialogKind);
+      setDialog(what as DialogKind);
       return;
     }
     if (action.startsWith('discipline:')) {
@@ -2098,9 +2630,17 @@ export default function App(): JSX.Element {
       RP: 'ramp', RAMP: 'ramp', CE: 'ceiling', CEILING: 'ceiling',
       MB: 'meshBox', MESHBOX: 'meshBox', MP: 'meshPlane', MESHPLANE: 'meshPlane',
       MC: 'meshCylinder', MESHCYLINDER: 'meshCylinder',
-      MI: 'mirror', MIRROR: 'mirror', TR: 'trim', TRIM: 'trim', EXTEND: 'trim',
+      MI: 'mirror', MIRROR: 'mirror', TR: 'trim', TRIM: 'trim',
       PP: 'pushPull', PUSHPULL: 'pushPull', EXTRUDE: 'pushPull',
     };
+    // SA-078 AutoCAD aliases (M/CO/RO/MI/AR/O/TR/EX/E/SC/S/LEN/BR/J/
+    // CHA/F/X/AL/MA/MEA/PIN/CS/PAINT/EP). AR = Array (AutoCAD);
+    // AR view is ARVIEW. DI stays Dimension, so Measure is MEA/DIST.
+    if (MODIFY_ALIASES[cmd] && !toolCommands[cmd]) {
+      if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
+      runModifyToolRef.current(MODIFY_ALIASES[cmd]);
+      return;
+    }
     if (toolCommands[cmd]) {
       if (!Boolean(state?.initialized)) { setHint(s.needProject); return; }
       activateTool(toolCommands[cmd]);
@@ -2128,7 +2668,7 @@ export default function App(): JSX.Element {
       case 'AI': setAiMode('ask'); break;
       case 'VOICE': setVoiceOpen(true); break;
       case 'IMG2BIM': case 'IMAGE': setAiMode('image'); break;
-      case 'AR': dispatchAction('ar:open'); break;
+      case 'ARVIEW': dispatchAction('ar:open'); break;
       case 'CT': dispatchAction('discipline:cable_tray'); break;
       case 'DU': dispatchAction('discipline:duct_rectangular'); break;
       case 'PI': dispatchAction('discipline:pipe'); break;
@@ -2146,11 +2686,8 @@ export default function App(): JSX.Element {
       case 'ANIM': case 'ANIMATION': dispatchAction('anim:showcase'); break;
       case 'TOUR': case 'CLIENTTOUR': dispatchAction('tour:export'); break;
       case 'SHEET': case 'SHEETS': dispatchAction('sheets:plan'); break;
-      case 'RO': case 'ROTATE': dispatchAction('modify:rotate'); break;
-      case 'AR': case 'ARRAY': dispatchAction('modify:array'); break;
-      case 'OFF': case 'OFFSET': dispatchAction('modify:offset'); break;
-      case 'AL': case 'ALIGN': dispatchAction('modify:align'); break;
-      case 'CF': case 'COPYFLOOR': if (Boolean(state?.initialized)) setDialog('copyFloor'); else setHint(s.needProject); break;
+      case 'OFF': dispatchAction('modify:offset'); break;
+      case 'COPYFLOOR': if (Boolean(state?.initialized)) setDialog('copyFloor'); else setHint(s.needProject); break;
       case 'HELP': case '?': setHint(t.commandHelp); break;
       case 'ESC': setWallStart(null); setFloorPoints([]); setDimPicks([]); setGridStart(null); setSepStart(null); break;
       default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
@@ -2195,6 +2732,12 @@ export default function App(): JSX.Element {
     setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
   }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull]);
   const cancelStep = useCallback(() => {
+    if (modifyPick) {
+      setModifyPick(null); setPickFirst(null); setPickTargetId(null);
+      setMeasurePts([]);
+      setHint(lang === 'ar' ? 'أُلغيت أداة التعديل' : 'Modify tool cancelled');
+      return;
+    }
     if (pushPull) {
       setPushPull(null);
       setHint(lang === 'ar' ? 'أُلغي الدفع/السحب — لم يتغير النموذج'
@@ -2216,7 +2759,7 @@ export default function App(): JSX.Element {
     setSelectionBox(null); setDrag(null); setSelectedTagId(null);
     setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
     activateTool('select');
-  }, [floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
+  }, [modifyPick, floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
     mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull]);
 
   useEffect(() => {
@@ -2303,6 +2846,9 @@ export default function App(): JSX.Element {
         seq.at = now;
         if (seq.buf === 'de') { deleteSelected(); seq.buf = ''; }
         else if (SHORTCUT_TOOLS[seq.buf]) { activateTool(SHORTCUT_TOOLS[seq.buf]); seq.buf = ''; }
+        else if (SHORTCUT_MODIFY[seq.buf]) {
+          runModifyToolRef.current(SHORTCUT_MODIFY[seq.buf]); seq.buf = '';
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -2653,6 +3199,8 @@ export default function App(): JSX.Element {
         return;
       }
     }
+    // SA-078 armed Modify pick consumes the click first.
+    if (modifyPick && handleModifyPick(raw, e.shiftKey)) return;
     if (tool === 'mirror') {
       const p = snap(raw, e.shiftKey);
       if (!mirrorAxis) { setMirrorAxis(p); return; }
@@ -3144,6 +3692,9 @@ export default function App(): JSX.Element {
       return;
     }
     if (e.button !== 0 || !state?.initialized) return;
+    // SA-078: an armed Modify pick owns the click — mousedown must
+    // not steal the selection/drag before onPlanClick completes it.
+    if (modifyPick) return;
     // SA-073 Push/Pull in plan: press on a mesh/mass face starts the
     // drag; a click without drag arms it (move + click commits, or
     // type a distance + Enter). Pressing again while armed commits.
@@ -3179,6 +3730,9 @@ export default function App(): JSX.Element {
       setSelectionBox({ startPx: px, startPy: py, px, py, additive: e.shiftKey });
       return;
     }
+    // Shift-click toggles multi-selection in onPlanClick; mousedown
+    // drag/selection must not replace the set first (Align needs it).
+    if (e.shiftKey) return;
     const { px, py } = eventPoint(e);
     const raw = toPlan(px, py);
     setHint(null);
@@ -3624,37 +4178,64 @@ export default function App(): JSX.Element {
     }
   };
 
+  // SA-078 complete Modify strip: grouped Revit + AutoCAD tools.
+  // Horizontal (phone/top/bottom/float-wide): one scrollable row with
+  // group captions + dividers, 40px touch targets, labels from
+  // 1100px up. Vertical dock: grouped column with captions.
+  const modifyActive = (id: ModifyToolId): boolean =>
+    modifyPick === id
+    || (id === 'add' && tool === 'wall')
+    || (id === 'select' && tool === 'select' && !modifyPick)
+    || (id === 'move' && tool === 'move')
+    || (id === 'copy' && tool === 'copy')
+    || (id === 'mirror' && tool === 'mirror')
+    || (id === 'trim' && tool === 'trim')
+    || (id === 'copyFloor' && dialog === 'copyFloor')
+    || modifyPanel === id;
+  const modifyIcon = (id: ModifyToolId): string =>
+    id === 'alignV' || id === 'alignH' || id === 'alignRef' ? 'align' : id;
   const modifyContent = (
     <div role="toolbar" aria-label={s.modifyBar}
       className={modifyHorizontal
-        ? 'flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-0.5'
+        ? 'flex min-w-0 flex-1 items-stretch gap-0.5 overflow-x-auto px-1 py-0.5'
         : 'flex min-h-0 flex-1 flex-col items-stretch gap-1 overflow-y-auto px-1 py-1'}>
-      {([
-        ['add', s.tools.add, () => activateTool('wall'), tool === 'wall'],
-        ['select', s.tools.select, () => activateTool('select'), tool === 'select'],
-        ['move', s.tools.move, () => { activateTool('move'); setModifyPanel('move'); }, tool === 'move'],
-        ['copy', s.tools.copy, () => { activateTool('copy'); setModifyPanel('copy'); }, tool === 'copy'],
-        ['copyFloor', s.tools.copyFloor, () => dispatchAction('create:copyFloor'), dialog === 'copyFloor'],
-        ['rotate', s.tools.rotate, () => setModifyPanel('rotate'), modifyPanel === 'rotate'],
-        ['mirror', s.tools.mirror, () => { activateTool('mirror'); setModifyPanel('mirror'); }, tool === 'mirror'],
-        ['array', s.tools.array, () => setModifyPanel('array'), modifyPanel === 'array'],
-        ['trim', s.tools.trim, () => activateTool('trim'), tool === 'trim'],
-        ['align', s.alignVertical, () => alignSelected(true), false],
-        ['align', s.alignHorizontal, () => alignSelected(false), false],
-        ['offset', s.tools.offset, () => setModifyPanel('offset'), modifyPanel === 'offset'],
-        ['delete', s.tools.delete, () => deleteSelected(), false],
-      ] as [string, string, () => void, boolean][]).map(([icon, label, onClick, active], i) => (
-        <button key={`${icon}-${i}`} type="button" disabled={!hasProject}
-          title={label} aria-label={label} aria-pressed={active}
-          onClick={onClick}
-          className={`flex shrink-0 items-center gap-1.5 rounded px-2 py-1 text-[13px] ${
-            active ? 'bg-sky-600 font-medium text-white'
-              : 'text-slate-700 hover:bg-slate-200'} disabled:cursor-not-allowed disabled:opacity-40`}>
-          <Icon name={icon} size={17} />
-          <span className={modifyHorizontal ? 'max-[1100px]:hidden' : ''}>{label}</span>
-        </button>
+      {MODIFY_GROUPS.map((group, gi) => (
+        <div key={group.id} role="group"
+          aria-label={lang === 'ar' ? group.ar : group.en}
+          className={modifyHorizontal
+            ? `flex shrink-0 items-stretch gap-0.5 ${gi > 0 ? 'ms-1 border-s border-slate-300 ps-1' : ''}`
+            : 'flex flex-col gap-0.5'}>
+          <span aria-hidden="true"
+            className={modifyHorizontal
+              ? 'hidden items-center px-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400 min-[1400px]:flex'
+              : 'px-1 pt-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400'}>
+            {lang === 'ar' ? group.ar : group.en}
+          </span>
+          {group.tools.map((id) => {
+            const label = modifyLabel(id, lang);
+            const reason = hasProject
+              ? modifyDisabledReason(id, selectedElements(), lang) : null;
+            const active = modifyActive(id);
+            const pinned = id === 'pin' && selectedIds.length > 0
+              && selectedIds.every((selId) => controls.assignments[selId]?.locked);
+            return (
+              <button key={id} type="button"
+                disabled={!hasProject || Boolean(reason)}
+                title={reason ?? `${label} (${MODIFY_LABELS[id].alias}) — ${modifyHint(id, lang)}`}
+                aria-label={label} aria-pressed={active || pinned}
+                onClick={() => runModifyTool(id)}
+                className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] ${
+                  modifyHorizontal ? 'min-h-[40px] min-w-[40px] justify-center' : 'min-h-[36px]'
+                } ${active || pinned ? 'bg-sky-600 font-medium text-white'
+                  : 'text-slate-700 hover:bg-slate-200'} disabled:cursor-not-allowed disabled:opacity-40`}>
+                <Icon name={modifyIcon(id)} size={18} />
+                <span className={modifyHorizontal ? 'max-[1100px]:hidden' : ''}>{label}</span>
+              </button>
+            );
+          })}
+        </div>
       ))}
-      <span className={`${modifyHorizontal ? 'ms-auto' : 'mt-auto text-center'} shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700`} dir="ltr">
+      <span className={`${modifyHorizontal ? 'ms-auto self-center' : 'mt-auto text-center'} shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700`} dir="ltr">
         {s.selectedCount.replace('{n}', String(selectedIds.length))}
       </span>
     </div>
@@ -4144,6 +4725,35 @@ export default function App(): JSX.Element {
               {s.apply}</button>
           </>)}
           {modifyPanel === 'array' && (<>
+            <label className="flex items-center gap-1.5">{lang === 'ar' ? 'النوع' : 'Kind'}
+              <select value={modifyOpts.arrayKind}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  arrayKind: e.target.value as typeof o.arrayKind }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="rectangular">{lang === 'ar' ? 'مستطيلة' : 'Rectangular'}</option>
+                <option value="polar">{lang === 'ar' ? 'قطبية' : 'Polar'}</option>
+                <option value="path">{lang === 'ar' ? 'على مسار' : 'Path'}</option>
+              </select></label>
+            {modifyOpts.arrayKind === 'polar' && (<>
+              <label className="flex items-center gap-1.5">{lang === 'ar' ? 'النسخ' : 'Copies'}
+                <input type="number" min={1} max={360} value={modifyOpts.polarCount}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, polarCount: Number(e.target.value) }))}
+                  className="w-16 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+              <label className="flex items-center gap-1.5">{lang === 'ar' ? 'الزاوية الكلية (°)' : 'Total angle (°)'}
+                <input type="number" step={15} value={modifyOpts.polarAngle}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, polarAngle: Number(e.target.value) }))}
+                  className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+              <span className="text-slate-500">{lang === 'ar' ? 'حول مركز التحديد' : 'about the selection centre'}</span>
+            </>)}
+            {modifyOpts.arrayKind === 'path' && (<>
+              <label className="flex items-center gap-1.5">{lang === 'ar' ? 'النسخ' : 'Copies'}
+                <input type="number" min={1} max={360} value={modifyOpts.pathCount}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, pathCount: Number(e.target.value) }))}
+                  className="w-16 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+              <span className="text-slate-500">{lang === 'ar'
+                ? 'تطبيق ثم انقر بداية المسار ونهايته' : 'Apply, then click path start and end'}</span>
+            </>)}
+            {modifyOpts.arrayKind === 'rectangular' && (<>
             {([['rows', 'arrayRows'], ['columns', 'arrayCols']] as const).map(([label, key]) => (
               <label key={key} className="flex items-center gap-1.5">{s[label]}
                 <input type="number" min={1} max={50} value={modifyOpts[key]}
@@ -4168,7 +4778,8 @@ export default function App(): JSX.Element {
                   onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
                   className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
             ))}
-            <button type="button" onClick={applyArrayOptions}
+            </>)}
+            <button type="button" onClick={applyArrayKind}
               className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
               {s.apply}</button>
           </>)}
@@ -4233,8 +4844,18 @@ export default function App(): JSX.Element {
                 <option value="right">{s.modifyOptions.sideRight}</option>
               </select></label>
             <button type="button"
-              onClick={() => offsetSelected(
-                modifyOpts.offsetDistance * (modifyOpts.offsetSide === 'left' ? 1 : -1))}
+              onClick={() => {
+                const el = selectedElements()[0];
+                const distance = modifyOpts.offsetDistance
+                  * (modifyOpts.offsetSide === 'left' ? 1 : -1);
+                if (el && isProfile(el)) {
+                  if (!guardPinned([el.id]))
+                    execute({ type: 'OffsetProfile', source_id: el.id,
+                      new_id: crypto.randomUUID(),
+                      distance: modifyOpts.offsetDistance
+                        * (modifyOpts.offsetSide === 'left' ? 1 : -1) });
+                } else offsetSelected(distance);
+              }}
               className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
               {s.apply}</button>
           </>)}
@@ -4252,6 +4873,118 @@ export default function App(): JSX.Element {
                 onChange={(e) => setModifyOpts((o) => ({ ...o, moveZ: Number(e.target.value) }))}
                 className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
             <button type="button" onClick={applyMoveOptions}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'scale' && (<>
+            <label className="flex items-center gap-1.5">{lang === 'ar' ? 'المعامل' : 'Factor'}
+              <input type="number" step={0.1} min={0.01} value={modifyOpts.scaleFactor}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, scaleFactor: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            {[0.5, 2].map((f) => (
+              <button key={f} type="button"
+                onClick={() => setModifyOpts((o) => ({ ...o, scaleFactor: f }))}
+                className="rounded-full border border-slate-300 px-2.5 py-1 hover:bg-slate-100">×{f}</button>
+            ))}
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={modifyOpts.scaleZ}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, scaleZ: e.target.checked }))} />
+              {lang === 'ar' ? 'تحجيم ارتفاع الشبكة (Z)' : 'Scale mesh height (Z)'}</label>
+            <span className="text-slate-500">{modifyHint('scale', lang)}</span>
+            <button type="button" onClick={applyScale}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'stretch' && (<>
+            <span className="text-slate-600">{modifyHint('stretch', lang)}</span>
+            {([[lang === 'ar' ? 'إزاحة X (م)' : 'ΔX (m)', 'stretchDx'],
+               [lang === 'ar' ? 'إزاحة Y (م)' : 'ΔY (m)', 'stretchDy']] as const).map(([label, key]) => (
+              <label key={key} className="flex items-center gap-1.5">{label}
+                <input type="number" step={0.1} value={modifyOpts[key]}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                  className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            ))}
+            <span className="text-slate-500">{lang === 'ar'
+              ? 'انقر ركني النافذة ثم نقطة الوصول، أو طبّق Δ بعد الركنين'
+              : 'click the two window corners, then the move-to point — or Apply Δ after the corners'}</span>
+            <button type="button"
+              onClick={() => {
+                const ids = selectionIdsNow();
+                if (!pickFirst || !measurePts[0]) {
+                  setHint(lang === 'ar' ? 'انقر ركني النافذة أولًا'
+                    : 'Click the two window corners first');
+                  return;
+                }
+                if (guardPinned(ids)) return;
+                const res = execute({ type: 'StretchElements', ids,
+                  min: pickFirst, max: measurePts[0],
+                  delta: { x: modifyOpts.stretchDx, y: modifyOpts.stretchDy } });
+                if (res?.status === 'ok') {
+                  setHint(lang === 'ar' ? 'تم المطّ ✓' : 'Stretched ✓');
+                  disarmPick();
+                }
+              }}
+              className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
+              {s.apply}</button>
+          </>)}
+          {modifyPanel === 'lengthen' && (<>
+            <label className="flex items-center gap-1.5">Δ (m)
+              <input type="number" step={0.1} value={modifyOpts.lengthenDelta}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, lengthenDelta: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <span className="text-slate-600">{modifyHint('lengthen', lang)}</span>
+          </>)}
+          {(modifyPanel === 'chamfer' || modifyPanel === 'fillet') && (<>
+            <label className="flex items-center gap-1.5">
+              {modifyPanel === 'fillet'
+                ? (lang === 'ar' ? 'نصف القطر (م)' : 'Radius (m)')
+                : (lang === 'ar' ? 'المسافة (م)' : 'Distance (m)')}
+              <input type="number" step={0.1} min={0.01} value={modifyOpts.cornerSize}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, cornerSize: Number(e.target.value) }))}
+                className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            <span className="text-slate-600">{modifyHint(modifyPanel, lang)}</span>
+          </>)}
+          {(modifyPanel === 'split' || modifyPanel === 'join' || modifyPanel === 'explode') && (
+            <span className="text-slate-600">{modifyHint(modifyPanel, lang)}</span>
+          )}
+          {modifyPanel === 'alignRef' && (<>
+            <label className="flex items-center gap-1.5">{lang === 'ar' ? 'المحور' : 'Axis'}
+              <select value={modifyOpts.alignAxis}
+                onChange={(e) => setModifyOpts((o) => ({ ...o,
+                  alignAxis: e.target.value as typeof o.alignAxis }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="x">{lang === 'ar' ? 'رأسي (X واحد)' : 'Vertical (same X)'}</option>
+                <option value="y">{lang === 'ar' ? 'أفقي (Y واحد)' : 'Horizontal (same Y)'}</option>
+              </select></label>
+            <span className="text-slate-600">{modifyHint('alignRef', lang)}</span>
+          </>)}
+          {modifyPanel === 'paint' && (<>
+            <label className="flex items-center gap-1.5">{lang === 'ar' ? 'الخامة' : 'Material'}
+              <select value={modifyOpts.paintMaterialId}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, paintMaterialId: e.target.value }))}
+                className="rounded border border-slate-300 px-1.5 py-1">
+                <option value="">{lang === 'ar' ? '— اختر —' : '— pick —'}</option>
+                {(state?.materials ?? []).map((m) => (
+                  <option key={m.id} value={m.id}>{m.name}</option>
+                ))}
+              </select></label>
+            <button type="button" onClick={() => setMaterialsOpen(true)}
+              className="rounded-full border border-slate-300 px-2.5 py-1 hover:bg-slate-100">
+              {lang === 'ar' ? 'مكتبة الخامات' : 'Materials library'}</button>
+            <span className="text-slate-600">{modifyHint('paint', lang)}</span>
+          </>)}
+          {modifyPanel === 'measure' && (
+            <span className="text-slate-600">{modifyHint('measure', lang)}</span>
+          )}
+          {modifyPanel === 'editProfile' && (<>
+            <span className="text-slate-600">{modifyHint('editProfile', lang)}</span>
+            {([['X (m)', 'profileX'], ['Y (m)', 'profileY']] as const).map(([label, key]) => (
+              <label key={key} className="flex items-center gap-1.5">{label}
+                <input type="number" step={0.1} value={modifyOpts[key]}
+                  onChange={(e) => setModifyOpts((o) => ({ ...o, [key]: Number(e.target.value) }))}
+                  className="w-20 rounded border border-slate-300 px-1.5 py-1" dir="ltr" /></label>
+            ))}
+            <button type="button" onClick={applyEditProfile}
               className="rounded-full bg-sky-600 px-3.5 py-1 font-semibold text-white hover:bg-sky-500">
               {s.apply}</button>
           </>)}
