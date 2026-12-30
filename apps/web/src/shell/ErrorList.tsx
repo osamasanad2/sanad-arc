@@ -25,6 +25,19 @@ export function ErrorList({ ar, onLocate }: {
     } catch { return 160; }
   });
   const dragRef = useRef<{ y: number; h: number } | null>(null);
+  // Badge flashes briefly when a new entry arrives (owner: warnings
+  // go to the bottom list only, never centre-screen).
+  const [flash, setFlash] = useState(false);
+  const prevCount = useRef(entries.length);
+  useEffect(() => {
+    if (entries.length > prevCount.current) {
+      setFlash(true);
+      const t = setTimeout(() => setFlash(false), 1600);
+      prevCount.current = entries.length;
+      return () => clearTimeout(t);
+    }
+    prevCount.current = entries.length;
+  }, [entries.length]);
   useEffect(() => {
     try { window.localStorage.setItem(KEY, JSON.stringify({ open, height })); } catch { /* ignore */ }
   }, [open, height]);
@@ -47,7 +60,7 @@ export function ErrorList({ ar, onLocate }: {
 
   return (
     <section data-testid="error-list" aria-label={ar ? 'قائمة الأخطاء' : 'Error list'}
-      className="shrink-0 border-t-2 border-slate-600 bg-slate-900 text-xs text-slate-200">
+      className={`shrink-0 border-t-2 text-xs text-slate-200 transition-colors duration-500 ${flash ? 'border-amber-400 bg-amber-950' : 'border-slate-600 bg-slate-900'}`}>
       {open && (
         <div role="separator" aria-orientation="horizontal"
           title={ar ? 'اسحب لتغيير الارتفاع' : 'Drag to resize'}

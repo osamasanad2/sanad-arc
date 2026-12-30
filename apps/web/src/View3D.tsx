@@ -110,6 +110,7 @@ export type View3DState = {
       size: [number, number, number]; role: string; rotation?: number[];
       color?: string; profile?: [number, number][] }[] }[];
   meshes?: { element_id: string; edges: [number, number][]; face_curvature?: number[] }[];
+  wall_footprints?: { element_id: string; polygon: Point[] }[];
   disciplines?: { element_id: string; discipline: string; item: string;
     footprint: Point[]; terrain_triangles: [number, number, number][] }[];
 };
@@ -354,6 +355,16 @@ export default function View3D({
   // SA-052 WebXR AR: immersive-ar where device/browser support it,
   // honest fallback message otherwise (never a fake AR button).
   const [arSupported, setArSupported] = useState<boolean | null>(null);
+  // SA-086: navigation panel show/hide, remembered per browser.
+  const [navHidden, setNavHidden] = useState(() => {
+    try { return window.localStorage.getItem('sanad-arc-nav-panel') === 'hidden'; }
+    catch { return false; }
+  });
+  const toggleNav = () => setNavHidden((h) => {
+    try { window.localStorage.setItem('sanad-arc-nav-panel', h ? 'shown' : 'hidden'); }
+    catch { /* ignore */ }
+    return !h;
+  });
   const [arMessage, setArMessage] = useState<string | null>(null);
   const [arScale, setArScale] = useState(0.1);
   const arScaleRef = useRef(0.1);
@@ -1871,7 +1882,19 @@ export default function View3D({
       )}
       {camMode !== 'orbit' && joyPad('joyMove', 'MOVE', 'left-4')}
       {camMode !== 'orbit' && joyPad('joyLook', 'LOOK', 'right-4')}
-      <div className="group absolute left-3 top-14 z-10 flex max-h-[calc(100%-5rem)] w-[104px] origin-top-left scale-[0.88] flex-col items-stretch gap-1.5 overflow-y-auto rounded-2xl border border-cyan-300/30 bg-[#061423]/85 px-2 py-2 text-[11px] text-cyan-50 opacity-85 shadow-xl backdrop-blur transition-all duration-300 hover:scale-100 hover:opacity-100 focus-within:scale-100 focus-within:opacity-100">
+      <button type="button" data-testid="nav-panel-toggle" aria-expanded={!navHidden}
+        onClick={toggleNav}
+        title={lang === 'ar'
+          ? (navHidden ? 'إظهار لوحة التنقل' : 'إخفاء لوحة التنقل')
+          : (navHidden ? 'Show navigation panel' : 'Hide navigation panel')}
+        aria-label={lang === 'ar'
+          ? (navHidden ? 'إظهار لوحة التنقل' : 'إخفاء لوحة التنقل')
+          : (navHidden ? 'Show navigation panel' : 'Hide navigation panel')}
+        className="absolute left-3 top-14 z-20 flex min-h-10 min-w-10 items-center justify-center rounded-full border border-cyan-300/40 bg-[#061423]/90 text-base text-cyan-50 shadow-xl backdrop-blur hover:bg-[#12324a]">
+        {navHidden ? '🧭' : '‹'}
+      </button>
+      {!navHidden && (
+      <div className="group absolute left-14 top-14 z-10 flex max-h-[calc(100%-5rem)] w-[104px] origin-top-left scale-[0.88] flex-col items-stretch gap-1.5 overflow-y-auto rounded-2xl border border-cyan-300/30 bg-[#061423]/85 px-2 py-2 text-[11px] text-cyan-50 opacity-85 shadow-xl backdrop-blur transition-all duration-300 hover:scale-100 hover:opacity-100 focus-within:scale-100 focus-within:opacity-100">
         {(['orbit', 'walk', 'fly'] as CameraMode[]).map((m) => (
           <button key={m} type="button" aria-pressed={camMode === m}
             className={`rounded-full px-3 py-1 font-semibold capitalize ${camMode === m ? 'bg-cyan-500 text-white' : 'bg-white/10 hover:bg-white/20'}`}
@@ -1918,6 +1941,7 @@ export default function View3D({
           onClick={() => { camRef.current.playT = 0; camRef.current.playing = true; setPlaying(true); }}>
           {playing ? 'Playing…' : `Play path (${pathCount})`}</button>
       </div>
+      )}
     </div>
   );
 }
@@ -2086,6 +2110,16 @@ function buildModel(
         : /sandwich/i.test(matName) ? 'sandwich' : 'wall';
       const { baseY, height } = spanHeight(k.base_level, k.top_level, k.unconnected_height);
       const length = Math.hypot(k.end.x - k.start.x, k.end.y - k.start.y);
+      // SA-085: core join footprint (mitered L / butt T) drives 3D so
+      // corners meet cleanly — no notch, gap or overlapping seam.
+      const footprint = (state.wall_footprints ?? [])
+        .find((f) => f.element_id === el.id)?.polygon;
+      const ux = length > 0 ? (k.end.x - k.start.x) / length : 1;
+      const uy = length > 0 ? (k.end.y - k.start.y) / length : 0;
+      const alongs = (footprint ?? []).map((pt) =>
+        (pt.x - k.start.x) * ux + (pt.y - k.start.y) * uy);
+      const alongMin = alongs.length ? Math.min(0, ...alongs) : 0;
+      const alongMax = alongs.length ? Math.max(length, ...alongs) : length;
       const group = new THREE.Group();
       group.position.set(k.start.x, baseY, -k.start.y);
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
@@ -2118,12 +2152,39 @@ function buildModel(
       // real holes cut through its thickness (shape outlines as holes;
       // arch/circle faceted), not a decal on a solid box.
       const hasCustom = openings.some((o) => o.kind === 'wall_opening');
+      if (!openings.length && footprint && footprint.length >= 3 && height > 0) {
+        const shape = new THREE.Shape();
+        footprint.forEach((pt, i) => {
+          if (i === 0) shape.moveTo(pt.x, pt.y); else shape.lineTo(pt.x, pt.y);
+        });
+        shape.closePath();
+        const geo = new THREE.ExtrudeGeometry(shape, {
+          depth: height, bevelEnabled: false,
+        });
+        geo.rotateX(-Math.PI / 2); // shape Y -> world -Z, depth -> +Y
+        const mesh = new THREE.Mesh(geo,
+          appearanceMaterial(el.id, length, height, selected)
+            ?? material(wallKind, selected));
+        mesh.position.y = baseY;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        if (selected) {
+          const edges = new THREE.LineSegments(
+            new THREE.EdgesGeometry(geo),
+            new THREE.LineBasicMaterial({ color: 0xd97706 }));
+          edges.raycast = () => undefined;
+          mesh.add(edges);
+        }
+        model.add(mesh);
+        continue;
+      }
       if (hasCustom) {
         const wallShape = new THREE.Shape();
-        wallShape.moveTo(0, 0);
-        wallShape.lineTo(length, 0);
-        wallShape.lineTo(length, height);
-        wallShape.lineTo(0, height);
+        wallShape.moveTo(alongMin, 0);
+        wallShape.lineTo(alongMax, 0);
+        wallShape.lineTo(alongMax, height);
+        wallShape.lineTo(alongMin, height);
         wallShape.closePath();
         for (const o of openings) {
           const hole = new THREE.Path();
@@ -2151,7 +2212,7 @@ function buildModel(
         group.add(mesh);
       }
 
-      let cursor = 0;
+      let cursor = alongMin;
       for (const opening of openings) {
         const cx = opening.offset + opening.width / 2;
         if (!hasCustom) {
@@ -2259,7 +2320,7 @@ function buildModel(
         cursor = opening.offset + opening.width;
       }
       if (!hasCustom) {
-        const tail = length - cursor;
+        const tail = alongMax - cursor;
         box(group, el.id, wallKind, selected, tail, height, thickness,
           cursor + tail / 2, height / 2, 0);
       }
