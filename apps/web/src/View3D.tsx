@@ -106,7 +106,7 @@ export type View3DState = {
     parts: { shape: string; center: [number, number, number];
       size: [number, number, number]; role: string; rotation?: number[];
       color?: string; profile?: [number, number][] }[] }[];
-  meshes?: { element_id: string; edges: [number, number][] }[];
+  meshes?: { element_id: string; edges: [number, number][]; face_curvature?: number[] }[];
   disciplines?: { element_id: string; discipline: string; item: string;
     footprint: Point[]; terrain_triangles: [number, number, number][] }[];
 };
@@ -236,6 +236,7 @@ export default function View3D({
   projection = 'perspective',
   cameraModeRequest,
   meshMode = 'object',
+  curvatureShading = false,
   meshSelection = null,
   onMeshSelect,
   onMeshDrag,
@@ -281,6 +282,8 @@ export default function View3D({
   cameraModeRequest?: { mode: CameraMode; nonce: number } | null;
   /** SA-033 mesh sub-object editing. */
   meshMode?: 'object' | 'vertex' | 'edge' | 'face';
+  /** SA-072 curvature shading for freeform mass faces. */
+  curvatureShading?: boolean;
   meshSelection?: { elementId: string; mode: 'vertex' | 'edge' | 'face';
     indices: number[] } | null;
   onMeshSelect?: (sel: { elementId: string; mode: 'vertex' | 'edge' | 'face';
@@ -1308,7 +1311,7 @@ export default function View3D({
         (disposable.material as THREE.Material | undefined)?.dispose();
       });
     }
-    buildModel(model, state, selectedId, meshMode, meshSelection, selectedIds);
+    buildModel(model, state, selectedId, meshMode, meshSelection, selectedIds, curvatureShading);
     // SA-041: tag each top-level node with its element base elevation
     // so construction phasing can reveal level by level.
     const elevOf = (id: string | undefined): number => {
@@ -1378,7 +1381,7 @@ export default function View3D({
       }
     }
     if (state.elements.length === 0) framedForRef.current = null;
-    }, [state, selectedId, selectedIds, meshMode, meshSelection, texturesReady]);
+    }, [state, selectedId, selectedIds, meshMode, meshSelection, texturesReady, curvatureShading]);
 
   // SA-042 dimension readout for the primary selection (drag updates
   // override it live; core state change restores the measured size).
@@ -1906,7 +1909,7 @@ function buildModel(
   meshSelection: { elementId: string; mode: 'vertex' | 'edge' | 'face';
     indices: number[] } | null = null,
   selectedIds: string[] = [],
-): void {
+  curvatureShading = false): void {
   const selectedSet = new Set(selectedIds.length ? selectedIds
     : (selectedId ? [selectedId] : []));
   const typeById = (id: string) => state.types.find((t) => t.id === id);
@@ -2402,10 +2405,17 @@ function buildModel(
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(tris, 3));
         geometry.computeVertexNormals();
         const hot = selected && meshMode === 'face' && sel.includes(fi);
+        // SA-072 curvature shading: blue flat -> green -> red sharp,
+        // from core face_curvature (mean dihedral deviation, rad).
+        const curv = curvatureShading
+          ? ((state.meshes ?? []).find((m) => m.element_id === el.id)?.face_curvature?.[fi] ?? 0)
+          : null;
+        const curvColor = curv === null ? null
+          : new THREE.Color().setHSL(Math.max(0, 0.66 - Math.min(curv, 1.2) * 0.55), 0.85, 0.5).getHex();
         const mat = new THREE.MeshStandardMaterial({
-          color: hot ? 0xf59e0b : selected ? 0x38bdf8 : MATERIAL_SPECS.mesh.color,
+          color: hot ? 0xf59e0b : curvColor ?? (selected ? 0x38bdf8 : MATERIAL_SPECS.mesh.color),
           roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide, flatShading: true,
-          transparent: true, opacity: hot ? 0.95 : 0.88,
+          transparent: true, opacity: hot ? 0.95 : curvColor !== null ? 0.95 : 0.88,
         });
         const faceMesh = new THREE.Mesh(geometry, mat);
         faceMesh.castShadow = true;

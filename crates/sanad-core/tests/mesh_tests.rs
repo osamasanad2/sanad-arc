@@ -576,3 +576,45 @@ fn door_window_material_slot_sa042() {
         serde_json::from_str(r#"{"family":"door","width":0.9,"height":2.1}"#).unwrap();
     assert_eq!(old.material_id(), None);
 }
+
+#[test]
+fn sa072_freeform_mass_primitives_and_ops() {
+    use sanad_core::mesh::{apply_operation, build_primitive, mesh_computed};
+    // MassBox 2 segments: cage vertices on 3x3x3 grid minus interior = 26, faces 6*4=24
+    let (verts, faces) = build_primitive(&MeshPrimitive::MassBox {
+        origin: v(0.0, 0.0, 0.0), size: [12.0, 8.0, 9.0], segments: 2 }).unwrap();
+    assert_eq!(verts.len(), 26); assert_eq!(faces.len(), 24);
+    let c = mesh_computed(ElementId::new(uuid(999)), &verts, &faces);
+    assert!(c.is_closed); assert!((c.volume_m3 - 864.0).abs() < 1e-6);
+    assert_eq!(c.face_curvature.len(), 24);
+    // Sphere closed, volume near 4/3 pi r^3 (faceted, within 5%)
+    let (sv, sf) = build_primitive(&MeshPrimitive::Sphere {
+        origin: v(0.0, 0.0, 5.0), radius: 5.0, segments: 32, rings: 24 }).unwrap();
+    let sc = mesh_computed(ElementId::new(uuid(998)), &sv, &sf);
+    assert!(sc.is_closed);
+    assert!((sc.volume_m3 - 523.6).abs() / 523.6 < 0.05, "{}", sc.volume_m3);
+    assert!(sc.face_curvature.iter().all(|k| *k > 0.0));
+    // Loft + sweep closed
+    for prim in [
+        MeshPrimitive::Loft { origin: v(0.0,0.0,0.0), width: 12.0, depth: 8.0, height: 15.0,
+            twist_rad: 0.6, top_scale: 0.6, segments: 24, rings: 6 },
+        MeshPrimitive::Sweep { origin: v(0.0,0.0,0.0), length: 20.0, radius: 2.0, rise: 4.0,
+            segments: 16, rings: 12 },
+    ] {
+        let (vv, ff) = build_primitive(&prim).unwrap();
+        let cc = mesh_computed(ElementId::new(uuid(997)), &vv, &ff);
+        assert!(cc.is_closed, "{:?}", cc.warnings);
+        assert!(cc.volume_m3 > 0.0);
+    }
+    // Panelize quad faces 3x2: 24 faces -> 144
+    let (pv, pf) = apply_operation(&verts, &faces, &MeshOperation::Panelize { u: 3, v: 2 }).unwrap();
+    assert_eq!(pf.len(), 144); assert!(pv.len() > verts.len());
+    // Smooth subdivision grows and stays closed
+    let (mv, mf) = apply_operation(&verts, &faces, &MeshOperation::SubdivideSmooth { iterations: 1 }).unwrap();
+    assert!(mf.len() > faces.len());
+    assert!(mesh_computed(ElementId::new(uuid(996)), &mv, &mf).is_closed);
+    // Invalid rejected
+    assert!(build_primitive(&MeshPrimitive::Sphere { origin: v(0.0,0.0,0.0),
+        radius: -1.0, segments: 16, rings: 8 }).is_err());
+    assert!(apply_operation(&verts, &faces, &MeshOperation::Panelize { u: 0, v: 2 }).is_err());
+}

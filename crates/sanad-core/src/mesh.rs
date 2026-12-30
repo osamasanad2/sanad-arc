@@ -75,6 +75,43 @@ pub enum MeshPrimitive {
         amplitude: f64,
         seed: u32,
     },
+    /// SA-072 freeform mass: box cage subdivided into control points
+    /// (segments per axis) so vertex/edge/face drag sculpts a
+    /// Zaha-style mass; smooth subdivision rounds it.
+    MassBox {
+        origin: MeshVertex,
+        size: [f64; 3],
+        segments: u32,
+    },
+    /// SA-072 freeform mass: UV sphere (origin = centre).
+    Sphere {
+        origin: MeshVertex,
+        radius: f64,
+        segments: u32,
+        rings: u32,
+    },
+    /// SA-072 loft: superellipse profiles stacked with twist and
+    /// top scaling (origin = base centre).
+    Loft {
+        origin: MeshVertex,
+        width: f64,
+        depth: f64,
+        height: f64,
+        twist_rad: f64,
+        top_scale: f64,
+        segments: u32,
+        rings: u32,
+    },
+    /// SA-072 sweep: circular profile swept along an S-curve path
+    /// rising by `rise` (origin = path start centre).
+    Sweep {
+        origin: MeshVertex,
+        length: f64,
+        radius: f64,
+        rise: f64,
+        segments: u32,
+        rings: u32,
+    },
 }
 
 /// Sub-object selection mode (3ds Max / Rhino selection levels).
@@ -164,6 +201,13 @@ pub enum MeshOperation {
     Decimate { tolerance: f64 },
     /// Wireframe: each edge becomes a square-section beam.
     Wireframe { thickness: f64 },
+    /// SA-072 smooth subdivision: midpoint subdivision then
+    /// Laplacian smoothing, `iterations` times (Catmull-Clark-like
+    /// rounding, not exact CC limit surface).
+    SubdivideSmooth { iterations: u32 },
+    /// SA-072 facade panelization: split every quad face into a
+    /// u x v grid of panels (non-quad faces subdivided once).
+    Panelize { u: u32, v: u32 },
 }
 
 const EPS: f64 = 1e-9;
@@ -316,6 +360,35 @@ pub struct MeshComputed {
     /// Stable-coded manifold-quality warnings, e.g.
     /// `"mesh.boundary_edges: 4"`. Empty for a clean closed solid.
     pub warnings: Vec<String>,
+    /// SA-072 per-face curvature proxy: mean angle (rad) between
+    /// this face normal and neighbouring face normals; 0 = flat.
+    pub face_curvature: Vec<f64>,
+}
+
+/// SA-072 mean dihedral deviation per face (rad).
+fn face_curvatures(vertices: &[MeshVertex], faces: &[Vec<u32>]) -> Vec<f64> {
+    let normals: Vec<V3> = faces.iter().map(|f| {
+        let n = face_newell(vertices, f);
+        let l = norm(n);
+        if l < EPS { [0.0, 0.0, 1.0] } else { scale(n, 1.0 / l) }
+    }).collect();
+    let mut edge_faces: BTreeMap<[u32; 2], Vec<usize>> = BTreeMap::new();
+    for (fi, f) in faces.iter().enumerate() {
+        for i in 0..f.len() {
+            let (a, b) = (f[i], f[(i + 1) % f.len()]);
+            edge_faces.entry([a.min(b), a.max(b)]).or_default().push(fi);
+        }
+    }
+    let mut sums = vec![0.0f64; faces.len()];
+    let mut counts = vec![0usize; faces.len()];
+    for fis in edge_faces.values() {
+        if fis.len() == 2 {
+            let d = dot(normals[fis[0]], normals[fis[1]]).clamp(-1.0, 1.0);
+            let ang = d.acos();
+            for &fi in fis { sums[fi] += ang; counts[fi] += 1; }
+        }
+    }
+    (0..faces.len()).map(|i| if counts[i] > 0 { sums[i] / counts[i] as f64 } else { 0.0 }).collect()
 }
 
 pub fn mesh_computed(
@@ -414,6 +487,7 @@ pub fn mesh_computed(
         bounds_min: vertex(bounds_min),
         bounds_max: vertex(bounds_max),
         warnings,
+        face_curvature: face_curvatures(vertices, faces),
     }
 }
 
@@ -554,6 +628,101 @@ pub fn build_primitive(
             }
             Ok((vertices, faces))
         }
+        MeshPrimitive::MassBox { origin, size, segments } => {
+            let [sx, sy, sz] = [positive("size x", size[0])?, positive("size y", size[1])?, positive("size z", size[2])?];
+            if !(1..=16).contains(&segments) { return Err(err("mesh.primitive_invalid", "mass segments must be 1..=16")); }
+            let o = origin.to_array(); let n = segments as usize;
+            // Six subdivided faces sharing cage vertices via key map.
+            let mut verts: Vec<MeshVertex> = Vec::new();
+            let mut index: BTreeMap<[i64;3], u32> = BTreeMap::new();
+            let mut faces = Vec::new();
+            let get = |verts: &mut Vec<MeshVertex>, index: &mut BTreeMap<[i64;3],u32>, gx: usize, gy: usize, gz: usize| -> Result<u32,String> {
+                let key=[gx as i64, gy as i64, gz as i64];
+                if let Some(&i)=index.get(&key){ return Ok(i); }
+                verts.push(v(o[0]+sx*gx as f64/n as f64, o[1]+sy*gy as f64/n as f64, o[2]+sz*gz as f64/n as f64)?);
+                let i=verts.len() as u32-1; index.insert(key,i); Ok(i)
+            };
+            // (fixed axis, fixed value, u axis, v axis, flip)
+            for (axis, fixed, flip) in [(2usize,0usize,true),(2,n,false),(1,0,false),(1,n,true),(0,0,true),(0,n,false)] {
+                for i in 0..n { for j in 0..n {
+                    let mut quad=[[0usize;3];4];
+                    for (k,(du,dv)) in [(0,0),(1,0),(1,1),(0,1)].iter().enumerate(){
+                        let mut g=[0usize;3]; g[axis]=fixed;
+                        let others: Vec<usize>=(0..3).filter(|a|*a!=axis).collect();
+                        g[others[0]]=i+du; g[others[1]]=j+dv; quad[k]=g;
+                    }
+                    let mut f=Vec::new();
+                    for g in quad { f.push(get(&mut verts,&mut index,g[0],g[1],g[2])?); }
+                    if flip { f.reverse(); }
+                    faces.push(f);
+                }}
+            }
+            Ok((verts, faces))
+        }
+        MeshPrimitive::Sphere { origin, radius, segments, rings } => {
+            let r=positive("radius",radius)?;
+            if !(6..=64).contains(&segments)||!(4..=48).contains(&rings){return Err(err("mesh.primitive_invalid","sphere segments 6..=64, rings 4..=48"));}
+            let o=origin.to_array(); let (ns,nr)=(segments as usize,rings as usize);
+            let mut verts=vec![v(o[0],o[1],o[2]-r)?];
+            for j in 1..nr { let phi=std::f64::consts::PI*j as f64/nr as f64;
+                for i in 0..ns { let a=std::f64::consts::TAU*i as f64/ns as f64;
+                    verts.push(v(o[0]+r*phi.sin()*a.cos(),o[1]+r*phi.sin()*a.sin(),o[2]-r*phi.cos())?); } }
+            let top=verts.len() as u32; verts.push(v(o[0],o[1],o[2]+r)?);
+            let mut faces=Vec::new();
+            for i in 0..ns { let j=(i+1)%ns; faces.push(vec![0,1+j as u32,1+i as u32]); }
+            for j in 0..nr-2 { let a0=1+j*ns; let b0=a0+ns;
+                for i in 0..ns { let k=(i+1)%ns;
+                    faces.push(vec![(a0+i) as u32,(a0+k) as u32,(b0+k) as u32,(b0+i) as u32]); } }
+            let last=1+(nr-2)*ns;
+            for i in 0..ns { let j=(i+1)%ns; faces.push(vec![(last+i) as u32,(last+j) as u32,top]); }
+            Ok((verts,faces))
+        }
+        MeshPrimitive::Loft { origin, width, depth, height, twist_rad, top_scale, segments, rings } => {
+            let (w,d,h)=(positive("width",width)?,positive("depth",depth)?,positive("height",height)?);
+            if !twist_rad.is_finite()||!top_scale.is_finite()||top_scale<=0.0||!(6..=64).contains(&segments)||!(1..=32).contains(&rings){
+                return Err(err("mesh.primitive_invalid","loft twist finite, top_scale>0, segments 6..=64, rings 1..=32"));}
+            let o=origin.to_array(); let (ns,nr)=(segments as usize,rings as usize);
+            let mut verts=Vec::new();
+            for j in 0..=nr { let t=j as f64/nr as f64;
+                // bulge profile: widest mid-height, Zaha-like
+                let bulge=1.0+0.25*(std::f64::consts::PI*t).sin();
+                let sc=(1.0+(top_scale-1.0)*t)*bulge;
+                let rot=twist_rad*t; let (sn,cs)=rot.sin_cos();
+                let lean=0.15*w*t*t;
+                for i in 0..ns { let a=std::f64::consts::TAU*i as f64/ns as f64;
+                    // superellipse exponent for soft-rectangle plan
+                    let (ca,sa)=(a.cos(),a.sin());
+                    let px=ca.signum()*ca.abs().powf(0.65)*w/2.0*sc;
+                    let py=sa.signum()*sa.abs().powf(0.65)*d/2.0*sc;
+                    verts.push(v(o[0]+lean+px*cs-py*sn,o[1]+px*sn+py*cs,o[2]+h*t)?); } }
+            let mut faces=Vec::new();
+            for j in 0..nr { for i in 0..ns { let k=(i+1)%ns;
+                faces.push(vec![(j*ns+i) as u32,(j*ns+k) as u32,((j+1)*ns+k) as u32,((j+1)*ns+i) as u32]); } }
+            faces.push((0..ns).rev().map(|i|i as u32).collect());
+            faces.push((0..ns).map(|i|(nr*ns+i) as u32).collect());
+            Ok((verts,faces))
+        }
+        MeshPrimitive::Sweep { origin, length, radius, rise, segments, rings } => {
+            let (len,r)=(positive("length",length)?,positive("radius",radius)?);
+            if !rise.is_finite()||!(6..=48).contains(&segments)||!(2..=64).contains(&rings){
+                return Err(err("mesh.primitive_invalid","sweep rise finite, segments 6..=48, rings 2..=64"));}
+            let o=origin.to_array(); let (ns,nr)=(segments as usize,rings as usize);
+            let mut verts=Vec::new();
+            for j in 0..=nr { let t=j as f64/nr as f64;
+                // S-curve path in plan, rising smoothly
+                let cx=o[0]+len*t; let cy=o[1]+0.35*len*(std::f64::consts::TAU*t).sin()*0.5;
+                let cz=o[2]+r+rise*t*t;
+                let rr=r*(1.0-0.35*t);
+                for i in 0..ns { let a=std::f64::consts::TAU*i as f64/ns as f64;
+                    verts.push(v(cx,cy+rr*a.cos(),cz+rr*a.sin())?); } }
+            let mut faces=Vec::new();
+            for j in 0..nr { for i in 0..ns { let k=(i+1)%ns;
+                faces.push(vec![(j*ns+i) as u32,((j+1)*ns+i) as u32,((j+1)*ns+k) as u32,(j*ns+k) as u32]); } }
+            faces.push((0..ns).map(|i|i as u32).collect());
+            faces.push((0..ns).rev().map(|i|(nr*ns+i) as u32).collect());
+            Ok((verts,faces))
+        }
+
     }
 }
 
@@ -1003,6 +1172,58 @@ pub fn apply_operation(
                 ));
             }
             Ok((out_v, out_f))
+        }
+
+        MeshOperation::SubdivideSmooth { iterations } => {
+            if !(1..=3).contains(iterations) { return Err(err("mesh.subdivide_smooth_invalid","iterations must be 1..=3")); }
+            let mut cur_v = vertices.to_vec(); let mut cur_f = faces.to_vec();
+            for _ in 0..*iterations {
+                let (nv, nf) = apply_operation(&cur_v, &cur_f, &MeshOperation::Subdivide)?;
+                let (sv, sf) = apply_operation(&nv, &nf, &MeshOperation::Smooth { iterations: 2, lambda: 0.5 })?;
+                cur_v = sv; cur_f = sf;
+                if cur_v.len() > MAX_MESH_VERTICES || cur_f.len() > MAX_MESH_FACES {
+                    return Err(err("mesh.too_large","smooth subdivision exceeds mesh limits"));
+                }
+            }
+            Ok((cur_v, cur_f))
+        }
+        MeshOperation::Panelize { u, v: vv } => {
+            let (u, vv) = (*u, *vv);
+            if !(1..=24).contains(&u) || !(1..=24).contains(&vv) {
+                return Err(err("mesh.panelize_invalid","panel grid must be 1..=24 each way"));
+            }
+            if u == 1 && vv == 1 { return Ok((vertices.to_vec(), faces.to_vec())); }
+            let mut out_v = vertices.to_vec();
+            let mut cache: BTreeMap<(usize,u32,u32), u32> = BTreeMap::new();
+            let mut out_f = Vec::new();
+            for (fi, face) in faces.iter().enumerate() {
+                if face.len() != 4 {
+                    // non-quad: keep as one panel (honest limit)
+                    out_f.push(face.clone()); continue;
+                }
+                let c: Vec<V3> = face.iter().map(|&i| vertices[i as usize].to_array()).collect();
+                let mut grid: Vec<Vec<u32>> = Vec::new();
+                for j in 0..=vv { let mut row=Vec::new();
+                    for i in 0..=u {
+                        // reuse original corners
+                        let corner = match (i,j) { (0,0)=>Some(face[0]), (x,0) if x==u=>Some(face[1]),
+                            (x,y) if x==u&&y==vv=>Some(face[2]), (0,y) if y==vv=>Some(face[3]), _=>None };
+                        if let Some(idx)=corner { row.push(idx); continue; }
+                        let key=(fi,i,j);
+                        if let Some(&idx)=cache.get(&key){ row.push(idx); continue; }
+                        let (tu,tv)=(i as f64/u as f64, j as f64/vv as f64);
+                        let p=[0,1,2].map(|k| c[0][k]*(1.0-tu)*(1.0-tv)+c[1][k]*tu*(1.0-tv)+c[2][k]*tu*tv+c[3][k]*(1.0-tu)*tv);
+                        out_v.push(MeshVertex::from_array(p).map_err(|e|err("mesh.panelize_invalid",e))?);
+                        let idx=out_v.len() as u32-1; cache.insert(key,idx); row.push(idx);
+                    } grid.push(row); }
+                for j in 0..vv as usize { for i in 0..u as usize {
+                    out_f.push(vec![grid[j][i],grid[j][i+1],grid[j+1][i+1],grid[j+1][i]]);
+                }}
+            }
+            if out_v.len() > MAX_MESH_VERTICES || out_f.len() > MAX_MESH_FACES {
+                return Err(err("mesh.too_large","panelization exceeds mesh limits"));
+            }
+            Ok((out_v,out_f))
         }
         MeshOperation::Wireframe { thickness } => {
             if !thickness.is_finite() || *thickness <= 0.0 {

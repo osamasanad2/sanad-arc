@@ -99,6 +99,12 @@ export const RIBBON: RibbonTab[] = [
       live('meshPlane', 'meshPlane', 'tool:meshPlane', 'MP'),
       live('meshCylinder', 'meshCylinder', 'tool:meshCylinder', 'MC'),
     ] },
+    { id: 'freeform', tools: [
+      live('massBox', 'massBox', 'tool:massBox', 'MASS'),
+      live('massSphere', 'massSphere', 'tool:massSphere', 'SPHERE'),
+      live('massLoft', 'massLoft', 'tool:massLoft', 'LOFT'),
+      live('massSweep', 'massSweep', 'tool:massSweep', 'SWEEP'),
+    ] },
     datumPanel,
     { id: 'room', tools: [live('room', 'room', 'tool:room', 'RM'), live('roomSeparator', 'roomSep', 'tool:roomSeparator', 'RS'),
       planned('area', 'room', 'M4')] },

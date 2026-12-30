@@ -16,6 +16,9 @@ export default function MeshPanel({
   rtl,
   onMode,
   onEdit,
+  curvatureShading,
+  onCurvatureShading,
+  onConvertMass,
 }: {
   element: ElementState;
   computed: MeshComputedState | undefined;
@@ -24,6 +27,10 @@ export default function MeshPanel({
   rtl: boolean;
   onMode: (mode: MeshSubMode) => void;
   onEdit: (operation: MeshOperation) => void;
+  /** SA-072 freeform mass tools. */
+  curvatureShading?: boolean;
+  onCurvatureShading?: (on: boolean) => void;
+  onConvertMass?: (kind: 'walls' | 'glass' | 'curtain' | 'structure' | 'floors') => void;
 }): JSX.Element {
   const [amount, setAmount] = useState(0.5);
   const [dx, setDx] = useState(0);
@@ -35,6 +42,8 @@ export default function MeshPanel({
   // SA-039 modifier stack: non-destructive list, applied in order.
   const [stack, setStack] = useState<{ name: string; op: MeshOperation }[]>([]);
   const [modKind, setModKind] = useState('mirror');
+  const [panelU, setPanelU] = useState(3);
+  const [panelV, setPanelV] = useState(2);
   const addModifier = () => {
     const ops: Record<string, MeshOperation> = {
       mirror: { operation: 'mirror', axis },
@@ -190,6 +199,42 @@ export default function MeshPanel({
         <span className="text-slate-500">
           {rtl ? 'Boolean: تقرير تعارض فقط حاليًا' : 'Boolean: clash report only for now'}
         </span>
+      </span>
+      {/* SA-072 freeform mass: smooth subdivision, facade
+          panelization, curvature shading, Revit-style conversion. */}
+      <span className="flex flex-wrap items-center gap-1" dir="ltr">
+        <span className="font-semibold">{rtl ? 'كتلة حرة' : 'Freeform'}:</span>
+        <button type="button" className={btn}
+          onClick={() => onEdit({ operation: 'subdivide_smooth', iterations: 1 })}>
+          {rtl ? 'تنعيم وتقسيم' : 'Smooth subdivide'}
+        </button>
+        <input type="number" min={1} max={24} value={panelU} className={num} aria-label="panels u"
+          onChange={(e) => setPanelU(Number(e.target.value))} />
+        ×
+        <input type="number" min={1} max={24} value={panelV} className={num} aria-label="panels v"
+          onChange={(e) => setPanelV(Number(e.target.value))} />
+        <button type="button" className={btn}
+          onClick={() => onEdit({ operation: 'panelize', u: panelU, v: panelV })}>
+          {rtl ? 'تقسيم واجهة' : 'Panelize facade'}
+        </button>
+        <label className="flex items-center gap-1">
+          <input type="checkbox" checked={!!curvatureShading}
+            onChange={(e) => onCurvatureShading?.(e.target.checked)} />
+          {rtl ? 'تظليل الانحناء' : 'Curvature'}
+        </label>
+        {onConvertMass && (<>
+          <span className="font-semibold">{rtl ? 'تحويل الكتلة' : 'Convert mass'}:</span>
+          <button type="button" className={btn} onClick={() => onConvertMass('walls')}>
+            {rtl ? 'وجوه ← جدران' : 'Faces → Walls'}</button>
+          <button type="button" className={btn} onClick={() => onConvertMass('glass')}>
+            {rtl ? 'وجوه ← زجاج' : 'Faces → Glass'}</button>
+          <button type="button" className={btn} onClick={() => onConvertMass('curtain')}>
+            {rtl ? 'وجوه ← كرتن وول' : 'Faces → Curtain'}</button>
+          <button type="button" className={btn} onClick={() => onConvertMass('structure')}>
+            {rtl ? 'حواف ← أعمدة/كمرات' : 'Edges → Columns/Beams'}</button>
+          <button type="button" className={btn} onClick={() => onConvertMass('floors')}>
+            {rtl ? 'بلاطات بالمناسيب' : 'Floors by level'}</button>
+        </>)}
       </span>
       {computed && computed.warnings.length > 0 && (
         <span className="text-amber-700" dir="ltr">⚠ {computed.warnings.join(' · ')}</span>
