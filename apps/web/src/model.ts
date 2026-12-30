@@ -227,6 +227,31 @@ export type SevcCommitState = {
 export type SevcState = {
   current_branch: string; head: string | null; branches: string[];
   tags: string[]; commits: SevcCommitState[]; pending_commands: number;
+  /** SA-075 first-parent history of current branch, oldest -> newest. */
+  branch_history?: string[];
+};
+/** SA-075 read-only preview of a past version (sevc_preview only).
+ * The response `state` stays the live model. */
+export type SevcPreview = {
+  rev: string; message: string; author: string; timestamp_ms: number;
+  is_head: boolean; state: ProjectState; takeoff_totals?: QuantityTotal[];
+};
+export type SevcSnapshotQuantity = {
+  kind: string; measure: 'length' | 'area' | 'volume' | 'count';
+  unit: string; value: number;
+};
+export type SevcSnapshotSummary = {
+  rev: string; message: string; author: string; timestamp_ms: number;
+  element_total: number; counts_by_kind: Record<string, number>;
+  level_count: number; grid_count: number;
+  quantities: SevcSnapshotQuantity[];
+  cost_total: number | null; cost_currency: string | null;
+  unpriced_lines: number | null;
+};
+/** SA-075 side-by-side version comparison (sevc_compare only). */
+export type SevcCompare = {
+  a: SevcSnapshotSummary; b: SevcSnapshotSummary;
+  diff: { entries: SevcDiffEntry[] };
 };
 export type SevcDiffEntry = {
   key: string; entity_kind: string; entity_id: string; name: string | null;
@@ -250,6 +275,8 @@ export type CoreResponse = {
   sevc_json?: string; // SA-026 serialized repository (local persistence)
   sevc_diff?: { entries: SevcDiffEntry[] };
   sevc_conflicts?: SevcConflict[];
+  sevc_preview?: SevcPreview; // SA-075 (sevc_preview only)
+  sevc_compare?: SevcCompare; // SA-075 (sevc_compare only)
   /** SA-028 AI proposal preview (dry_run only; nothing applied). */
   ai_preview?: {
     valid: boolean;
@@ -295,16 +322,34 @@ export type FlowNodeKind =
   | { node: 'wall'; height: number }
   | { node: 'component'; component: string; rotation_deg: number }
   | { node: 'array'; count: number; dx: number; dy: number }
-  | { node: 'merge' };
+  | { node: 'merge' }
+  // SA-074 parametric BIM nodes.
+  | { node: 'grid'; count_x: number; count_y: number; spacing_x: number; spacing_y: number }
+  | { node: 'column'; height: number; width: number; depth: number }
+  | { node: 'mass_box'; width: number; depth: number; height: number }
+  | { node: 'loft'; width: number; depth: number; height: number;
+      twist_deg: number; top_scale: number; segments: number; rings: number };
 export type FlowNode = { id: string; kind: FlowNodeKind; x: number; y: number };
 export type FlowWire = { from_node: string; from_port: string; to_node: string; to_port: string };
 export type FlowGraph = { nodes: FlowNode[]; wires: FlowWire[] };
 export type FlowGeometry =
   | { geometry: 'wall'; start: Point; end: Point; height: number }
-  | { geometry: 'component'; component: string; position: Point; rotation: number };
+  | { geometry: 'component'; component: string; position: Point; rotation: number }
+  | { geometry: 'column'; position: Point; height: number; width: number; depth: number }
+  | { geometry: 'mass_box'; position: Point; width: number; depth: number; height: number }
+  | { geometry: 'loft'; position: Point; width: number; depth: number; height: number;
+      twist_rad: number; top_scale: number; segments: number; rings: number };
+/** SA-074 core-computed preview quantities (what Bake will create). */
+export type FlowQuantities = {
+  total: number; walls: number; components: number; columns: number;
+  mass_boxes: number; lofts: number;
+  wall_length_m: number; wall_area_m2: number;
+  column_volume_m3: number; mass_volume_m3: number;
+};
 export type FlowEvaluation = {
   geometry: FlowGeometry[];
   node_values: { node_id: string; summary: string }[];
+  quantities?: FlowQuantities;
 };
 /** SA-037 clash report (core solid-overlap detection). */
 export type Clash = {
@@ -332,7 +377,7 @@ export type Tool =
   | 'dimension' | 'grid' | 'room' | 'roomSeparator' | 'roomTag'
   | 'stair' | 'roof' | 'ramp' | 'ceiling' | 'mirror' | 'trim' | 'component'
   | 'meshBox' | 'meshPlane' | 'meshCylinder' | 'massBox' | 'massSphere'
-  | 'massLoft' | 'massSweep' | 'discipline' | 'inPlace';
+  | 'massLoft' | 'massSweep' | 'discipline' | 'inPlace' | 'pushPull';
 export type Category = 'walls' | 'floors' | 'columns' | 'beams' | 'openings' | 'grids';
 export type ViewKind = 'floorPlan' | 'threeD';
 export interface ViewDef {

@@ -257,6 +257,8 @@ export default function View3D({
   onEditScale,
   onWallGrip,
   onTrimPick,
+  onPushPull,
+  onPushPullPick,
   onDoubleClickElement,
   arRequest = null,
   lang = 'en',
@@ -313,6 +315,10 @@ export default function View3D({
   onWallGrip?: (id: string, grip: 'start' | 'end' | 'top',
     point: Point, height: number | null) => void;
   onTrimPick?: (id: string | null, point: Point) => void;
+  /** SA-073 Push/Pull in 3D: drag a mesh/mass face along its normal;
+   * a click without drag arms it in App for typed exact distance. */
+  onPushPull?: (id: string, face: number, distance: number) => void;
+  onPushPullPick?: (id: string, face: number) => void;
   /** SA-044: double-click an element to rename it inline. */
   onDoubleClickElement?: (id: string, x: number, y: number) => void;
   /** SA-052: ribbon/voice AR request (nonce). */
@@ -336,8 +342,10 @@ export default function View3D({
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
   placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
   const editRef = useRef({ selectedIds, editTool, snapEnabled, snapEndpoint,
-    onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick });
+    onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick,
+    onPushPull, onPushPullPick });
   editRef.current = { selectedIds, editTool, snapEnabled, snapEndpoint,
+    onPushPull, onPushPullPick,
     onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick };
   const [readout, setReadout] = useState<string | null>(null);
   // SA-052 WebXR AR: immersive-ar where device/browser support it,
@@ -750,6 +758,19 @@ export default function View3D({
     ghost.visible = false;
     ghost.raycast = () => undefined;
     scene.add(ghost);
+    // SA-073 inference marker (endpoint green / midpoint cyan, same
+    // colours as plan) shown while dragging mesh sub-objects in 3D.
+    const inferenceMarker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0x16a34a, depthTest: false }),
+    );
+    inferenceMarker.visible = false;
+    inferenceMarker.raycast = () => undefined;
+    inferenceMarker.renderOrder = 10;
+    scene.add(inferenceMarker);
+    let ppDrag: { id: string; face: number; normal: THREE.Vector3;
+      start: THREE.Vector3; faceObject: THREE.Object3D;
+      distance: number; moved: boolean } | null = null;
     const rayAt = (e: PointerEvent): THREE.Raycaster => {
       const rect = renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
@@ -925,6 +946,38 @@ export default function View3D({
       const hits = rayAt(e).intersectObjects(model.children, true);
       const hit = hits[0];
       const gripHit = gripOfHit(hits);
+      // SA-073 Push/Pull: press any mesh/mass face, drag along its
+      // normal (ghost face follows; commit on release via App).
+      if (edit.editTool === 'pushPull') {
+        const faceHit = hits.find((h) => typeof h.object.userData.meshFace === 'number');
+        if (!faceHit) {
+          readoutRef.current('Push/Pull: click a mesh/mass face');
+          handledClick = true;
+          return;
+        }
+        const id = faceHit.object.userData.elementId as string;
+        const face = faceHit.object.userData.meshFace as number;
+        const el = placementRef.current.state.elements.find((x) => x.id === id);
+        if (!el || el.kind.kind !== 'mesh') { handledClick = true; return; }
+        const verts = el.kind.vertices;
+        const loop = el.kind.faces[face] ?? [];
+        let nx = 0, ny = 0, nz = 0;
+        for (let i = 0; i < loop.length; i++) {
+          const a = verts[loop[i]]; const b = verts[loop[(i + 1) % loop.length]];
+          nx += (a.y - b.y) * (a.z + b.z);
+          ny += (a.z - b.z) * (a.x + b.x);
+          nz += (a.x - b.x) * (a.y + b.y);
+        }
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        // World (x, z, -y): normal maps to (nx, nz, -ny).
+        const normal = new THREE.Vector3(nx / nl, nz / nl, -ny / nl);
+        selectRef.current(id, false);
+        ppDrag = { id, face, normal, start: faceHit.point.clone(),
+          faceObject: faceHit.object, distance: 0, moved: false };
+        controls.enabled = false;
+        readoutRef.current('Push/Pull 0.00 m — drag along the face normal');
+        return;
+      }
       // Mirror: two ground/element clicks define the axis.
       if (edit.editTool === 'mirror') {
         const raw = hit ? { x: hit.point.x, y: -hit.point.z }
@@ -1035,6 +1088,23 @@ export default function View3D({
         p.node.position.set(p.pos.x + d.x, p.pos.y + d.z, p.pos.z - d.y);
     };
     const onDragMove = (e: PointerEvent) => {
+      if (ppDrag) {
+        // Closest parameter along the normal line to the pointer ray.
+        const ray = rayAt(e).ray;
+        const w0 = ppDrag.start.clone().sub(ray.origin);
+        const b = ppDrag.normal.dot(ray.direction);
+        const d = ppDrag.normal.dot(w0);
+        const e2 = ray.direction.dot(w0);
+        const denom = 1 - b * b;
+        const t = Math.abs(denom) < 1e-6 ? 0 : (b * e2 - d) / denom;
+        ppDrag.distance = snapStep(t);
+        ppDrag.moved = ppDrag.moved || Math.abs(ppDrag.distance) > 0.001;
+        ppDrag.faceObject.position.copy(
+          ppDrag.normal.clone().multiplyScalar(ppDrag.distance));
+        readoutRef.current(
+          `Push/Pull ${ppDrag.distance > 0 ? '+' : ''}${ppDrag.distance.toFixed(2)} m`);
+        return;
+      }
       if (meshDrag) {
         let delta: { x: number; y: number; z: number };
         if (e.shiftKey) {
@@ -1046,11 +1116,49 @@ export default function View3D({
           delta = { x: snapStep(p.x - meshDrag.start.x),
             y: snapStep(p.y - (-meshDrag.start.z)), z: 0 };
         }
+        // SA-073 endpoint/midpoint inference in 3D: snap the dragged
+        // point onto wall endpoints/midpoints and mesh vertices of
+        // other elements, with a coloured marker + label.
+        let inference = '';
+        inferenceMarker.visible = false;
+        if (editRef.current.snapEndpoint && delta.z === 0) {
+          const target = { x: meshDrag.start.x + delta.x,
+            y: -meshDrag.start.z + delta.y };
+          let best: { point: Point; kind: 'endpoint' | 'midpoint'; d: number } | null = null;
+          for (const el of placementRef.current.state.elements) {
+            if (el.id === meshDrag.id) continue;
+            const k = el.kind;
+            const pts: { point: Point; kind: 'endpoint' | 'midpoint' }[] = [];
+            if (k.kind === 'wall' || k.kind === 'beam') {
+              pts.push({ point: k.start, kind: 'endpoint' },
+                { point: k.end, kind: 'endpoint' },
+                { point: { x: (k.start.x + k.end.x) / 2,
+                    y: (k.start.y + k.end.y) / 2 }, kind: 'midpoint' });
+            } else if (k.kind === 'mesh') {
+              for (const v of k.vertices) {
+                pts.push({ point: { x: v.x, y: v.y }, kind: 'endpoint' });
+              }
+            }
+            for (const cand of pts) {
+              const d = Math.hypot(cand.point.x - target.x, cand.point.y - target.y);
+              if (d <= 0.3 && (!best || d < best.d)) best = { ...cand, d };
+            }
+          }
+          if (best) {
+            delta = { x: Math.round((best.point.x - meshDrag.start.x) * 100) / 100,
+              y: Math.round((best.point.y - (-meshDrag.start.z)) * 100) / 100, z: 0 };
+            inference = best.kind === 'endpoint' ? ' · Endpoint' : ' · Midpoint';
+            (inferenceMarker.material as THREE.MeshBasicMaterial).color
+              .set(best.kind === 'endpoint' ? 0x16a34a : 0x06b6d4);
+            inferenceMarker.position.set(best.point.x, meshDrag.planeY, -best.point.y);
+            inferenceMarker.visible = true;
+          }
+        }
         meshDrag.delta = delta;
         meshDrag.current = meshDrag.start.clone()
           .add(new THREE.Vector3(delta.x, delta.z, -delta.y));
         readoutRef.current(
-          `Mesh Δ ${uLen(delta.x)}, ${uLen(delta.y)}, ${uLen(delta.z)}`);
+          `Mesh Δ ${uLen(delta.x)}, ${uLen(delta.y)}, ${uLen(delta.z)}${inference}`);
         return;
       }
       if (!editDrag) return;
@@ -1183,7 +1291,22 @@ export default function View3D({
     const onUp = (e: PointerEvent) => {
       const edit = editRef.current;
       if (handledClick) { handledClick = false; downAt = null; return; }
+      if (ppDrag) {
+        const finished = ppDrag;
+        ppDrag = null;
+        finished.faceObject.position.set(0, 0, 0);
+        controls.enabled = camRef.current.mode === 'orbit';
+        downAt = null;
+        if (finished.moved && Math.abs(finished.distance) >= 0.005) {
+          edit.onPushPull?.(finished.id, finished.face, finished.distance);
+        } else {
+          // Click without drag: arm in App for typed exact distance.
+          edit.onPushPullPick?.(finished.id, finished.face);
+        }
+        return;
+      }
       if (meshDrag) {
+        inferenceMarker.visible = false;
         const finished = meshDrag;
         meshDrag = null;
         controls.enabled = camRef.current.mode === 'orbit';

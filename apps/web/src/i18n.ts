@@ -53,7 +53,7 @@ export const STRINGS = {
     commandPrompt: 'Command',
     commandPlaceholder: 'Type a command (WA, DR, DI, GR, 3D, UNDO, HELP…) and press Enter',
     commandUnknown: 'Unknown command: {cmd}. Type HELP for commands.',
-    commandHelp: 'Commands: WA wall · ST stair · RF roof · RP ramp · CE ceiling · DR door · WN window · CL column · FL floor · BM beam · RM room · RS separator · TG tag room · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    commandHelp: 'Commands: PP push/pull · WA wall · ST stair · RF roof · RP ramp · CE ceiling · DR door · WN window · CL column · FL floor · BM beam · RM room · RS separator · TG tag room · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
     darkMode: 'Dark mode', lightMode: 'Light mode', language: 'Language',
     toolsList: {
       select: { label: 'Select', hint: 'Click select (Shift adds); drag empty space: left→right window (fully inside, blue), right→left crossing (any touch, green); drag element to move' },
@@ -90,6 +90,7 @@ export const STRINGS = {
       component: { label: 'Sanad Component', hint: 'Click in the plan to place the chosen component; R rotates 15°' },
       inPlace: { label: 'In-place component', hint: 'Click path/outline points in the project, Enter finishes, Esc removes last point' },
       discipline: { label: 'Discipline element', hint: 'Segment: click start then end. Point: click to place. Foundation/terrain: click points, Enter closes' },
+      pushPull: { label: 'Push/Pull', hint: 'Click a mesh/mass face, drag (or move + click) to pull out / push in; type a distance + Enter for exact; Esc cancels. Mesh/mass faces only — walls keep thickness grips' },
     },
     kinds: {
       generic: 'Generic element',
@@ -172,7 +173,7 @@ export const STRINGS = {
     commandPrompt: 'أمر',
     commandPlaceholder: 'اكتب أمرًا (WA، DR، DI، GR، 3D، UNDO، HELP…) واضغط Enter',
     commandUnknown: 'أمر غير معروف: {cmd}. اكتب HELP لعرض الأوامر.',
-    commandHelp: 'الأوامر: WA جدار · ST سلم · RF سقف · RP منحدر · CE سقف مستعار · DR باب · WN نافذة · CL عمود · FL بلاطة · BM كمرة · DI بعد · GR محور · MV نقل · CO نسخ · SE تحديد · DE حذف · PA تحريك · 3D / 2D عرض · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    commandHelp: 'الأوامر: PP دفع/سحب · WA جدار · ST سلم · RF سقف · RP منحدر · CE سقف مستعار · DR باب · WN نافذة · CL عمود · FL بلاطة · BM كمرة · DI بعد · GR محور · MV نقل · CO نسخ · SE تحديد · DE حذف · PA تحريك · 3D / 2D عرض · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
     darkMode: 'الوضع الليلي', lightMode: 'الوضع النهاري', language: 'اللغة',
     toolsList: {
       select: { label: 'تحديد', hint: 'انقر للتحديد؛ اسحب العنصر أو نهاية الجدار/الكمرة للنقل؛ Delete للحذف' },
@@ -209,6 +210,7 @@ export const STRINGS = {
       component: { label: 'مكون سند', hint: 'انقر في المسقط لوضع المكون المختار؛ R يدور 15°' },
       inPlace: { label: 'مكون محلي', hint: 'انقر نقاط المسار/المحيط في المشروع، Enter للإنهاء، Esc لحذف آخر نقطة' },
       discipline: { label: 'عنصر تخصص', hint: 'خطي: انقر البداية ثم النهاية. نقطي: انقر للوضع. أساس/تضاريس: انقر نقاطًا وEnter للإغلاق' },
+      pushPull: { label: 'دفع/سحب', hint: 'انقر وجه مش/كتلة واسحب (أو حرّك ثم انقر) للسحب للخارج/الدفع للداخل؛ اكتب مسافة + Enter للدقة؛ Esc للإلغاء. أوجه المش/الكتلة فقط — الجدران بمقابض السماكة' },
     },
     kinds: {
       generic: 'عنصر عام',

@@ -103,6 +103,7 @@ const P: Record<string, ReactNode> = {
   massSphere: <path d="M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18 M3 12h18 M12 3c3 3 3 15 0 18 M12 3c-3 3-3 15 0 18" />,
   massLoft: <path d="M6 21c6-2 6-6 3-9s-1-6 3-9 M18 21c-6-2-6-6-3-9s1-6-3-9 M6 21h12 M9 12h6 M12 3h0" />,
   massSweep: <path d="M3 18c6 0 6-10 12-10h6 M3 21c6 0 6-10 12-10 M15 5a3 3 0 1 0 0 6a3 3 0 0 0 0-6" />,
+  pushPull: <path d="M4 9l6-3 6 3-6 3z M4 9v6l6 3v-6 M16 9v6l-6 3 M14 15h7 M18 12l3 3-3 3 M7 15H3 M6 12L3 15l3 3" transform="translate(0 -1)" />,
   meshCylinder: <path d="M6 5a6 2.5 0 0 1 12 0a6 2.5 0 0 1-12 0 M6 5v14a6 2.5 0 0 0 12 0V5 M6 12a6 2.5 0 0 0 12 0" />,
   play: <path d="M7 4l13 8-13 8z" />,
   film: <path d="M4 4h16v16H4z M4 9h16 M4 15h16 M9 4v16 M15 4v16" />,
