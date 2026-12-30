@@ -597,6 +597,210 @@ pub enum BoundaryLocation {
     Centerline,
 }
 
+/// SA-079 one vertex of a polygon/freeform wall opening, in metres
+/// relative to the opening's bounding-box origin
+/// (`offset_along_wall`, `sill_height`). Points are normalized so the
+/// minimum `u` and minimum `v` are both 0 (validated).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OpeningPoint {
+    pub u: Quantity<Length>,
+    pub v: Quantity<Length>,
+}
+
+impl OpeningPoint {
+    pub fn new(u_m: f64, v_m: f64) -> Result<Self, String> {
+        Ok(Self {
+            u: Quantity::try_new(u_m)?,
+            v: Quantity::try_new(v_m)?,
+        })
+    }
+}
+
+/// SA-079 custom wall-opening shape. `width`/`height` are the
+/// bounding-box dimensions; for `Arch` the height is the total height
+/// including the semicircular top (radius `width / 2`), so
+/// `height >= width / 2`. `Polygon`/`Freeform` points are relative to
+/// the bounding-box origin and normalized (min u = min v = 0);
+/// `Freeform` is the same closed outline authored freehand — the core
+/// treats both as a simple closed polygon (no spline fitting).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "shape", rename_all = "snake_case")]
+pub enum OpeningShape {
+    Rectangle {
+        width: Quantity<Length>,
+        height: Quantity<Length>,
+    },
+    Arch {
+        width: Quantity<Length>,
+        height: Quantity<Length>,
+    },
+    Circle {
+        diameter: Quantity<Length>,
+    },
+    Triangle {
+        width: Quantity<Length>,
+        height: Quantity<Length>,
+    },
+    Polygon {
+        points: Vec<OpeningPoint>,
+    },
+    Freeform {
+        points: Vec<OpeningPoint>,
+    },
+}
+
+/// Facet count for curved opening outlines (arch semicircle / circle).
+const OPENING_CURVE_SEGMENTS: usize = 24;
+
+impl OpeningShape {
+    /// Stable shape tag, matching serde (`"rectangle"`, `"arch"`, ...).
+    pub fn tag(&self) -> &'static str {
+        match self {
+            OpeningShape::Rectangle { .. } => "rectangle",
+            OpeningShape::Arch { .. } => "arch",
+            OpeningShape::Circle { .. } => "circle",
+            OpeningShape::Triangle { .. } => "triangle",
+            OpeningShape::Polygon { .. } => "polygon",
+            OpeningShape::Freeform { .. } => "freeform",
+        }
+    }
+
+    /// Bounding-box width in metres.
+    pub fn width_m(&self) -> f64 {
+        match self {
+            OpeningShape::Rectangle { width, .. }
+            | OpeningShape::Arch { width, .. }
+            | OpeningShape::Triangle { width, .. } => width.value(),
+            OpeningShape::Circle { diameter } => diameter.value(),
+            OpeningShape::Polygon { points } | OpeningShape::Freeform { points } => {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for p in points {
+                    lo = lo.min(p.u.value());
+                    hi = hi.max(p.u.value());
+                }
+                if points.is_empty() {
+                    0.0
+                } else {
+                    hi - lo
+                }
+            }
+        }
+    }
+
+    /// Bounding-box height in metres.
+    pub fn height_m(&self) -> f64 {
+        match self {
+            OpeningShape::Rectangle { height, .. }
+            | OpeningShape::Arch { height, .. }
+            | OpeningShape::Triangle { height, .. } => height.value(),
+            OpeningShape::Circle { diameter } => diameter.value(),
+            OpeningShape::Polygon { points } | OpeningShape::Freeform { points } => {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for p in points {
+                    lo = lo.min(p.v.value());
+                    hi = hi.max(p.v.value());
+                }
+                if points.is_empty() {
+                    0.0
+                } else {
+                    hi - lo
+                }
+            }
+        }
+    }
+
+    /// Exact opening area in m2 (arch/circle use the true circular
+    /// area, not the faceted outline).
+    pub fn area_m2(&self) -> f64 {
+        match self {
+            OpeningShape::Rectangle { width, height } => width.value() * height.value(),
+            OpeningShape::Arch { width, height } => {
+                let (w, h) = (width.value(), height.value());
+                let r = w / 2.0;
+                w * (h - r) + std::f64::consts::PI * r * r / 2.0
+            }
+            OpeningShape::Circle { diameter } => {
+                let d = diameter.value();
+                std::f64::consts::PI * d * d / 4.0
+            }
+            OpeningShape::Triangle { width, height } => width.value() * height.value() / 2.0,
+            OpeningShape::Polygon { points } | OpeningShape::Freeform { points } => shoelace_area(
+                &points
+                    .iter()
+                    .map(|p| (p.u.value(), p.v.value()))
+                    .collect::<Vec<_>>(),
+            )
+            .abs(),
+        }
+    }
+
+    /// Faceted CCW outline in local `(u, v)` metres relative to the
+    /// bounding-box origin. Curved shapes use
+    /// [`OPENING_CURVE_SEGMENTS`] facets. The triangle apex is centred
+    /// at the top. Polygon/freeform outlines keep the authored vertex
+    /// order, reversed when needed so the winding is CCW.
+    pub fn outline(&self) -> Vec<(f64, f64)> {
+        match self {
+            OpeningShape::Rectangle { width, height } => {
+                let (w, h) = (width.value(), height.value());
+                vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+            }
+            OpeningShape::Triangle { width, height } => {
+                let (w, h) = (width.value(), height.value());
+                vec![(0.0, 0.0), (w, 0.0), (w / 2.0, h)]
+            }
+            OpeningShape::Arch { width, height } => {
+                let (w, h) = (width.value(), height.value());
+                let r = w / 2.0;
+                let spring = h - r;
+                // Pure semicircle (spring = 0) has no straight sides:
+                // skip the side points so no vertex repeats.
+                let mut pts = vec![(0.0, 0.0), (w, 0.0)];
+                if spring > 1e-12 {
+                    pts.push((w, spring));
+                }
+                for i in 1..OPENING_CURVE_SEGMENTS {
+                    let a = std::f64::consts::PI * i as f64 / OPENING_CURVE_SEGMENTS as f64;
+                    pts.push((r + r * a.cos(), spring + r * a.sin()));
+                }
+                if spring > 1e-12 {
+                    pts.push((0.0, spring));
+                }
+                pts
+            }
+            OpeningShape::Circle { diameter } => {
+                let r = diameter.value() / 2.0;
+                (0..OPENING_CURVE_SEGMENTS)
+                    .map(|i| {
+                        let a = -std::f64::consts::FRAC_PI_2
+                            + std::f64::consts::TAU * i as f64 / OPENING_CURVE_SEGMENTS as f64;
+                        (r + r * a.cos(), r + r * a.sin())
+                    })
+                    .collect()
+            }
+            OpeningShape::Polygon { points } | OpeningShape::Freeform { points } => {
+                let mut pts: Vec<(f64, f64)> =
+                    points.iter().map(|p| (p.u.value(), p.v.value())).collect();
+                if shoelace_area(&pts) < 0.0 {
+                    pts.reverse();
+                }
+                pts
+            }
+        }
+    }
+}
+
+/// Signed shoelace area of an `(x, y)` polygon (sign follows winding).
+pub(crate) fn shoelace_area(points: &[(f64, f64)]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..points.len() {
+        let a = points[i];
+        let b = points[(i + 1) % points.len()];
+        sum += a.0 * b.1 - b.0 * a.1;
+    }
+    sum / 2.0
+}
+
 /// Typed payload of a placed element. `Generic` is the pre-BIM element
 /// (and the serde default, so legacy project JSON still loads).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -641,6 +845,17 @@ pub enum ElementKind {
         type_id: TypeId,
         host_wall: ElementId,
         offset_along_wall: Quantity<Length>,
+    },
+    /// SA-079 custom wall opening (arch/circle/triangle/polygon/...):
+    /// a pure void in the host wall, no type and no filler.
+    /// `offset_along_wall` is the left edge of the shape bounding box
+    /// along the wall (same semantics as Door/Window); `sill_height`
+    /// is the bottom of the bounding box above the wall base.
+    WallOpening {
+        host_wall: ElementId,
+        offset_along_wall: Quantity<Length>,
+        sill_height: Quantity<Length>,
+        shape: OpeningShape,
     },
     /// A room/space (SA-023): seed point only — the boundary is
     /// derived from bounding walls/separators on every read, never
@@ -740,6 +955,7 @@ impl ElementKind {
             ElementKind::Beam { .. } => "beam",
             ElementKind::Door { .. } => "door",
             ElementKind::Window { .. } => "window",
+            ElementKind::WallOpening { .. } => "wall_opening",
             ElementKind::Room { .. } => "room",
             ElementKind::RoomSeparator { .. } => "room_separator",
             ElementKind::Stair { .. } => "stair",
@@ -754,9 +970,10 @@ impl ElementKind {
 
     pub fn type_id(&self) -> Option<TypeId> {
         match self {
-            ElementKind::Generic | ElementKind::Room { .. } | ElementKind::RoomSeparator { .. } => {
-                None
-            }
+            ElementKind::Generic
+            | ElementKind::Room { .. }
+            | ElementKind::RoomSeparator { .. }
+            | ElementKind::WallOpening { .. } => None,
             ElementKind::Wall { type_id, .. }
             | ElementKind::Floor { type_id, .. }
             | ElementKind::Column { type_id, .. }
@@ -779,9 +996,10 @@ impl ElementKind {
     pub fn with_type_id(&self, new_type_id: TypeId) -> Option<Self> {
         let mut kind = self.clone();
         match &mut kind {
-            ElementKind::Generic | ElementKind::Room { .. } | ElementKind::RoomSeparator { .. } => {
-                return None
-            }
+            ElementKind::Generic
+            | ElementKind::Room { .. }
+            | ElementKind::RoomSeparator { .. }
+            | ElementKind::WallOpening { .. } => return None,
             ElementKind::Wall { type_id, .. }
             | ElementKind::Floor { type_id, .. }
             | ElementKind::Column { type_id, .. }
@@ -799,12 +1017,13 @@ impl ElementKind {
         Some(kind)
     }
 
-    /// Host wall for hosted openings (door/window), else `None`.
+    /// Host wall for hosted openings (door/window/wall opening),
+    /// else `None`.
     pub fn host_wall(&self) -> Option<ElementId> {
         match self {
-            ElementKind::Door { host_wall, .. } | ElementKind::Window { host_wall, .. } => {
-                Some(*host_wall)
-            }
+            ElementKind::Door { host_wall, .. }
+            | ElementKind::Window { host_wall, .. }
+            | ElementKind::WallOpening { host_wall, .. } => Some(*host_wall),
             _ => None,
         }
     }
@@ -889,6 +1108,250 @@ fn segments_intersect(p1: &Point2, p2: &Point2, p3: &Point2, p4: &Point2) -> boo
         || (d2 == 0.0 && on_segment(p3, p2, p4))
         || (d3 == 0.0 && on_segment(p1, p3, p2))
         || (d4 == 0.0 && on_segment(p1, p4, p2))
+}
+
+// --- SA-079 opening-plane (u, v) polygon helpers ---------------------
+
+type Uv = (f64, f64);
+
+fn uv_orient(a: Uv, b: Uv, c: Uv) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Segments share at least one point (touching / collinear overlap
+/// included).
+fn uv_segments_touch(a: Uv, b: Uv, c: Uv, d: Uv) -> bool {
+    fn on(a: Uv, p: Uv, b: Uv) -> bool {
+        p.0 >= a.0.min(b.0) - 1e-12
+            && p.0 <= a.0.max(b.0) + 1e-12
+            && p.1 >= a.1.min(b.1) - 1e-12
+            && p.1 <= a.1.max(b.1) + 1e-12
+    }
+    let (d1, d2) = (uv_orient(c, d, a), uv_orient(c, d, b));
+    let (d3, d4) = (uv_orient(a, b, c), uv_orient(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    (d1 == 0.0 && on(c, a, d))
+        || (d2 == 0.0 && on(c, b, d))
+        || (d3 == 0.0 && on(a, c, b))
+        || (d4 == 0.0 && on(a, d, b))
+}
+
+/// True when the polygon outline is simple (non-self-intersecting and
+/// non-self-touching; a collinear backtracking spike also fails).
+fn uv_polygon_is_simple(points: &[Uv]) -> bool {
+    let n = points.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let prev = points[(i + n - 1) % n];
+        let cur = points[i];
+        let next = points[(i + 1) % n];
+        // Adjacent edges must not fold back over each other.
+        let v1 = (cur.0 - prev.0, cur.1 - prev.1);
+        let v2 = (next.0 - cur.0, next.1 - cur.1);
+        if uv_orient(prev, cur, next).abs() <= 1e-12 && v1.0 * v2.0 + v1.1 * v2.1 < 0.0 {
+            return false;
+        }
+        for j in (i + 1)..n {
+            let adjacent = j == i + 1 || (i == 0 && j == n - 1);
+            if !adjacent
+                && uv_segments_touch(
+                    points[i],
+                    points[(i + 1) % n],
+                    points[j],
+                    points[(j + 1) % n],
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn uv_point_segment_distance(p: Uv, a: Uv, b: Uv) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let (qx, qy) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+    (qx * qx + qy * qy).sqrt()
+}
+
+/// Strictly inside (boundary does not count).
+fn uv_point_strictly_inside(p: Uv, polygon: &[Uv]) -> bool {
+    let n = polygon.len();
+    for i in 0..n {
+        if uv_point_segment_distance(p, polygon[i], polygon[(i + 1) % n]) <= 1e-9 {
+            return false;
+        }
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = polygon[i];
+        let b = polygon[(i + 1) % n];
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x = a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0);
+            if p.0 < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// True when two CCW opening outlines overlap with positive area.
+/// Touching edges/vertices are allowed (no overlap).
+fn uv_polygons_overlap(a: &[Uv], b: &[Uv]) -> bool {
+    let (na, nb) = (a.len(), b.len());
+    for i in 0..na {
+        let (a1, a2) = (a[i], a[(i + 1) % na]);
+        for j in 0..nb {
+            let (b1, b2) = (b[j], b[(j + 1) % nb]);
+            let (d1, d2) = (uv_orient(b1, b2, a1), uv_orient(b1, b2, a2));
+            let (d3, d4) = (uv_orient(a1, a2, b1), uv_orient(a1, a2, b2));
+            // Proper crossing (interiors of both edges meet).
+            if ((d1 > 1e-12 && d2 < -1e-12) || (d1 < -1e-12 && d2 > 1e-12))
+                && ((d3 > 1e-12 && d4 < -1e-12) || (d3 < -1e-12 && d4 > 1e-12))
+            {
+                return true;
+            }
+            // Collinear edges overlapping over a positive length: with
+            // both outlines CCW, same-direction edges have their
+            // interiors on the same side (overlap, e.g. identical
+            // outlines); opposite directions merely touch.
+            if d1.abs() <= 1e-12 && d2.abs() <= 1e-12 {
+                let dir_a = (a2.0 - a1.0, a2.1 - a1.1);
+                let dir_b = (b2.0 - b1.0, b2.1 - b1.1);
+                if dir_a.0 * dir_b.0 + dir_a.1 * dir_b.1 > 0.0 {
+                    let use_x = dir_a.0.abs() >= dir_a.1.abs();
+                    let (lo_a, hi_a) = if use_x {
+                        (a1.0.min(a2.0), a1.0.max(a2.0))
+                    } else {
+                        (a1.1.min(a2.1), a1.1.max(a2.1))
+                    };
+                    let (lo_b, hi_b) = if use_x {
+                        (b1.0.min(b2.0), b1.0.max(b2.0))
+                    } else {
+                        (b1.1.min(b2.1), b1.1.max(b2.1))
+                    };
+                    if lo_a.max(lo_b) < hi_a.min(hi_b) - 1e-9 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Containment (incl. sharing part of the boundary): a vertex or
+    // edge midpoint of one strictly inside the other.
+    let probes = |poly: &[Uv]| -> Vec<Uv> {
+        let mut v: Vec<Uv> = poly.to_vec();
+        for i in 0..poly.len() {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+            v.push(((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0));
+        }
+        v
+    };
+    probes(a).iter().any(|p| uv_point_strictly_inside(*p, b))
+        || probes(b).iter().any(|p| uv_point_strictly_inside(*p, a))
+}
+
+/// SA-079 shape-only validation (host fit is checked separately).
+/// Error codes are `wall_opening.*` for UI localization.
+fn validate_opening_shape(shape: &OpeningShape) -> Result<(), String> {
+    let invalid = |detail: String| err("wall_opening.shape_invalid", detail);
+    let positive = |what: &str, q: Quantity<Length>| -> Result<f64, String> {
+        if !q.is_finite() || q.value() <= 0.0 {
+            return Err(invalid(format!(
+                "{what} must be a finite length > 0 m, got {}",
+                q.value()
+            )));
+        }
+        Ok(q.value())
+    };
+    match shape {
+        OpeningShape::Rectangle { width, height } | OpeningShape::Triangle { width, height } => {
+            positive("width", *width)?;
+            positive("height", *height)?;
+        }
+        OpeningShape::Arch { width, height } => {
+            let w = positive("width", *width)?;
+            let h = positive("height", *height)?;
+            if h < w / 2.0 - 1e-9 {
+                return Err(invalid(format!(
+                    "arch height {h} must be >= width/2 ({}), the semicircular top radius",
+                    w / 2.0
+                )));
+            }
+        }
+        OpeningShape::Circle { diameter } => {
+            positive("diameter", *diameter)?;
+        }
+        OpeningShape::Polygon { points } | OpeningShape::Freeform { points } => {
+            let tag = shape.tag();
+            if points.len() < 3 {
+                return Err(invalid(format!(
+                    "{tag} opening needs >= 3 points, got {}",
+                    points.len()
+                )));
+            }
+            for p in points {
+                if !p.u.is_finite() || !p.v.is_finite() {
+                    return Err(invalid(format!("{tag} opening points must be finite")));
+                }
+            }
+            let min_u = points
+                .iter()
+                .map(|p| p.u.value())
+                .fold(f64::INFINITY, f64::min);
+            let min_v = points
+                .iter()
+                .map(|p| p.v.value())
+                .fold(f64::INFINITY, f64::min);
+            if min_u.abs() > 1e-9 || min_v.abs() > 1e-9 {
+                return Err(err(
+                    "wall_opening.points_not_normalized",
+                    format!(
+                        "{tag} opening points must be normalized so min u = 0 and min v = 0, got min u {min_u}, min v {min_v}"
+                    ),
+                ));
+            }
+            let n = points.len();
+            for i in 0..n {
+                let a = points[i];
+                let b = points[(i + 1) % n];
+                if (a.u.value() - b.u.value()).abs() <= 1e-12
+                    && (a.v.value() - b.v.value()).abs() <= 1e-12
+                {
+                    return Err(invalid(format!(
+                        "{tag} opening points {i} and {} are identical (duplicate consecutive point)",
+                        (i + 1) % n
+                    )));
+                }
+            }
+            let uv: Vec<Uv> = points.iter().map(|p| (p.u.value(), p.v.value())).collect();
+            if !uv_polygon_is_simple(&uv) {
+                return Err(invalid(format!(
+                    "{tag} opening outline is self-intersecting; points must form a simple polygon"
+                )));
+            }
+            let area = shoelace_area(&uv).abs();
+            if area <= 1e-6 {
+                return Err(invalid(format!(
+                    "{tag} opening area must be > 1e-6 m2, got {area}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Project {
@@ -977,6 +1440,70 @@ impl Project {
                 Some(top.elevation.value() - base.elevation.value())
             }
             (None, Some(height)) => Some(height.value()),
+            _ => None,
+        }
+    }
+
+    /// SA-079: CCW outline of a hosted opening (door/window/custom
+    /// wall opening) in host-wall plane coordinates `(u, v)` metres —
+    /// `u` along the wall from its start, `v` above the wall base.
+    /// Doors/windows are their type rectangle; wall openings use the
+    /// shape outline. `None` for non-hosted elements (or a missing
+    /// door/window type, which validation reports separately).
+    pub fn hosted_opening_polygon(&self, element_id: ElementId) -> Option<Vec<(f64, f64)>> {
+        let element = self.elements().iter().find(|e| e.id() == element_id)?;
+        let rect = |offset: f64, sill: f64, width: f64, height: f64| {
+            vec![
+                (offset, sill),
+                (offset + width, sill),
+                (offset + width, sill + height),
+                (offset, sill + height),
+            ]
+        };
+        match element.kind() {
+            ElementKind::Door {
+                type_id,
+                offset_along_wall,
+                ..
+            } => match self.type_by_id(*type_id).map(|t| &t.kind) {
+                Some(TypeKind::Door { width, height, .. }) => Some(rect(
+                    offset_along_wall.value(),
+                    0.0,
+                    width.value(),
+                    height.value(),
+                )),
+                _ => None,
+            },
+            ElementKind::Window {
+                type_id,
+                offset_along_wall,
+                ..
+            } => match self.type_by_id(*type_id).map(|t| &t.kind) {
+                Some(TypeKind::Window {
+                    width,
+                    height,
+                    sill_height,
+                    ..
+                }) => Some(rect(
+                    offset_along_wall.value(),
+                    sill_height.value(),
+                    width.value(),
+                    height.value(),
+                )),
+                _ => None,
+            },
+            ElementKind::WallOpening {
+                offset_along_wall,
+                sill_height,
+                shape,
+                ..
+            } => Some(
+                shape
+                    .outline()
+                    .into_iter()
+                    .map(|(u, v)| (u + offset_along_wall.value(), v + sill_height.value()))
+                    .collect(),
+            ),
             _ => None,
         }
     }
@@ -1505,6 +2032,31 @@ impl Project {
                     sill + height,
                 )
             }
+            ElementKind::WallOpening {
+                host_wall,
+                offset_along_wall,
+                sill_height,
+                shape,
+            } => {
+                validate_opening_shape(shape)?;
+                if !sill_height.is_finite() || sill_height.value() < 0.0 {
+                    return Err(err(
+                        "wall_opening.sill_height_invalid",
+                        format!(
+                            "sill height must be finite and >= 0 m, got {}",
+                            sill_height.value()
+                        ),
+                    ));
+                }
+                self.check_opening(
+                    "wall_opening",
+                    *host_wall,
+                    *offset_along_wall,
+                    shape.width_m(),
+                    sill_height.value(),
+                    sill_height.value() + shape.height_m(),
+                )
+            }
             ElementKind::Room {
                 level,
                 location,
@@ -1819,7 +2371,7 @@ impl Project {
             ));
         }
         let wall_length = self.wall_length(host_wall).unwrap_or(0.0);
-        if offset.value() + width > wall_length {
+        if offset.value() + width > wall_length + 1e-9 {
             return Err(err(
                 &format!("{prefix}.exceeds_wall_length"),
                 format!(
@@ -1829,7 +2381,7 @@ impl Project {
             ));
         }
         let wall_height = self.wall_height(host_wall).unwrap_or(0.0);
-        if top > wall_height {
+        if top > wall_height + 1e-9 {
             return Err(err(
                 &format!("{prefix}.exceeds_wall_height"),
                 format!("opening top {top} exceeds wall height {wall_height}"),
@@ -1839,49 +2391,37 @@ impl Project {
     }
 
     fn validate_openings(&self) -> Result<(), String> {
-        // Openings on the same host wall must not overlap (1D intervals).
-        let mut by_host: BTreeMap<Uuid, Vec<(f64, f64)>> = BTreeMap::new();
+        // SA-079: openings on the same host wall must not overlap in
+        // the wall plane (u along wall, v above base) — doors are
+        // sill-0 rectangles, windows their type rectangle at sill
+        // height, custom wall openings their shape outline. Touching
+        // edges are allowed; vertically disjoint openings at the same
+        // offset are fine.
+        let mut by_host: BTreeMap<Uuid, Vec<(Uuid, Vec<Uv>)>> = BTreeMap::new();
         for element in self.elements() {
-            let (host, offset) = match element.kind() {
-                ElementKind::Door {
-                    host_wall,
-                    offset_along_wall,
-                    ..
-                }
-                | ElementKind::Window {
-                    host_wall,
-                    offset_along_wall,
-                    ..
-                } => (*host_wall, offset_along_wall.value()),
-                _ => continue,
+            let Some(host) = element.kind().host_wall() else {
+                continue;
             };
-            let width = match element
-                .kind()
-                .type_id()
-                .and_then(|t| self.type_by_id(t))
-                .map(|t| &t.kind)
-            {
-                Some(TypeKind::Door { width, .. }) | Some(TypeKind::Window { width, .. }) => {
-                    width.value()
-                }
-                _ => continue, // already reported by validate_element_kind
+            let Some(polygon) = self.hosted_opening_polygon(element.id()) else {
+                continue; // already reported by validate_element_kind
             };
             by_host
                 .entry(host.value())
                 .or_default()
-                .push((offset, offset + width));
+                .push((element.id().value(), polygon));
         }
-        for (host, mut intervals) in by_host {
-            intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            for pair in intervals.windows(2) {
-                if pair[1].0 < pair[0].1 {
-                    return Err(err(
-                        "opening.overlap",
-                        format!(
-                            "openings on wall {host} overlap: [{}, {}) and [{}, {})",
-                            pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                        ),
-                    ));
+        for (host, openings) in by_host {
+            for i in 0..openings.len() {
+                for j in (i + 1)..openings.len() {
+                    if uv_polygons_overlap(&openings[i].1, &openings[j].1) {
+                        return Err(err(
+                            "opening.overlap",
+                            format!(
+                                "openings {} and {} on wall {host} overlap in the wall plane",
+                                openings[i].0, openings[j].0
+                            ),
+                        ));
+                    }
                 }
             }
         }

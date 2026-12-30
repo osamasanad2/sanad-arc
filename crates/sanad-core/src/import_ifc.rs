@@ -21,8 +21,8 @@
 use std::collections::BTreeMap;
 
 use crate::bim::{
-    BoundaryLocation, ElementKind, ElementType, Level, LevelId, MaterialId, Parameters, TypeId,
-    TypeKind,
+    BoundaryLocation, ElementKind, ElementType, Level, LevelId, MaterialId, OpeningPoint,
+    OpeningShape, Parameters, TypeId, TypeKind,
 };
 use crate::import::{
     ang, import_id, len, pt, source_params, ImportOptions, ImportPlan, ImportedElement,
@@ -501,8 +501,15 @@ impl IfcImporter {
                 self.import_opening(*id, &wall_geometry);
             }
         }
+        // SA-079: standalone IfcOpeningElement (no door/window filler)
+        // imports as a custom wall opening.
+        for id in &ids {
+            if self.entities[id].kind == "IFCOPENINGELEMENT" {
+                self.import_wall_opening(*id, &wall_geometry);
+            }
+        }
         self.builder.report.guidance.push(
-            "IFC import: walls/slabs/columns/beams/doors/windows/spaces are editable BIM; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
+            "IFC import: walls/slabs/columns/beams/doors/windows/openings/spaces are editable BIM; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
                 .into(),
         );
     }
@@ -1895,6 +1902,116 @@ impl IfcImporter {
             id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
             name,
             kind,
+            parameters: self.params(id, &entity),
+        });
+    }
+
+    /// SA-079: an IfcOpeningElement with no IfcRelFillsElement filler
+    /// is a custom wall opening. The extruded profile outline becomes
+    /// a Polygon shape (curved profiles arrive faceted, as exported);
+    /// without a readable profile the bounding rectangle is used.
+    fn import_wall_opening(&mut self, id: usize, walls: &BTreeMap<usize, WallGeom>) {
+        let entity = self.entities[&id].clone();
+        // Filled openings arrive via their door/window instead.
+        let filled = self.entities.values().any(|rel| {
+            rel.kind == "IFCRELFILLSELEMENT" && rel.args.get(4).and_then(|v| v.as_ref()) == Some(id)
+        });
+        if filled {
+            return;
+        }
+        let name = self.name_of(id, &entity);
+        let host_ref = self.entities.values().find_map(|rel| {
+            if rel.kind == "IFCRELVOIDSELEMENT"
+                && rel.args.get(5).and_then(|v| v.as_ref()) == Some(id)
+            {
+                rel.args.get(4).and_then(|v| v.as_ref())
+            } else {
+                None
+            }
+        });
+        let Some(host) = host_ref.and_then(|host| walls.get(&host).copied()) else {
+            self.builder.report.warnings.push(format!(
+                "{name}: opening has no host wall via IfcRelVoidsElement; skipped"
+            ));
+            return;
+        };
+        let solids = self.geometry(&entity);
+        let Some(solid) = solids.first() else {
+            self.unmapped(&entity, name, "opening has no readable Body geometry");
+            return;
+        };
+        // Profile outline in wall-plane (u along wall, v above base).
+        let source: &[[f64; 3]] = if solid.profile_points.len() >= 3 {
+            &solid.profile_points
+        } else {
+            &solid.vertices
+        };
+        let mut uv: Vec<(f64, f64)> = source
+            .iter()
+            .map(|v| {
+                (
+                    (v[0] - host.start[0]) * host.dir[0] + (v[1] - host.start[1]) * host.dir[1],
+                    v[2] - host.base_elevation,
+                )
+            })
+            .collect();
+        if solid.profile_points.len() < 3 {
+            // Brep fallback: unique projected vertices ordered around
+            // their centroid (bounding outline approximation).
+            uv.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            uv.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
+            if uv.len() >= 3 {
+                let n = uv.len() as f64;
+                let c = (
+                    uv.iter().map(|p| p.0).sum::<f64>() / n,
+                    uv.iter().map(|p| p.1).sum::<f64>() / n,
+                );
+                uv.sort_by(|a, b| {
+                    (a.1 - c.1)
+                        .atan2(a.0 - c.0)
+                        .partial_cmp(&(b.1 - c.1).atan2(b.0 - c.0))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+        }
+        // Drop a closing duplicate / consecutive duplicates.
+        uv.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
+        if uv.len() > 1 {
+            let (first, last) = (uv[0], uv[uv.len() - 1]);
+            if (first.0 - last.0).abs() < 1e-9 && (first.1 - last.1).abs() < 1e-9 {
+                uv.pop();
+            }
+        }
+        if uv.len() < 3 {
+            self.unmapped(&entity, name, "opening profile has fewer than 3 points");
+            return;
+        }
+        let min_u = uv.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_u = uv.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_v = uv.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let width = max_u - min_u;
+        let offset = min_u.clamp(0.0, (host.length - width).max(0.0));
+        let sill = min_v.max(0.0);
+        let points: Vec<OpeningPoint> = uv
+            .iter()
+            .map(|p| OpeningPoint {
+                u: len(p.0 - min_u),
+                v: len(p.1 - min_v),
+            })
+            .collect();
+        self.builder.elements.push(ImportedElement {
+            id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
+            name,
+            kind: ElementKind::WallOpening {
+                host_wall: host.element_id,
+                offset_along_wall: len(offset),
+                sill_height: len(sill),
+                shape: OpeningShape::Polygon { points },
+            },
             parameters: self.params(id, &entity),
         });
     }

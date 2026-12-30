@@ -313,7 +313,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 lines.push(line(id, type_id, material_id, Measure::Count, c.count));
             }
         }
-        ElementKind::Door { .. } | ElementKind::Window { .. } => {
+        ElementKind::Door { .. } | ElementKind::Window { .. } | ElementKind::WallOpening { .. } => {
             lines.push(line(
                 id,
                 type_id,
@@ -331,6 +331,10 @@ fn opening_area(project: &Project, id: ElementId) -> f64 {
     let Some(element) = project.elements().iter().find(|e| e.id() == id) else {
         return 0.0;
     };
+    // SA-079: custom openings carry their exact shape area (no type).
+    if let ElementKind::WallOpening { shape, .. } = element.kind() {
+        return shape.area_m2();
+    }
     match element
         .kind()
         .type_id()

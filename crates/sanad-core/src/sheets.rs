@@ -99,6 +99,103 @@ fn bounds_of(shapes: &[SheetShape]) -> [f64; 4] {
     }
 }
 
+/// SA-079 sheet geometry for a custom wall opening: it is a void, so
+/// clash gives it no solid, but sheets still draw it (doors/windows
+/// appear via their filler solid). `footprint` is the plan rectangle
+/// along the host wall; `outline` is the true shape outline in world
+/// (x, y, z) for elevation/section silhouettes.
+struct OpeningSheet {
+    element_id: Uuid,
+    name: String,
+    footprint: Vec<(f64, f64)>,
+    outline: Vec<(f64, f64, f64)>,
+    z_min: f64,
+    z_max: f64,
+}
+
+fn opening_sheets(project: &Project) -> Vec<OpeningSheet> {
+    let mut out = Vec::new();
+    for element in project.elements() {
+        let ElementKind::WallOpening {
+            host_wall,
+            offset_along_wall,
+            sill_height,
+            shape,
+        } = element.kind()
+        else {
+            continue;
+        };
+        let Some(host) = project.element(*host_wall) else {
+            continue;
+        };
+        let ElementKind::Wall {
+            start,
+            end,
+            base_level,
+            type_id: wall_type,
+            ..
+        } = host.kind()
+        else {
+            continue;
+        };
+        let thickness = match project.type_by_id(*wall_type).map(|t| &t.kind) {
+            Some(TypeKind::Wall { thickness, .. }) => thickness.value(),
+            _ => continue,
+        };
+        let Some(base_z) = project.level(*base_level).map(|l| l.elevation.value()) else {
+            continue;
+        };
+        let (sx, sy) = (start.x.value(), start.y.value());
+        let (dx, dy) = (end.x.value() - sx, end.y.value() - sy);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-12 {
+            continue;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let (nx, ny) = (-uy * thickness / 2.0, ux * thickness / 2.0);
+        let (a, b) = (
+            offset_along_wall.value(),
+            offset_along_wall.value() + shape.width_m(),
+        );
+        let corner = |t: f64, s: f64| (sx + ux * t + nx * s, sy + uy * t + ny * s);
+        let footprint = vec![
+            corner(a, -1.0),
+            corner(b, -1.0),
+            corner(b, 1.0),
+            corner(a, 1.0),
+        ];
+        let outline = shape
+            .outline()
+            .into_iter()
+            .map(|(u, v)| {
+                let t = a + u;
+                (sx + ux * t, sy + uy * t, base_z + sill_height.value() + v)
+            })
+            .collect();
+        out.push(OpeningSheet {
+            element_id: element.id().value(),
+            name: element.name().to_string(),
+            footprint,
+            outline,
+            z_min: base_z + sill_height.value(),
+            z_max: base_z + sill_height.value() + shape.height_m(),
+        });
+    }
+    out
+}
+
+fn opening_shape(o: &OpeningSheet, polygon: Vec<(f64, f64)>, cut: bool, depth: f64) -> SheetShape {
+    SheetShape {
+        element_id: o.element_id,
+        name: o.name.clone(),
+        kind: "wall_opening".to_string(),
+        discipline: "architecture".to_string(),
+        polygon,
+        cut,
+        depth,
+    }
+}
+
 /// Project the model for a sheet viewport.
 pub fn sheet_projection(project: &Project, view: &SheetView) -> Result<SheetProjection, String> {
     let solids = project_solids(project);
@@ -122,11 +219,17 @@ pub fn sheet_projection(project: &Project, view: &SheetView) -> Result<SheetProj
             let top = if top.is_finite() { top } else { base + 3.0 };
             // Storey band: solid must rise above the level plane and
             // start below the next level (floors sit just under it).
-            let shapes: Vec<SheetShape> = solids
+            let mut shapes: Vec<SheetShape> = solids
                 .iter()
                 .filter(|s| s.z_max > base + 1e-9 && s.z_min < top - 1e-9)
                 .map(|s| shape(s, s.footprint.clone(), false, s.z_min))
                 .collect();
+            // SA-079 custom openings draw in plan like doors/windows.
+            for o in opening_sheets(project) {
+                if o.z_max > base + 1e-9 && o.z_min < top - 1e-9 {
+                    shapes.push(opening_shape(&o, o.footprint.clone(), false, o.z_min));
+                }
+            }
             let bounds = bounds_of(&shapes);
             Ok(SheetProjection {
                 shapes,
@@ -174,6 +277,20 @@ pub fn sheet_projection(project: &Project, view: &SheetView) -> Result<SheetProj
                     )
                 })
                 .collect();
+            // SA-079: true shape outline as the silhouette.
+            for o in opening_sheets(project) {
+                let polygon: Vec<(f64, f64)> = o
+                    .outline
+                    .iter()
+                    .map(|p| (u_sign * if u_is_x { p.0 } else { p.1 }, p.2))
+                    .collect();
+                let depth = o
+                    .footprint
+                    .iter()
+                    .map(|p| depth_sign * if u_is_x { p.1 } else { p.0 })
+                    .fold(f64::MIN, |a, b| a.max(b));
+                shapes.push(opening_shape(&o, polygon, false, depth));
+            }
             shapes.sort_by(|a, b| {
                 a.depth
                     .partial_cmp(&b.depth)
@@ -229,6 +346,28 @@ pub fn sheet_projection(project: &Project, view: &SheetView) -> Result<SheetProj
                     cut,
                     if cut { 1e6 } else { -c0 },
                 ));
+            }
+            // SA-079 custom openings, same cut/beyond rule as solids.
+            for o in opening_sheets(project) {
+                let cuts: Vec<f64> = o
+                    .footprint
+                    .iter()
+                    .map(|p| if cut_is_x { p.0 } else { p.1 })
+                    .collect();
+                let (c0, c1) = (
+                    cuts.iter().fold(f64::MAX, |a, b| a.min(*b)),
+                    cuts.iter().fold(f64::MIN, |a, b| a.max(*b)),
+                );
+                if c1 < *position - 1e-9 {
+                    continue;
+                }
+                let cut = c0 <= *position && *position <= c1;
+                let polygon: Vec<(f64, f64)> = o
+                    .outline
+                    .iter()
+                    .map(|p| (if cut_is_x { p.1 } else { p.0 }, p.2))
+                    .collect();
+                shapes.push(opening_shape(&o, polygon, cut, if cut { 1e6 } else { -c0 }));
             }
             shapes.sort_by(|a, b| {
                 a.depth
@@ -351,25 +490,53 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                         host_wall,
                         offset_along_wall,
                         ..
+                    }
+                    | ElementKind::WallOpening {
+                        host_wall,
+                        offset_along_wall,
+                        ..
                     } => (*host_wall, offset_along_wall.value()),
                     _ => continue,
                 };
-                let (width, height, sill) = match element
-                    .kind()
-                    .type_id()
-                    .and_then(|id| project.type_by_id(id))
-                    .map(|t| &t.kind)
-                {
-                    Some(TypeKind::Door { width, height, .. }) => {
-                        (width.value(), height.value(), 0.0)
-                    }
-                    Some(TypeKind::Window {
-                        width,
-                        height,
-                        sill_height,
-                        ..
-                    }) => (width.value(), height.value(), sill_height.value()),
-                    _ => (0.0, 0.0, 0.0),
+                // SA-079: custom openings report bbox + sill + shape
+                // tag + exact shape area; doors/windows are rectangles.
+                let (width, height, sill, shape_tag, area) = match element.kind() {
+                    ElementKind::WallOpening {
+                        sill_height, shape, ..
+                    } => (
+                        shape.width_m(),
+                        shape.height_m(),
+                        sill_height.value(),
+                        shape.tag(),
+                        shape.area_m2(),
+                    ),
+                    _ => match element
+                        .kind()
+                        .type_id()
+                        .and_then(|id| project.type_by_id(id))
+                        .map(|t| &t.kind)
+                    {
+                        Some(TypeKind::Door { width, height, .. }) => (
+                            width.value(),
+                            height.value(),
+                            0.0,
+                            "rectangle",
+                            width.value() * height.value(),
+                        ),
+                        Some(TypeKind::Window {
+                            width,
+                            height,
+                            sill_height,
+                            ..
+                        }) => (
+                            width.value(),
+                            height.value(),
+                            sill_height.value(),
+                            "rectangle",
+                            width.value() * height.value(),
+                        ),
+                        _ => (0.0, 0.0, 0.0, "rectangle", 0.0),
+                    },
                 };
                 rows.push(vec![
                     element.name().to_string(),
@@ -383,10 +550,12 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                         .map(|h| h.name().to_string())
                         .unwrap_or_else(|| "—".into()),
                     fmt(offset),
+                    shape_tag.to_string(),
+                    fmt(area),
                 ]);
             }
             Ok(table(
-                "Door & Window Schedule",
+                "Opening Schedule",
                 &[
                     "Name",
                     "Kind",
@@ -396,6 +565,8 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                     "Sill (m)",
                     "Host Wall",
                     "Offset (m)",
+                    "Shape",
+                    "Area (m²)",
                 ],
                 rows,
             ))

@@ -53,7 +53,7 @@ export const STRINGS = {
     commandPrompt: 'Command',
     commandPlaceholder: 'Type a command (WA, DR, DI, GR, 3D, UNDO, HELP…) and press Enter',
     commandUnknown: 'Unknown command: {cmd}. Type HELP for commands.',
-    commandHelp: 'Commands: PP push/pull · WA wall · ST stair · RF roof · RP ramp · CE ceiling · DR door · WN window · CL column · FL floor · BM beam · RM room · RS separator · TG tag room · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    commandHelp: 'Commands: PP push/pull · WA wall · ST stair · RF roof · RP ramp · CE ceiling · DR door · WN window · WO wall opening · CL column · FL floor · BM beam · RM room · RS separator · TG tag room · DI dimension · GR grid · MV move · CO copy · SE select · DE delete · PA pan · 3D / 2D view · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
     darkMode: 'Dark mode', lightMode: 'Light mode', language: 'Language',
     toolsList: {
       select: { label: 'Select', hint: 'Click select (Shift adds); drag empty space: left→right window (fully inside, blue), right→left crossing (any touch, green); drag element to move' },
@@ -62,6 +62,7 @@ export const STRINGS = {
       wall: { label: 'Wall', hint: 'Click start then end (chain); Esc ends; Shift for ortho' },
       door: { label: 'Door', hint: 'Click a wall to place a hosted door' },
       window: { label: 'Window', hint: 'Click a wall to place a hosted window' },
+      wallOpening: { label: 'Wall Opening', hint: 'Pick a shape + size, then click a wall. Polygon/freeform opens the wall-face editor to draw any shape' },
       column: { label: 'Column', hint: 'Click the column position' },
       floor: {
         label: 'Floor Slab',
@@ -100,6 +101,7 @@ export const STRINGS = {
       beam: 'Beam',
       door: 'Door',
       window: 'Window',
+      wall_opening: 'Wall opening',
       room: 'Room',
       room_separator: 'Room separator',
       stair: 'Stair', roof: 'Roof', ramp: 'Ramp', ceiling: 'Ceiling', component: 'Sanad Component', mesh: 'Mesh', discipline: 'Discipline',
@@ -173,7 +175,7 @@ export const STRINGS = {
     commandPrompt: 'أمر',
     commandPlaceholder: 'اكتب أمرًا (WA، DR، DI، GR، 3D، UNDO، HELP…) واضغط Enter',
     commandUnknown: 'أمر غير معروف: {cmd}. اكتب HELP لعرض الأوامر.',
-    commandHelp: 'الأوامر: PP دفع/سحب · WA جدار · ST سلم · RF سقف · RP منحدر · CE سقف مستعار · DR باب · WN نافذة · CL عمود · FL بلاطة · BM كمرة · DI بعد · GR محور · MV نقل · CO نسخ · SE تحديد · DE حذف · PA تحريك · 3D / 2D عرض · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
+    commandHelp: 'الأوامر: PP دفع/سحب · WA جدار · ST سلم · RF سقف · RP منحدر · CE سقف مستعار · DR باب · WN نافذة · WO فتحة حائط · CL عمود · FL بلاطة · BM كمرة · DI بعد · GR محور · MV نقل · CO نسخ · SE تحديد · DE حذف · PA تحريك · 3D / 2D عرض · HOME · UNDO · REDO · SAVE · NEW · OPEN · EXPORT · DARK · LIGHT',
     darkMode: 'الوضع الليلي', lightMode: 'الوضع النهاري', language: 'اللغة',
     toolsList: {
       select: { label: 'تحديد', hint: 'انقر للتحديد؛ اسحب العنصر أو نهاية الجدار/الكمرة للنقل؛ Delete للحذف' },
@@ -182,6 +184,7 @@ export const STRINGS = {
       wall: { label: 'جدار', hint: 'انقر البداية ثم النهاية (سلسلة)؛ Esc للإنهاء؛ Shift للتعامد' },
       door: { label: 'باب', hint: 'انقر على جدار لوضع باب مستضاف' },
       window: { label: 'نافذة', hint: 'انقر على جدار لوضع نافذة مستضافة' },
+      wallOpening: { label: 'فتحة حائط', hint: 'اختر الشكل والمقاس ثم انقر على جدار. المضلع/الرسم الحر يفتح محرر واجهة الحائط لرسم أي شكل' },
       column: { label: 'عمود', hint: 'انقر موضع العمود' },
       floor: {
         label: 'بلاطة أرضية',
@@ -220,6 +223,7 @@ export const STRINGS = {
       beam: 'كمرة',
       door: 'باب',
       window: 'نافذة',
+      wall_opening: 'فتحة حائط',
       room: 'غرفة',
       room_separator: 'فاصل غرف',
       stair: 'سلم', roof: 'سقف', ramp: 'منحدر', ceiling: 'سقف مستعار', component: 'مكون سند', mesh: 'مش', discipline: 'تخصص',

@@ -163,6 +163,11 @@ impl Project {
                     host_wall,
                     offset_along_wall,
                     ..
+                }
+                | ElementKind::WallOpening {
+                    host_wall,
+                    offset_along_wall,
+                    ..
                 } => {
                     if let Some((_, s, e)) = walls.iter().find(|(id, _, _)| id == host_wall) {
                         let len = dist(*s, *e);

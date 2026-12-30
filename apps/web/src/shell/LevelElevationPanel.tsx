@@ -29,7 +29,7 @@ function primaryLevelOf(el: ElementState, elements: ElementState[]): string | nu
       || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
       || k.kind === 'component' || k.kind === 'discipline')
     return k.level;
-  if (k.kind === 'door' || k.kind === 'window') {
+  if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
     const host = elements.find((e) => e.id === k.host_wall);
     return host?.kind.kind === 'wall' ? host.kind.base_level : null;
   }

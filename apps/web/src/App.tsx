@@ -56,6 +56,12 @@ import AdkPanel from './shell/AdkPanel';
 import SheetsPanel from './shell/SheetsPanel';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
+import WallOpeningEditor from './shell/WallOpeningEditor';
+import {
+  OPENING_SHAPES, normaliseDrawn, openingArea, openingHeight, openingOutline,
+  openingShapeLabel, openingWidth, presetShape, resizeShape,
+  type OpeningShapeTag,
+} from './opening';
 import {
   SKETCH_MODES, arcPoints, chainSegments, circlePoints, rectanglePoints,
   ringSegments, CIRCLE_WALL_SEGMENTS, type SketchMode,
@@ -114,7 +120,7 @@ const SHORTCUT_TOOLS: Record<string, Tool> = {
   mi: 'mirror', tr: 'trim', cmp: 'component',
   mb: 'meshBox', mp: 'meshPlane', mc: 'meshCylinder',
   mass: 'massBox', sphere: 'massSphere', loft: 'massLoft', sweep: 'massSweep',
-  pp: 'pushPull',
+  pp: 'pushPull', wo: 'wallOpening',
 };
 
 type PlanView = { scale: number; ox: number; oy: number };
@@ -162,7 +168,7 @@ function translateKind(kind: ElementKind, offset: Point, elements: ElementState[
     case 'room': return { ...kind, location: addPt(kind.location, offset) };
     case 'room_separator':
       return { ...kind, start: addPt(kind.start, offset), end: addPt(kind.end, offset) };
-    case 'door': case 'window': {
+    case 'door': case 'window': case 'wall_opening': {
       const host = elements.find((e) => e.id === kind.host_wall);
       if (host?.kind.kind !== 'wall') return kind;
       const a = host.kind.start;
@@ -294,7 +300,8 @@ const categoryOf = (el: ElementState): Category | null =>
   : el.kind.kind === 'floor' ? 'floors'
   : el.kind.kind === 'column' ? 'columns'
   : el.kind.kind === 'beam' ? 'beams'
-  : el.kind.kind === 'door' || el.kind.kind === 'window' ? 'openings'
+  : el.kind.kind === 'door' || el.kind.kind === 'window'
+    || el.kind.kind === 'wall_opening' ? 'openings'
   : null;
 
 // SA-064 sketch-mode picker shown before drawing with wall / floor
@@ -415,6 +422,17 @@ export default function App(): JSX.Element {
   // SA-032 wall thickness edge-grip drag (preview; core on release).
   const [gripDrag, setGripDrag] = useState<{
     wallId: string; typeId: string; thickness: number;
+  } | null>(null);
+  // SA-079 custom wall opening: shape/size options + elevation editor.
+  const [openingOpts, setOpeningOpts] = useState<{
+    shape: OpeningShapeTag; width: number; height: number; sill: number;
+  }>({ shape: 'arch', width: 1.2, height: 2.4, sill: 0 });
+  const [openingEditor, setOpeningEditor] = useState<{
+    wallId: string; editId: string | null;
+  } | null>(null);
+  // SA-079 opening end-grip resize in plan (preview width; core on release).
+  const [openingGrip, setOpeningGrip] = useState<{
+    id: string; side: 'start' | 'end'; width: number; offset: number;
   } | null>(null);
   const [trimTarget, setTrimTarget] = useState<string | null>(null);
   const setSelection = useCallback((ids: string[]) => {
@@ -752,8 +770,22 @@ export default function App(): JSX.Element {
     spokenWarningsRef.current = warnings.length;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveState?.warnings?.length]);
-  const error =
+  const rawError =
     response && response.status !== 'ok' ? (response.message ?? response.status) : null;
+  // SA-079: opening validation errors get a clear Arabic rendering
+  // (core code kept for traceability); other core errors verbatim.
+  const error = rawError && lang === 'ar' ? (() => {
+    const map: [string, string][] = [
+      ['wall_opening.exceeds_wall_length', 'الفتحة تتجاوز طول الحائط — صغّر العرض أو حرّكها للداخل'],
+      ['wall_opening.exceeds_wall_height', 'الفتحة تتجاوز ارتفاع الحائط — صغّر الارتفاع أو العتبة'],
+      ['wall_opening.host_not_found', 'الحائط المضيف غير موجود'],
+      ['wall_opening.host_not_wall', 'العنصر المختار ليس حائطًا'],
+      ['opening.overlap', 'الفتحة تتداخل مع فتحة أو باب أو نافذة أخرى على نفس الحائط'],
+      ['wall_opening.', 'شكل الفتحة غير صالح'],
+    ];
+    const hit = map.find(([code]) => rawError.includes(code));
+    return hit ? `${hit[1]} (${rawError})` : rawError;
+  })() : rawError;
 
   const defaults = useMemo(() => {
     if (!state) return null;
@@ -1296,7 +1328,7 @@ export default function App(): JSX.Element {
     const ordered = [...ids].sort((a, b) => {
       const ka = state?.elements.find((e) => e.id === a)?.kind.kind;
       const kb = state?.elements.find((e) => e.id === b)?.kind.kind;
-      const rank = (k?: string) => (k === 'door' || k === 'window' ? 0 : 1);
+      const rank = (k?: string) => (k === 'door' || k === 'window' || k === 'wall_opening' ? 0 : 1);
       return rank(ka) - rank(kb);
     });
     for (const id of ordered) execute({ type: 'DeleteElement', id });
@@ -1586,7 +1618,7 @@ export default function App(): JSX.Element {
         || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
         || k.kind === 'component')
       return k.level;
-    if (k.kind === 'door' || k.kind === 'window') {
+    if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
       const host = state?.elements.find((e) => e.id === k.host_wall);
       return host?.kind.kind === 'wall' ? host.kind.base_level : null;
     }
@@ -1605,7 +1637,7 @@ export default function App(): JSX.Element {
       const wanted = new Set(selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []));
       // Auto-include host walls of selected hosted openings.
       for (const el of sources) {
-        if (wanted.has(el.id) && (el.kind.kind === 'door' || el.kind.kind === 'window'))
+        if (wanted.has(el.id) && (el.kind.kind === 'door' || el.kind.kind === 'window' || el.kind.kind === 'wall_opening'))
           wanted.add(el.kind.host_wall);
       }
       sources = sources.filter((el) => wanted.has(el.id));
@@ -1681,15 +1713,15 @@ export default function App(): JSX.Element {
     const els = state.elements.filter((el) => ids.includes(el.id));
     const idMap = new Map<string, string>();
     const ordered = [...els].sort((a, b) =>
-      ((a.kind.kind === 'door' || a.kind.kind === 'window') ? 1 : 0)
-      - ((b.kind.kind === 'door' || b.kind.kind === 'window') ? 1 : 0));
+      ((a.kind.kind === 'door' || a.kind.kind === 'window' || a.kind.kind === 'wall_opening') ? 1 : 0)
+      - ((b.kind.kind === 'door' || b.kind.kind === 'window' || b.kind.kind === 'wall_opening') ? 1 : 0));
     for (const el of ordered) {
       const newId = crypto.randomUUID();
       const res = execute({ type: 'CopyElement', source_id: el.id, new_id: newId,
         offset: { x: 0, y: 0 } });
       if (res?.status !== 'ok') return null;
       idMap.set(el.id, newId);
-      if ((el.kind.kind === 'door' || el.kind.kind === 'window')
+      if ((el.kind.kind === 'door' || el.kind.kind === 'window' || el.kind.kind === 'wall_opening')
           && idMap.has(el.kind.host_wall)) {
         execute({ type: 'UpdateElement', id: newId,
           kind: { ...el.kind, host_wall: idMap.get(el.kind.host_wall) } });
@@ -1702,7 +1734,7 @@ export default function App(): JSX.Element {
     if (!state) return;
     const els = state.elements.filter((el) => ids.includes(el.id));
     // Hosted openings ride their wall when both are selected.
-    const targets = els.filter((el) => !((el.kind.kind === 'door' || el.kind.kind === 'window')
+    const targets = els.filter((el) => !((el.kind.kind === 'door' || el.kind.kind === 'window' || el.kind.kind === 'wall_opening')
       && ids.includes(el.kind.host_wall)));
     const kinds = targets.map((el) => translateKind3D(el.kind, d, state.elements));
     if (kinds.some((k) => k === null)) { setHint(s.verticalUnsupported); return; }
@@ -1718,17 +1750,17 @@ export default function App(): JSX.Element {
     }
     const idMap = new Map<string, string>();
     const ordered = [...els].sort((a, b) =>
-      ((a.kind.kind === 'door' || a.kind.kind === 'window') ? 1 : 0)
-      - ((b.kind.kind === 'door' || b.kind.kind === 'window') ? 1 : 0));
+      ((a.kind.kind === 'door' || a.kind.kind === 'window' || a.kind.kind === 'wall_opening') ? 1 : 0)
+      - ((b.kind.kind === 'door' || b.kind.kind === 'window' || b.kind.kind === 'wall_opening') ? 1 : 0));
     for (const el of ordered) {
       const newId = crypto.randomUUID();
-      const hostedCopy = (el.kind.kind === 'door' || el.kind.kind === 'window')
+      const hostedCopy = (el.kind.kind === 'door' || el.kind.kind === 'window' || el.kind.kind === 'wall_opening')
         && idMap.has(el.kind.host_wall);
       const res = execute({ type: 'CopyElement', source_id: el.id, new_id: newId,
         offset: hostedCopy ? { x: 0, y: 0 } : { x: d.x, y: d.y } });
       if (res?.status !== 'ok') return;
       idMap.set(el.id, newId);
-      if (hostedCopy && (el.kind.kind === 'door' || el.kind.kind === 'window')) {
+      if (hostedCopy && (el.kind.kind === 'door' || el.kind.kind === 'window' || el.kind.kind === 'wall_opening')) {
         execute({ type: 'UpdateElement', id: newId,
           kind: { ...el.kind, host_wall: idMap.get(el.kind.host_wall) } });
       } else if (Math.abs(d.z) > 1e-9) {
@@ -2002,7 +2034,8 @@ export default function App(): JSX.Element {
     const kind = el.kind;
     const familyTool: Partial<Record<string, Tool>> = {
       wall: 'wall', floor: 'floor', column: 'column', beam: 'beam',
-      door: 'door', window: 'window', stair: 'stair', roof: 'roof',
+      door: 'door', window: 'window', wall_opening: 'wallOpening',
+      stair: 'stair', roof: 'roof',
       ramp: 'ramp', ceiling: 'ceiling', room_separator: 'roomSeparator',
     };
     if (kind.kind === 'component') {
@@ -2024,6 +2057,11 @@ export default function App(): JSX.Element {
       setPendingDiscipline({ entry });
       setDisciplinePoints([]);
       activateTool('discipline');
+    } else if (kind.kind === 'wall_opening') {
+      setOpeningOpts({ shape: kind.shape.shape,
+        width: openingWidth(kind.shape), height: openingHeight(kind.shape),
+        sill: kind.sill_height });
+      activateTool('wallOpening');
     } else if (familyTool[kind.kind]) {
       if ('type_id' in kind) {
         const type = typeById(kind.type_id);
@@ -2450,7 +2488,7 @@ export default function App(): JSX.Element {
     // SA-032 door/window + SA-042 Modify parity: select/move/copy/
     // mirror/trim edit directly in 3D; creation tools return to plan.
     if (next === 'grid') { openSitePlan(); return; }
-    const edit3dTools: Tool[] = ['door', 'window', 'select', 'move', 'copy', 'mirror', 'trim', 'pan', 'pushPull'];
+    const edit3dTools: Tool[] = ['door', 'window', 'wallOpening', 'select', 'move', 'copy', 'mirror', 'trim', 'pan', 'pushPull'];
     if (viewMode === '3d' && !edit3dTools.includes(next)) {
       const plan = openViews.find((v) => v.kind === 'floorPlan');
       if (plan) setActiveViewId(plan.id);
@@ -2620,7 +2658,8 @@ export default function App(): JSX.Element {
     const cmd = raw.trim().toUpperCase();
     const toolCommands: Record<string, Tool> = {
       WA: 'wall', WALL: 'wall', DR: 'door', DOOR: 'door', WN: 'window',
-      WINDOW: 'window', CL: 'column', COLUMN: 'column', FL: 'floor',
+      WINDOW: 'window', WO: 'wallOpening', OPENING: 'wallOpening',
+      WALLOPENING: 'wallOpening', CL: 'column', COLUMN: 'column', FL: 'floor',
       FLOOR: 'floor', BM: 'beam', BEAM: 'beam', DI: 'dimension',
       DIMENSION: 'dimension', DIM: 'dimension', GR: 'grid', GRID: 'grid',
       MV: 'move', MOVE: 'move', CO: 'copy', COPY: 'copy', SE: 'select',
@@ -2874,7 +2913,7 @@ export default function App(): JSX.Element {
         || k.kind === 'room_separator' || k.kind === 'roof' || k.kind === 'ceiling'
         || k.kind === 'component' || k.kind === 'discipline')
       return k.level === activeLevelId;
-    if (k.kind === 'door' || k.kind === 'window') {
+    if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
       const host = state.elements.find((e) => e.id === k.host_wall);
       return host?.kind.kind === 'wall' && host.kind.base_level === activeLevelId;
     }
@@ -2901,14 +2940,15 @@ export default function App(): JSX.Element {
     if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'room_separator'
         || k.kind === 'stair' || k.kind === 'ramp') return [[k.start, k.end]];
     if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') return poly(k.boundary);
-    if (k.kind === 'door' || k.kind === 'window') {
+    if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
       const host = state?.elements.find((e) => e.id === k.host_wall);
       if (host?.kind.kind !== 'wall') return [];
       const a = host.kind.start; const b = host.kind.end;
       const len = dist(a, b) || 1;
       const ux = (b.x - a.x) / len; const uy = (b.y - a.y) / len;
-      const type = typeById(k.type_id);
-      const width = type && 'width' in type.kind ? type.kind.width : 0.9;
+      const type = k.kind === 'wall_opening' ? undefined : typeById(k.type_id);
+      const width = k.kind === 'wall_opening' ? openingWidth(k.shape)
+        : type && 'width' in type.kind ? type.kind.width : 0.9;
       return [[
         { x: a.x + ux * k.offset_along_wall, y: a.y + uy * k.offset_along_wall },
         { x: a.x + ux * (k.offset_along_wall + width),
@@ -2984,10 +3024,12 @@ export default function App(): JSX.Element {
     const els = state.elements.filter(elementVisible);
     for (const el of els) {
       const k = el.kind;
-      if (k.kind === 'door' || k.kind === 'window') {
+      if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
         const host = state.elements.find((e) => e.id === k.host_wall);
-        const type = typeById(k.type_id);
-        if (host?.kind.kind === 'wall' && type && 'width' in type.kind) {
+        const type = k.kind === 'wall_opening' ? undefined : typeById(k.type_id);
+        const oWidth = k.kind === 'wall_opening' ? openingWidth(k.shape)
+          : type && 'width' in type.kind ? type.kind.width : 0;
+        if (host?.kind.kind === 'wall' && oWidth > 0) {
           const a = host.kind.start;
           const b = host.kind.end;
           const len = dist(a, b);
@@ -2995,8 +3037,8 @@ export default function App(): JSX.Element {
           const uy = (b.y - a.y) / len;
           const segA = { x: a.x + ux * k.offset_along_wall, y: a.y + uy * k.offset_along_wall };
           const segB = {
-            x: a.x + ux * (k.offset_along_wall + type.kind.width),
-            y: a.y + uy * (k.offset_along_wall + type.kind.width),
+            x: a.x + ux * (k.offset_along_wall + oWidth),
+            y: a.y + uy * (k.offset_along_wall + oWidth),
           };
           if (segmentProjection(p, segA, segB).d <= tol) return el;
         }
@@ -3444,13 +3486,14 @@ export default function App(): JSX.Element {
       if (res?.status === 'ok') setGridStart(null);
       return;
     }
-    if (!defaultsReady || !defaults) {
+    // SA-079 wall opening needs only an existing host wall (no type).
+    if (tool !== 'wallOpening' && (!defaultsReady || !defaults)) {
       setHint(t.hintDefaultsFirst);
       return;
     }
     const p = snap(raw, e.shiftKey);
-    const baseId = baseLevelId ?? defaults.l0!.id;
-    const topId = topLevelId ?? defaults.l1!.id;
+    const baseId = baseLevelId ?? defaults?.l0?.id ?? '';
+    const topId = topLevelId ?? defaults?.l1?.id ?? '';
     if (tool === 'wall') {
       // SA-064: wall sketch modes. Rectangle/circle/arc create real
       // straight wall segments (circle/arc segmented — core walls
@@ -3675,6 +3718,24 @@ export default function App(): JSX.Element {
         name: tool === 'door' ? 'Door' : 'Window',
         kind: { kind: tool, type_id: type.id, host_wall: near.wall.id, offset_along_wall: offset },
       });
+    } else if (tool === 'wallOpening') {
+      const near = nearestWall(raw);
+      if (!near || near.d > 0.4) { setHint(t.hintClickWall); return; }
+      if (openingOpts.shape === 'polygon' || openingOpts.shape === 'freeform') {
+        setOpeningEditor({ wallId: near.wall.id, editId: null });
+        return;
+      }
+      const shape = presetShape(openingOpts.shape,
+        Math.max(0.05, openingOpts.width), Math.max(0.05, openingOpts.height));
+      const offset = Math.round((near.offset - openingWidth(shape) / 2) * 100) / 100;
+      const newId = crypto.randomUUID();
+      const res = execute({
+        type: 'AddBimElement', id: newId, name: 'Wall Opening',
+        kind: { kind: 'wall_opening', host_wall: near.wall.id,
+          offset_along_wall: offset, sill_height: Math.max(0, openingOpts.sill),
+          shape },
+      });
+      if (res?.status === 'ok') setSelection([newId]);
     } else if (tool === 'column') {
       execute({
         type: 'AddBimElement', id: crypto.randomUUID(), name: 'Column',
@@ -3737,6 +3798,28 @@ export default function App(): JSX.Element {
     const raw = toPlan(px, py);
     setHint(null);
     if (tool === 'select' || tool === 'move') {
+      // SA-079 end grips on a selected wall opening resize its width.
+      const tolOpen = Math.max(0.15, 10 / view.scale);
+      for (const el of state.elements.filter(
+        (e) => e.kind.kind === 'wall_opening' && selectedIds.includes(e.id))) {
+        if (el.kind.kind !== 'wall_opening') continue;
+        const okind = el.kind;
+        const host = state.elements.find((e) => e.id === okind.host_wall);
+        if (host?.kind.kind !== 'wall') continue;
+        const { start, end } = host.kind;
+        const len = dist(start, end) || 1;
+        const ux = (end.x - start.x) / len; const uy = (end.y - start.y) / len;
+        const w = openingWidth(el.kind.shape);
+        for (const [side, along] of [['start', el.kind.offset_along_wall],
+            ['end', el.kind.offset_along_wall + w]] as const) {
+          const grip = { x: start.x + ux * along, y: start.y + uy * along };
+          if (dist(raw, grip) <= tolOpen) {
+            setOpeningGrip({ id: el.id, side, width: w,
+              offset: el.kind.offset_along_wall });
+            return;
+          }
+        }
+      }
       // SA-032 thickness edge grips on selected walls.
       const tolGrip = Math.max(0.15, 10 / view.scale);
       for (const el of state.elements.filter(
@@ -3807,6 +3890,31 @@ export default function App(): JSX.Element {
       const dy = py - panRef.current.py;
       if (Math.abs(dx) + Math.abs(dy) > 3) panRef.current.moved = true;
       setView({ ...panRef.current.view, ox: panRef.current.view.ox + dx, oy: panRef.current.view.oy + dy });
+      return;
+    }
+    if (openingGrip && state) {
+      const rawGrip = toPlan(px, py);
+      const el = state.elements.find((e) => e.id === openingGrip.id);
+      if (el?.kind.kind === 'wall_opening') {
+        const okind = el.kind;
+        const host = state.elements.find((e) => e.id === okind.host_wall);
+        if (host?.kind.kind === 'wall') {
+          const proj = segmentProjection(rawGrip, host.kind.start, host.kind.end);
+          const along = Math.round(proj.t
+            * dist(host.kind.start, host.kind.end) * 20) / 20;
+          const origW = openingWidth(el.kind.shape);
+          if (openingGrip.side === 'end') {
+            setOpeningGrip({ ...openingGrip,
+              width: Math.max(0.1, Math.round((along - el.kind.offset_along_wall) * 100) / 100) });
+          } else {
+            const right = el.kind.offset_along_wall + origW;
+            const offset = Math.min(along, right - 0.1);
+            setOpeningGrip({ ...openingGrip, offset: Math.round(offset * 100) / 100,
+              width: Math.round((right - offset) * 100) / 100 });
+          }
+        }
+      }
+      setCursor(rawGrip);
       return;
     }
     if (gripDrag && state) {
@@ -3912,6 +4020,19 @@ export default function App(): JSX.Element {
           : 'Move to push/pull, then click — or type a distance + Enter. Esc cancels.');
       }
     }
+    if (openingGrip) {
+      const finished = openingGrip;
+      setOpeningGrip(null);
+      suppressClickRef.current = true;
+      const el = state?.elements.find((e) => e.id === finished.id);
+      if (el?.kind.kind === 'wall_opening') {
+        execute({ type: 'UpdateElement', id: finished.id, kind: {
+          ...el.kind, offset_along_wall: finished.offset,
+          shape: resizeShape(el.kind.shape, finished.width,
+            openingHeight(el.kind.shape)),
+        } });
+      }
+    }
     if (gripDrag) {
       const finished = gripDrag;
       setGripDrag(null);
@@ -4007,6 +4128,13 @@ export default function App(): JSX.Element {
       if (type && 'height' in type.kind) {
         rows.push([t.props.size, `${uLen(type.kind.width)} × ${uLen(type.kind.height)}`]);
       }
+      rows.push([t.props.offset, uLen(k.offset_along_wall)]);
+    }
+    if (k.kind === 'wall_opening') {
+      rows.push([t.props.shape, openingShapeLabel(k.shape.shape, lang === 'ar')]);
+      rows.push([t.props.size,
+        `${uLen(openingWidth(k.shape))} × ${uLen(openingHeight(k.shape))}`]);
+      rows.push([t.props.area, uArea(openingArea(k.shape))]);
       rows.push([t.props.offset, uLen(k.offset_along_wall)]);
     }
     if (k.kind === 'column') {
@@ -4263,6 +4391,11 @@ export default function App(): JSX.Element {
         onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
         onRenameProject={(name) => execute({ type: 'RenameProject', name })}
         onAddMaterial={() => setMaterialsOpen(true)}
+        onEditOpeningShape={(id) => {
+          const el = state?.elements.find((e) => e.id === id);
+          if (el?.kind.kind === 'wall_opening')
+            setOpeningEditor({ wallId: el.kind.host_wall, editId: id });
+        }}
         liveDims={liveDims} onLiveDim={commitLiveDim}
         activeViewName={activeView ? viewName(activeView) : s.none}
         scaleLabel={scalePreset.label} />
@@ -5058,6 +5191,47 @@ export default function App(): JSX.Element {
             </select>
           </label>
         )}
+        {hasProject && tool === 'wallOpening' && (
+          <>
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">{lang === 'ar' ? 'الشكل' : 'Shape'}:</span>
+              <select value={openingOpts.shape} aria-label={lang === 'ar' ? 'شكل الفتحة' : 'Opening shape'}
+                onChange={(e) => setOpeningOpts((o) => ({
+                  ...o, shape: e.target.value as OpeningShapeTag }))}
+                className="rounded border border-slate-300 bg-white px-1.5 py-0.5">
+                {OPENING_SHAPES.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {openingShapeLabel(tag, lang === 'ar')}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {openingOpts.shape !== 'polygon' && openingOpts.shape !== 'freeform' && (
+              <>
+                {([['width', lang === 'ar' ? 'العرض' : 'Width'],
+                   ['height', lang === 'ar' ? 'الارتفاع' : 'Height'],
+                   ['sill', lang === 'ar' ? 'العتبة' : 'Sill']] as const)
+                  .filter(([key]) => openingOpts.shape !== 'circle' || key !== 'height')
+                  .map(([key, label]) => (
+                    <label key={key} className="flex items-center gap-1.5">
+                      <span className="text-slate-500">{label} (m):</span>
+                      <input type="number" step={0.05} min={0} dir="ltr"
+                        aria-label={label} value={openingOpts[key]}
+                        onChange={(e) => setOpeningOpts((o) => ({
+                          ...o, [key]: Number(e.target.value) }))}
+                        className="w-[4.5rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+                    </label>
+                  ))}
+              </>
+            )}
+            {(openingOpts.shape === 'polygon' || openingOpts.shape === 'freeform') && (
+              <span className="text-slate-500">
+                {lang === 'ar' ? 'انقر على جدار لفتح محرر الواجهة ورسم الشكل'
+                  : 'Click a wall to open the wall-face editor and draw the shape'}
+              </span>
+            )}
+          </>
+        )}
         {hasProject && viewMode === '2d' && (
           <label className="flex items-center gap-1.5 rounded-lg border-2 border-cyan-600 bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-900">
             <span>{s.activeLevel}:</span>
@@ -5331,9 +5505,15 @@ export default function App(): JSX.Element {
                   onEditRotate={edit3dRotate} onEditMirror={edit3dMirror}
                   onEditScale={edit3dScale} onWallGrip={edit3dWallGrip}
                   onTrimPick={edit3dTrim}
-                  hint={tool === 'door' || tool === 'window' || tool === 'pushPull' ? t.toolsList[tool].hint : s.edit3dHint}
-                  placementTool={tool === 'door' || tool === 'window' ? tool : null}
-                  openingSize={(() => {
+                  hint={tool === 'door' || tool === 'window' || tool === 'wallOpening' || tool === 'pushPull' ? t.toolsList[tool].hint : s.edit3dHint}
+                  placementTool={tool === 'door' || tool === 'window' || tool === 'wallOpening' ? tool : null}
+                  openingSize={tool === 'wallOpening' ? {
+                      width: Math.max(0.05, openingOpts.width),
+                      height: openingOpts.shape === 'circle'
+                        ? Math.max(0.05, openingOpts.width)
+                        : Math.max(0.05, openingOpts.height),
+                      sill: Math.max(0, openingOpts.sill),
+                    } : (() => {
                     const type = (tool === 'door' || tool === 'window') ? chosenType(tool) : undefined;
                     return type && 'width' in type.kind ? {
                       width: type.kind.width,
@@ -5342,6 +5522,25 @@ export default function App(): JSX.Element {
                     } : undefined;
                   })()}
                   onPlaceOpening={(wallId, offset) => {
+                    if (tool === 'wallOpening') {
+                      if (openingOpts.shape === 'polygon'
+                          || openingOpts.shape === 'freeform') {
+                        setOpeningEditor({ wallId, editId: null });
+                        return;
+                      }
+                      const shape = presetShape(openingOpts.shape,
+                        Math.max(0.05, openingOpts.width),
+                        Math.max(0.05, openingOpts.height));
+                      const newId = crypto.randomUUID();
+                      const res = execute({
+                        type: 'AddBimElement', id: newId, name: 'Wall Opening',
+                        kind: { kind: 'wall_opening', host_wall: wallId,
+                          offset_along_wall: offset,
+                          sill_height: Math.max(0, openingOpts.sill), shape },
+                      });
+                      if (res?.status === 'ok') setSelection([newId]);
+                      return;
+                    }
                     if (tool !== 'door' && tool !== 'window') return;
                     const type = chosenType(tool);
                     if (!type) return;
@@ -5357,7 +5556,8 @@ export default function App(): JSX.Element {
                   onDragOpening={(openingId, offset) => {
                     const opening = state?.elements.find((el) => el.id === openingId);
                     if (!opening || (opening.kind.kind !== 'door'
-                        && opening.kind.kind !== 'window')) return;
+                        && opening.kind.kind !== 'window'
+                        && opening.kind.kind !== 'wall_opening')) return;
                     execute({
                       type: 'UpdateElement', id: openingId,
                       kind: { ...opening.kind, offset_along_wall: offset },
@@ -5761,29 +5961,58 @@ export default function App(): JSX.Element {
                         </g>
                       );
                     }
-                    if (k.kind === 'door' || k.kind === 'window') {
+                    if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
                       const host = state!.elements.find((e) => e.id === k.host_wall);
-                      const type = typeById(k.type_id);
+                      const type = k.kind === 'wall_opening' ? undefined : typeById(k.type_id);
                       const hostKind = host && drag && drag.id === host.id && drag.mode !== 'copy'
                         ? drag.previewKind : host?.kind;
-                      if (!host || hostKind?.kind !== 'wall' || !type || !('width' in type.kind)) return null;
+                      const gripPreview = k.kind === 'wall_opening'
+                        && openingGrip?.id === el.id ? openingGrip : null;
+                      const oWidth = gripPreview ? gripPreview.width
+                        : k.kind === 'wall_opening' ? openingWidth(k.shape)
+                        : type && 'width' in type.kind ? type.kind.width : 0;
+                      const oOffset = gripPreview ? gripPreview.offset
+                        : k.offset_along_wall;
+                      if (!host || hostKind?.kind !== 'wall' || oWidth <= 0) return null;
                       const a = hostKind.start;
                       const b = hostKind.end;
                       const len = dist(a, b);
                       const ux = (b.x - a.x) / len;
                       const uy = (b.y - a.y) / len;
-                      const p1 = toScreen({ x: a.x + ux * k.offset_along_wall, y: a.y + uy * k.offset_along_wall });
-                      const p2 = toScreen({
-                        x: a.x + ux * (k.offset_along_wall + type.kind.width),
-                        y: a.y + uy * (k.offset_along_wall + type.kind.width),
+                      const nx = -uy; const ny = ux;
+                      const at = (along: number, side: number) => toScreen({
+                        x: a.x + ux * along + nx * side,
+                        y: a.y + uy * along + ny * side,
                       });
+                      const p1 = at(oOffset, 0);
+                      const p2 = at(oOffset + oWidth, 0);
+                      const half = wallThickness(host) / 2;
                       const gapPx = Math.max(3, wallThickness(host) * view.scale + 2);
+                      const color = isSel ? '#dc2626'
+                        : k.kind === 'door' ? '#b45309'
+                        : k.kind === 'window' ? '#0284c7' : '#7c3aed';
                       return (
                         <g key={itemKey}>
+                          {/* Real plan gap through the wall + jamb lines. */}
                           <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} stroke="#ffffff" strokeWidth={gapPx} />
+                          {[oOffset, oOffset + oWidth].map((along) => {
+                            const j1 = at(along, -half); const j2 = at(along, half);
+                            return <line key={along} x1={j1.x} y1={j1.y} x2={j2.x} y2={j2.y}
+                              stroke={color} strokeWidth={1.6} />;
+                          })}
                           <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
-                            stroke={isSel ? '#dc2626' : k.kind === 'door' ? '#b45309' : '#0284c7'}
+                            stroke={color}
                             strokeWidth={2} strokeDasharray={k.kind === 'window' ? '4 2' : undefined} />
+                          {k.kind === 'wall_opening' && (
+                            <text x={(p1.x + p2.x) / 2} y={(p1.y + p2.y) / 2 - gapPx / 2 - 3}
+                              textAnchor="middle" fontSize={10} fontWeight={600} fill={color}>
+                              {openingShapeLabel(k.shape.shape, lang === 'ar')} {uLen(oWidth)}×{uLen(openingHeight(k.shape))}
+                            </text>
+                          )}
+                          {isSel && k.kind === 'wall_opening' && [p1, p2].map((gp, gi) => (
+                            <rect key={gi} x={gp.x - 5} y={gp.y - 5} width={10} height={10}
+                              fill="#ffffff" stroke="#dc2626" strokeWidth={1.8} />
+                          ))}
                         </g>
                       );
                     }
@@ -6492,6 +6721,75 @@ export default function App(): JSX.Element {
           ))}
         </div>
       )}
+      {openingEditor && state && (() => {
+        const wall = state.elements.find((e) => e.id === openingEditor.wallId);
+        if (!wall || wall.kind.kind !== 'wall') return null;
+        const wk = wall.kind;
+        const wallLength = dist(wk.start, wk.end);
+        const baseElev = levelById(wk.base_level)?.elevation ?? 0;
+        const wallHeight = wk.top_level
+          ? (levelById(wk.top_level)?.elevation ?? baseElev + 3) - baseElev
+          : (wk.unconnected_height ?? 3);
+        const editEl = openingEditor.editId
+          ? state.elements.find((e) => e.id === openingEditor.editId) : undefined;
+        const editKind = editEl?.kind.kind === 'wall_opening' ? editEl.kind : null;
+        const shapeTag = editKind && (editKind.shape.shape === 'polygon'
+          || editKind.shape.shape === 'freeform') ? editKind.shape.shape
+          : (openingOpts.shape === 'freeform' ? 'freeform' : 'polygon');
+        const existing = state.elements
+          .filter((e) => e.id !== openingEditor.editId
+            && (e.kind.kind === 'door' || e.kind.kind === 'window'
+              || e.kind.kind === 'wall_opening')
+            && e.kind.host_wall === wall.id)
+          .map((e) => {
+            const k = e.kind as Extract<ElementKind,
+              { kind: 'door' | 'window' | 'wall_opening' }>;
+            if (k.kind === 'wall_opening') return {
+              id: e.id, label: e.name,
+              outline: openingOutline(k.shape).map((pt) => ({
+                u: k.offset_along_wall + pt.u, v: k.sill_height + pt.v })),
+            };
+            const ty = typeById(k.type_id);
+            const w = ty && 'width' in ty.kind ? ty.kind.width : 0.9;
+            const h = ty && 'height' in ty.kind ? ty.kind.height : 2.1;
+            const sill = ty?.kind.family === 'window' ? ty.kind.sill_height : 0;
+            return { id: e.id, label: e.name, outline: [
+              { u: k.offset_along_wall, v: sill },
+              { u: k.offset_along_wall + w, v: sill },
+              { u: k.offset_along_wall + w, v: sill + h },
+              { u: k.offset_along_wall, v: sill + h }] };
+          });
+        const initial = editKind
+          ? openingOutline(editKind.shape).map((pt) => ({
+              u: editKind.offset_along_wall + pt.u,
+              v: editKind.sill_height + pt.v }))
+          : [];
+        return (
+          <WallOpeningEditor ar={lang === 'ar'} wallName={wall.name}
+            wallLength={wallLength} wallHeight={wallHeight}
+            existing={existing} initial={initial} shapeTag={shapeTag}
+            onCancel={() => setOpeningEditor(null)}
+            onApply={(pts) => {
+              const drawn = normaliseDrawn(shapeTag, pts);
+              const kind = { kind: 'wall_opening' as const,
+                host_wall: wall.id, offset_along_wall: drawn.offset,
+                sill_height: drawn.sill, shape: drawn.shape };
+              if (openingEditor.editId) {
+                const res = execute({ type: 'UpdateElement',
+                  id: openingEditor.editId, kind });
+                if (res?.status === 'ok') setOpeningEditor(null);
+              } else {
+                const newId = crypto.randomUUID();
+                const res = execute({ type: 'AddBimElement', id: newId,
+                  name: 'Wall Opening', kind });
+                if (res?.status === 'ok') {
+                  setSelection([newId]);
+                  setOpeningEditor(null);
+                }
+              }
+            }} />
+        );
+      })()}
       {customiseOpen && (
         <CustomiseDialog lang={lang} s={s} layout={layout}
           onChange={(next) => {

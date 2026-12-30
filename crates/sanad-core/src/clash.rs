@@ -147,9 +147,12 @@ pub fn element_solid(project: &Project, element: &Element) -> Option<Solid> {
         .and_then(|id| project.type_by_id(id))
         .map(|t| &t.kind);
     let (footprint, z_min, z_max) = match element.kind() {
-        ElementKind::Generic | ElementKind::Room { .. } | ElementKind::RoomSeparator { .. } => {
-            return None
-        }
+        // SA-079: a custom wall opening is a pure void (no filler),
+        // so it has no solid and never clashes — including vs its host.
+        ElementKind::Generic
+        | ElementKind::Room { .. }
+        | ElementKind::RoomSeparator { .. }
+        | ElementKind::WallOpening { .. } => return None,
         ElementKind::Wall {
             start,
             end,

@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
-import type { AnalysisOverlay } from './model';
+import type { AnalysisOverlay, OpeningShape } from './model';
+import { openingHeight, openingOutline, openingWidth } from './opening';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { uLen } from './units';
 
@@ -44,6 +45,8 @@ type ElementKind =
       elevation_offset: number;
     }
   | { kind: 'door' | 'window'; type_id: string; host_wall: string; offset_along_wall: number }
+  | { kind: 'wall_opening'; host_wall: string; offset_along_wall: number;
+      sill_height: number; shape: OpeningShape }
   | { kind: 'room'; level: string; location: Point; upper_limit: string | null;
       limit_offset: number; boundary_location: string }
   | { kind: 'room_separator'; level: string; start: Point; end: Point }
@@ -292,7 +295,7 @@ export default function View3D({
     indices: number[] } | null) => void;
   onMeshDrag?: (id: string, delta: { x: number; y: number; z: number }, indices?: number[]) => void;
   /** SA-032: place hosted door/window by clicking a wall face in 3D. */
-  placementTool?: 'door' | 'window' | null;
+  placementTool?: 'door' | 'window' | 'wallOpening' | null;
   openingSize?: { width: number; height: number; sill: number };
   onPlaceOpening?: (wallId: string, offsetAlongWall: number) => void;
   onDragOpening?: (openingId: string, offsetAlongWall: number) => void;
@@ -827,6 +830,11 @@ export default function View3D({
       sill: number; offset: number; moved: boolean; copy: boolean; startOffset: number;
     } | null = null;
     const openingDims = (opening: ElementState) => {
+      if (opening.kind.kind === 'wall_opening') return {
+        width: openingWidth(opening.kind.shape),
+        height: openingHeight(opening.kind.shape),
+        sill: opening.kind.sill_height,
+      };
       if (opening.kind.kind !== 'door' && opening.kind.kind !== 'window') return null;
       const type = placementRef.current.state.types
         .find((t) => t.id === (opening.kind as { type_id: string }).type_id);
@@ -1050,7 +1058,8 @@ export default function View3D({
       }
       const id = idOfHit(hit);
       const opening = placementRef.current.state.elements.find((el) => el.id === id);
-      if (opening && (opening.kind.kind === 'door' || opening.kind.kind === 'window')
+      if (opening && (opening.kind.kind === 'door' || opening.kind.kind === 'window'
+          || opening.kind.kind === 'wall_opening')
           && (edit.editTool === 'select' || edit.editTool === 'move' || edit.editTool === 'copy')) {
         const wall = wallOf(opening.kind.host_wall);
         const dims = openingDims(opening);
@@ -2086,31 +2095,110 @@ function buildModel(
       const openings = state.elements
         .filter(
           (o) =>
-            (o.kind.kind === 'door' || o.kind.kind === 'window') && o.kind.host_wall === el.id,
+            (o.kind.kind === 'door' || o.kind.kind === 'window'
+              || o.kind.kind === 'wall_opening') && o.kind.host_wall === el.id,
         )
         .map((o) => {
+          if (o.kind.kind === 'wall_opening') {
+            return { id: o.id, kind: o.kind.kind, offset: o.kind.offset_along_wall,
+              width: openingWidth(o.kind.shape),
+              oHeight: openingHeight(o.kind.shape),
+              sill: o.kind.sill_height, shape: o.kind.shape as OpeningShape | undefined };
+          }
           const ok = o.kind as Extract<ElementKind, { kind: 'door' | 'window' }>;
           const ot = typeById(ok.type_id);
           const width = ot && 'width' in ot.kind ? ot.kind.width : 0;
           const oHeight = ot && 'height' in ot.kind ? ot.kind.height : 0;
           const sill = ot?.kind.family === 'window' ? ot.kind.sill_height : 0;
-          return { id: o.id, kind: ok.kind, offset: ok.offset_along_wall, width, oHeight, sill };
+          return { id: o.id, kind: ok.kind, offset: ok.offset_along_wall, width, oHeight, sill,
+            shape: undefined as OpeningShape | undefined };
         })
         .sort((a, b) => a.offset - b.offset);
+      // SA-079: a wall with custom openings is one extruded solid with
+      // real holes cut through its thickness (shape outlines as holes;
+      // arch/circle faceted), not a decal on a solid box.
+      const hasCustom = openings.some((o) => o.kind === 'wall_opening');
+      if (hasCustom) {
+        const wallShape = new THREE.Shape();
+        wallShape.moveTo(0, 0);
+        wallShape.lineTo(length, 0);
+        wallShape.lineTo(length, height);
+        wallShape.lineTo(0, height);
+        wallShape.closePath();
+        for (const o of openings) {
+          const hole = new THREE.Path();
+          const outline = o.shape ? openingOutline(o.shape) : [
+            { u: 0, v: 0 }, { u: o.width, v: 0 },
+            { u: o.width, v: o.oHeight }, { u: 0, v: o.oHeight }];
+          outline.forEach((pt, i) => {
+            const x = o.offset + pt.u;
+            const y = o.sill + pt.v;
+            if (i === 0) hole.moveTo(x, y); else hole.lineTo(x, y);
+          });
+          hole.closePath();
+          wallShape.holes.push(hole);
+        }
+        const geo = new THREE.ExtrudeGeometry(wallShape, {
+          depth: thickness, bevelEnabled: false,
+        });
+        const mesh = new THREE.Mesh(geo,
+          appearanceMaterial(el.id, length, height, selected)
+            ?? material(wallKind, selected));
+        mesh.position.z = -thickness / 2;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.userData.elementId = el.id;
+        group.add(mesh);
+      }
 
       let cursor = 0;
       for (const opening of openings) {
-        const side = opening.offset - cursor;
-        box(group, el.id, wallKind, selected, side, height, thickness,
-          cursor + side / 2, height / 2, 0);
         const cx = opening.offset + opening.width / 2;
-        // Sill piece below, lintel above; glazed/door leaf inset in between.
-        box(group, opening.id, wallKind, selectedSet.has(opening.id),
-          opening.width, opening.sill, thickness, cx, opening.sill / 2, 0);
-        const lintelBase = opening.sill + opening.oHeight;
-        box(group, opening.id, wallKind, selectedSet.has(opening.id),
-          opening.width, height - lintelBase, thickness,
-          cx, lintelBase + (height - lintelBase) / 2, 0);
+        if (!hasCustom) {
+          const side = opening.offset - cursor;
+          box(group, el.id, wallKind, selected, side, height, thickness,
+            cursor + side / 2, height / 2, 0);
+          // Sill piece below, lintel above; glazed/door leaf inset in between.
+          box(group, opening.id, wallKind, selectedSet.has(opening.id),
+            opening.width, opening.sill, thickness, cx, opening.sill / 2, 0);
+          const lintelBase = opening.sill + opening.oHeight;
+          box(group, opening.id, wallKind, selectedSet.has(opening.id),
+            opening.width, height - lintelBase, thickness,
+            cx, lintelBase + (height - lintelBase) / 2, 0);
+        }
+        if (opening.kind === 'wall_opening' && opening.shape) {
+          // Outline edges on both faces + invisible pick surface inside
+          // the real hole (opacity 0: the opening stays truly open).
+          const outline = openingOutline(opening.shape);
+          const openingSelected = selectedSet.has(opening.id);
+          for (const zSign of [-1, 1]) {
+            const pts = outline.map((pt) => new THREE.Vector3(
+              opening.offset + pt.u, opening.sill + pt.v,
+              zSign * (thickness / 2 + 0.002)));
+            const loop = new THREE.LineLoop(
+              new THREE.BufferGeometry().setFromPoints(pts),
+              new THREE.LineBasicMaterial({
+                color: openingSelected ? 0xdc2626 : 0x7c3aed }));
+            loop.raycast = () => undefined;
+            group.add(loop);
+          }
+          const pickShape = new THREE.Shape();
+          outline.forEach((pt, i) => {
+            if (i === 0) pickShape.moveTo(pt.u, pt.v);
+            else pickShape.lineTo(pt.u, pt.v);
+          });
+          pickShape.closePath();
+          const pick = new THREE.Mesh(
+            new THREE.ShapeGeometry(pickShape),
+            new THREE.MeshBasicMaterial({
+              transparent: true, opacity: 0, depthWrite: false,
+              side: THREE.DoubleSide }));
+          pick.position.set(opening.offset, opening.sill, 0);
+          pick.userData.elementId = opening.id;
+          group.add(pick);
+          cursor = opening.offset + opening.width;
+          continue;
+        }
         // Leaf/glass inset, framed: aluminum frame + mullion for
         // windows; wood leaf with raised panels + brass handles for
         // doors. All detail parts carry the opening's elementId.
@@ -2170,9 +2258,11 @@ function buildModel(
         }
         cursor = opening.offset + opening.width;
       }
-      const tail = length - cursor;
-      box(group, el.id, wallKind, selected, tail, height, thickness,
-        cursor + tail / 2, height / 2, 0);
+      if (!hasCustom) {
+        const tail = length - cursor;
+        box(group, el.id, wallKind, selected, tail, height, thickness,
+          cursor + tail / 2, height / 2, 0);
+      }
       if (wallKind === 'curtain') {
         // SA-055 editable mullion/transom grid (type parameters,
         // defaults 1.5 / 1.2 m); mullions skip door openings so a

@@ -158,6 +158,7 @@ fn primary_measure(kind: &ElementKind) -> Option<Measure> {
         }
         ElementKind::Door { .. }
         | ElementKind::Window { .. }
+        | ElementKind::WallOpening { .. }
         | ElementKind::Stair { .. }
         | ElementKind::Component { .. } => Measure::Count,
         ElementKind::Discipline { .. } => Measure::Length,
@@ -443,6 +444,11 @@ fn opening_center(project: &Project, id: ElementId) -> Option<([f64; 2], [f64; 2
             host_wall,
             offset_along_wall,
             ..
+        }
+        | ElementKind::WallOpening {
+            host_wall,
+            offset_along_wall,
+            ..
         } => (*host_wall, offset_along_wall.value()),
         _ => return None,
     };
@@ -459,21 +465,27 @@ fn opening_center(project: &Project, id: ElementId) -> Option<([f64; 2], [f64; 2
         (end.x.value() - start.x.value()) / len,
         (end.y.value() - start.y.value()) / len,
     ];
-    let width = match e
-        .kind()
-        .type_id()
-        .and_then(|t| project.type_by_id(t))
-        .map(|t| &t.kind)
-    {
-        Some(TypeKind::Door { width, height, .. })
-        | Some(TypeKind::Window { width, height, .. }) => (width.value(), height.value()),
-        _ => (0.9, 2.1),
+    // SA-079: custom openings use bbox width + exact shape area.
+    let width = match e.kind() {
+        ElementKind::WallOpening { shape, .. } => (shape.width_m(), shape.area_m2()),
+        _ => match e
+            .kind()
+            .type_id()
+            .and_then(|t| project.type_by_id(t))
+            .map(|t| &t.kind)
+        {
+            Some(TypeKind::Door { width, height, .. })
+            | Some(TypeKind::Window { width, height, .. }) => {
+                (width.value(), width.value() * height.value())
+            }
+            _ => (0.9, 0.9 * 2.1),
+        },
     };
     let c = offset + width.0 / 2.0;
     Some((
         [start.x.value() + dir[0] * c, start.y.value() + dir[1] * c],
         [-dir[1], dir[0]],
-        width.0 * width.1,
+        width.1,
     ))
 }
 
@@ -503,14 +515,17 @@ fn simulate(
         let bounding: HashSet<ElementId> = comp
             .map(|c| c.segments.iter().map(|s| s.element_id).collect())
             .unwrap_or_default();
-        // Windows hosted on bounding walls (fallback: same-level windows).
+        // Windows + custom openings hosted on bounding walls
+        // (fallback: same-level). SA-079 openings are unglazed voids,
+        // so they admit daylight like windows in this approximation.
         let mut window_area = 0.0;
         let mut weighted_hours = 0.0;
-        for w in project
-            .elements()
-            .iter()
-            .filter(|e| matches!(e.kind(), ElementKind::Window { .. }))
-        {
+        for w in project.elements().iter().filter(|e| {
+            matches!(
+                e.kind(),
+                ElementKind::Window { .. } | ElementKind::WallOpening { .. }
+            )
+        }) {
             let host = w.kind().host_wall().unwrap();
             let host_level = project.element(host).and_then(|h| element_level(h.kind()));
             if !bounding.is_empty() && !bounding.contains(&host) {
@@ -609,7 +624,7 @@ pub fn planning_report(project: &Project, input: &PlanningInput) -> Result<Plann
         method_labels: vec![
             "Cost 5D: core quantities x user unit prices; defaults are placeholders, not market rates.".into(),
             "Schedule 4D: user/auto tasks linked to levels and elements.".into(),
-            "Daylight v1 approximation: window orientation + core sun position; not a lux/energy simulation or code check.".into(),
+            "Daylight v1 approximation: window/opening orientation + core sun position; not a lux/energy simulation or code check.".into(),
             "Evacuation v1 approximation: straight-line distance to nearest door; not a fire-code egress check.".into(),
         ],
     })

@@ -2,6 +2,11 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## Publish update — 2026-12-30 (SA-079 custom wall openings)
+
+- SA-079 on `task/SA-079-custom-wall-openings`: Architecture → Wall Opening (WO) — rectangle/arch/circle/triangle presets with numeric width/height/sill placed by clicking a wall in plan or 3D, plus polygon/freeform drawn in a wall-face elevation editor (0.05 m snap, opening-edge inference, draggable vertices). Real holes: plan gap with jambs, 3D extruded wall with shape outlines cut through. Hosted semantics (move/split/join/copy/delete-guard), 2D overlap validation, exact-area quantities deducted from host wall, Opening Schedule shape/area, IFC4 bare `IfcOpeningElement` + reimport. 248 workspace tests green, WASM regenerated, headless-Chromium verified laptop + phone incl. polygon create/undo. Record: `docs/development/tasks/SA-079.md` (honest limits there: freeform = simple polygon, arch/circle faceted outlines, tour export bbox approximation).
+- Owner visual confirmation on phone/laptop pending.
+
 ## Publish update — 2026-12-30 (SA-078 complete Modify strip)
 
 - SA-078 on `task/SA-078-complete-modify-strip`: Modify strip reorganised into Select/Transform/Edit/Type groups (29 tools) with all Revit + AutoCAD editing tools — new: Measure, Pin/Unpin, polar/path Array, Scale, Align to Reference, closed-profile Offset, Extend (separate), Stretch, Lengthen, Split/Break, Join, Chamfer, Fillet, Explode, Match Type, Create Similar, Paint, Edit Profile. New deterministic core ops in `crates/sanad-core/src/modify.rs` (10 new tests, workspace green), WASM regenerated, headless-Chromium UI test passed at laptop + phone widths (fillet/split/join/stretch/scale/align/measure/explode/pin/command-line/AR labels). Record: `docs/development/tasks/SA-078.md` (honest limits there: pick tools are plan-view, fillet arcs are separator segments, paint/scale act on the shared type, pin is local metadata).
