@@ -21,6 +21,7 @@ pub mod modify;
 pub mod planning;
 pub mod quantities;
 pub mod rooms;
+pub mod sketch;
 pub mod sevc;
 pub mod sheets;
 pub mod units;

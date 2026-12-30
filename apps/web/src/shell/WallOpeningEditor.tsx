@@ -5,6 +5,9 @@
 // (inference guides). The core validates the result on Apply.
 import { useMemo, useRef, useState } from 'react';
 import type { OpeningPoint } from '../model';
+import {
+  circlePoints, ellipsePoints, rectanglePoints, regularPolygon,
+} from './sketchGeometry';
 
 export interface ElevationOpening {
   id: string;
@@ -31,6 +34,12 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
 
 export default function WallOpeningEditor(p: Props): JSX.Element {
   const [pts, setPts] = useState<OpeningPoint[]>(p.initial);
+  // SA-080 Draw tools on the wall face (same set as the Sketch tab,
+  // shape tools): line clicks, or 2–3 click shapes; points stay
+  // draggable afterwards.
+  const [drawTool, setDrawTool] = useState<'line' | 'rectangle' | 'circle' | 'ellipse' | 'polygon'>('line');
+  const [shapeClicks, setShapeClicks] = useState<OpeningPoint[]>([]);
+  const [sides, setSides] = useState(6);
   const [hover, setHover] = useState<OpeningPoint | null>(null);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -113,6 +122,36 @@ export default function WallOpeningEditor(p: Props): JSX.Element {
             ? 'انقر لإضافة نقاط (التقاط 0.05م وحواف الفتحات)، اسحب نقطة لتعديلها، انقر يمين لحذف آخر نقطة.'
             : 'Click to add points (0.05 m snap + opening-edge inference), drag a point to edit it, right-click removes the last point.'}
         </p>
+        <div className="mb-2 flex flex-wrap items-center gap-1.5" role="toolbar"
+          aria-label={p.ar ? 'أدوات رسم الفتحة' : 'Opening draw tools'}>
+          {([
+            ['line', 'Line', 'خط', '╱'], ['rectangle', 'Rectangle', 'مستطيل', '▭'],
+            ['circle', 'Circle', 'دائرة', '○'], ['ellipse', 'Ellipse', 'قطع ناقص', '⬭'],
+            ['polygon', 'Polygon', 'مضلع', '⬠'],
+          ] as const).map(([id, en, ar, glyph]) => (
+            <button key={id} type="button" aria-pressed={drawTool === id}
+              onClick={() => { setDrawTool(id); setShapeClicks([]); }}
+              className={`rounded-lg px-2.5 py-1.5 text-[13px] font-semibold ${
+                drawTool === id ? 'bg-amber-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>
+              {glyph} {p.ar ? ar : en}
+            </button>
+          ))}
+          {drawTool === 'polygon' && (
+            <label className="flex items-center gap-1 text-[13px]">
+              {p.ar ? 'أضلاع' : 'Sides'}
+              <input type="number" min={3} max={24} value={sides}
+                onChange={(e) => setSides(Math.max(3, Math.min(24, Math.round(Number(e.target.value) || 6))))}
+                className="w-16 rounded border border-slate-300 px-1.5 py-1" />
+            </label>
+          )}
+          <span className="text-[12px] text-slate-400">
+            {drawTool === 'line'
+              ? (p.ar ? 'انقر نقاط الشكل' : 'Click shape points')
+              : drawTool === 'ellipse'
+                ? (p.ar ? 'المركز، نهاية المحور، الارتفاع' : 'Centre, axis end, height point')
+                : (p.ar ? 'نقرتان: البداية ثم المقاس' : 'Two clicks: start, then size')}
+          </span>
+        </div>
         <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`}
           className="w-full touch-none select-none rounded-xl border border-slate-300 bg-slate-50"
           onPointerMove={(e) => {
@@ -132,8 +171,26 @@ export default function WallOpeningEditor(p: Props): JSX.Element {
             const pt = fromEvent(e);
             const idx = pts.findIndex((q) =>
               Math.hypot(q.u - pt.u, q.v - pt.v) <= Math.max(0.12, 10 / scale));
-            if (idx >= 0) { setDragIdx(idx); return; }
-            setPts((cur) => [...cur, pt]);
+            if (idx >= 0 && drawTool === 'line') { setDragIdx(idx); return; }
+            if (drawTool === 'line') { setPts((cur) => [...cur, pt]); return; }
+            const next = [...shapeClicks, pt];
+            const need = drawTool === 'ellipse' ? 3 : 2;
+            if (next.length < need) { setShapeClicks(next); return; }
+            setShapeClicks([]);
+            const toPt = (q: OpeningPoint) => ({ x: q.u, y: q.v });
+            const fromPt = (q: { x: number; y: number }): OpeningPoint => ({
+              u: r2(Math.min(Math.max(q.x, 0), p.wallLength)),
+              v: r2(Math.min(Math.max(q.y, 0), p.wallHeight)),
+            });
+            const shape = drawTool === 'rectangle'
+              ? rectanglePoints(toPt(next[0]), toPt(next[1]))
+              : drawTool === 'circle'
+                ? circlePoints(toPt(next[0]), toPt(next[1]), 32)
+                : drawTool === 'polygon'
+                  ? regularPolygon(toPt(next[0]), toPt(next[1]), sides, false)
+                  : ellipsePoints(toPt(next[0]), toPt(next[1]),
+                      Math.max(0.05, Math.abs(next[2].v - next[0].v)));
+            setPts(shape.map(fromPt));
           }}>
           <rect x={wallTL.x} y={wallTL.y} width={wallBR.x - wallTL.x}
             height={wallBR.y - wallTL.y} fill="#f1f5f9" stroke="#334155" strokeWidth={2} />

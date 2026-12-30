@@ -66,6 +66,13 @@ const datumPanel: RibbonPanel = {
     planned('refPlane', 'grid', 'M4')],
 };
 
+// SA-080 Revit-logical default order: Architecture → Interior →
+// Components → Structure → Systems/MEP (Electrical/Mechanical/
+// Plumbing adjacent) → Mass → Civil/Infrastructure/Environment →
+// Annotate → Analysis → Modify → Materials/Animation/AI → Manage →
+// View/Window/Help → Sanad Flow prominent last. File/Edit/View stay
+// compact beside the logo (SA-062). The contextual Sketch tab is
+// NOT in this list: it appears only while sketching (Revit mode).
 export const RIBBON: RibbonTab[] = [
   { id: 'file', panels: [{ id: 'project', tools: [
     live('new', 'new', 'new', 'Ctrl+N'), live('open', 'open', 'open', 'Ctrl+O'),
@@ -76,51 +83,33 @@ export const RIBBON: RibbonTab[] = [
     { id: 'history', tools: [live('undo', 'undo', 'undo', 'Ctrl+Z'), live('redo', 'redo', 'redo', 'Ctrl+Y')] },
     modifyPanel,
   ] },
-  { id: 'view', panels: [
-    { id: 'create', tools: [
-      live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
-      live('elevation', 'elevation', 'sheets:elevation'),
-      live('section', 'section', 'sheets:section'),
-      live('schedule', 'schedule', 'sheets:plan'),
-      live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
-    ] },
-    { id: 'graphics', tools: [
-      live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
-      live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
-      live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
-      live('themeTool', 'settings', 'create:theme'),
-      live('customiseTool', 'settings', 'customise:open', 'UI'),
-    ] },
-    { id: 'camera', tools: [
-      live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
-      live('cameraFly', 'view3d', 'camera:fly'), live('arTool', 'ar', 'ar:open', 'AR'),
-    ] },
-    { id: 'render', tools: [
-      live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
-      live('exportImageTool', 'export', 'render:export'),
-    ] },
-  ] },
   { id: 'architecture', panels: [
     { id: 'build', tools: [
-      live('wall', 'wall', 'tool:wall', 'WA'), live('floor', 'floor', 'tool:floor', 'FL'),
-      live('column', 'column', 'tool:column', 'CL'), live('door', 'door', 'tool:door', 'DR'),
-      live('window', 'window', 'tool:window', 'WN'), live('wallOpening', 'wallOpening', 'tool:wallOpening', 'WO'), live('level', 'level', 'create:level', 'LV'),
-      live('roof', 'roof', 'tool:roof', 'RF'),
-      live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'ramp', 'tool:ramp', 'RP'),
-      live('ceiling', 'ceiling', 'tool:ceiling', 'CE'), live('componentsTool', 'room', 'components:open', 'CMP'),
+      live('wall', 'wall', 'tool:wall', 'WA'), live('door', 'door', 'tool:door', 'DR'),
+      live('window', 'window', 'tool:window', 'WN'),
+      live('componentsTool', 'room', 'components:open', 'CMP'),
       live('createComponent', 'add', 'studio:open', 'STUDIO'),
+      live('column', 'column', 'tool:column', 'CL'),
+      live('roof', 'roof', 'tool:roof', 'RF'), live('ceiling', 'ceiling', 'tool:ceiling', 'CE'),
+      live('floor', 'floor', 'tool:floor', 'FL'),
     ] },
-    { id: 'mesh', tools: [
+    { id: 'circulation', tools: [
+      live('stair', 'stair', 'tool:stair', 'ST'), live('ramp', 'ramp', 'tool:ramp', 'RP'),
+    ] },
+    { id: 'model', tools: [
+      live('massProfile', 'massBox', 'sketch:mass', 'MASS'),
+      live('massBox', 'massBox', 'tool:massBox'),
+      live('massSphere', 'massSphere', 'tool:massSphere', 'SPHERE'),
+      live('massLoft', 'massLoft', 'tool:massLoft', 'LOFT'),
+      live('massSweep', 'massSweep', 'tool:massSweep', 'SWEEP'),
+      live('meshProfile', 'meshPlane', 'sketch:mesh', 'MSK'),
       live('pushPull', 'pushPull', 'tool:pushPull', 'PP'),
       live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
       live('meshPlane', 'meshPlane', 'tool:meshPlane', 'MP'),
       live('meshCylinder', 'meshCylinder', 'tool:meshCylinder', 'MC'),
     ] },
-    { id: 'freeform', tools: [
-      live('massBox', 'massBox', 'tool:massBox', 'MASS'),
-      live('massSphere', 'massSphere', 'tool:massSphere', 'SPHERE'),
-      live('massLoft', 'massLoft', 'tool:massLoft', 'LOFT'),
-      live('massSweep', 'massSweep', 'tool:massSweep', 'SWEEP'),
+    { id: 'openingPanel', tools: [
+      live('wallOpening', 'wallOpening', 'tool:wallOpening', 'WO'),
     ] },
     datumPanel,
     { id: 'room', tools: [live('room', 'room', 'tool:room', 'RM'), live('roomSeparator', 'roomSep', 'tool:roomSeparator', 'RS'),
@@ -150,6 +139,7 @@ export const RIBBON: RibbonTab[] = [
     { id: 'components', tools: [
       live('componentsTool', 'room', 'components:open', 'CMP'),
       live('createComponent', 'add', 'studio:open', 'STUDIO'),
+      live('sketchComponent', 'add', 'sketch:component', 'SKC'),
       live('furniture', 'sofa', 'components:Furniture'),
       live('curtains', 'curtain', 'components:Interior'),
       live('interiorLighting', 'light', 'components:Lighting'),
@@ -167,40 +157,6 @@ export const RIBBON: RibbonTab[] = [
     { id: 'analysis', tools: [live('analytical', 'load', 'analysis:open', 'ANL'),
       live('loads', 'load', 'analysis:open'), live('supports', 'foundation', 'analysis:open')] },
     datumPanel, modifyPanel,
-  ] },
-  { id: 'analysisTab', panels: [
-    { id: 'analysis', tools: [
-      live('analysisTool', 'load', 'analysis:open', 'ANL'),
-      live('loadCasesTool', 'load', 'analysis:open'),
-      live('combinationsTool', 'load', 'analysis:open'),
-      live('resultsTool', 'schedule', 'analysis:open'),
-      live('adkTool', 'schedule', 'adk:open', 'ADK'),
-    ] },
-    { id: 'structure', tools: [
-      live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),
-      live('foundation', 'foundation', 'discipline:foundation'),
-      live('brace', 'brace', 'discipline:brace'), live('truss', 'truss', 'discipline:truss_member'),
-    ] },
-    modifyPanel,
-  ] },
-  { id: 'civil', panels: [
-    { id: 'site', tools: [live('terrain', 'terrain', 'discipline:terrain'), planned('grading', 'terrain', 'M9'),
-      planned('propertyLine', 'room', 'M9')] },
-    { id: 'transport', tools: [live('road', 'road', 'discipline:road'), planned('bridge', 'bridge', 'M9'),
-      planned('tunnel', 'road', 'M9')] },
-    { id: 'utilities', tools: [live('drainage', 'pipe', 'discipline:network_pipe:sewer'),
-      live('waterNetwork', 'pipe', 'discipline:network_pipe:water'), live('sewer', 'pipe', 'discipline:network_pipe:sewer'),
-      live('manhole', 'manhole', 'discipline:manhole')] },
-    datumPanel,
-  ] },
-  { id: 'infrastructure', panels: [
-    { id: 'networks', tools: [planned('utilityCorridor', 'cable', 'M9'),
-      live('waterNetwork', 'pipe', 'discipline:network_pipe:water'), live('sewer', 'pipe', 'discipline:network_pipe:sewer'),
-      live('manhole', 'manhole', 'discipline:manhole')] },
-    { id: 'transport', tools: [planned('rail', 'road', 'M9'), planned('bridge', 'bridge', 'M9'),
-      planned('tunnel', 'road', 'M9')] },
-    { id: 'structure', tools: [planned('dam', 'terrain', 'M9'),
-      planned('retaining', 'wall', 'M9'), live('foundation', 'foundation', 'discipline:foundation')] },
   ] },
   { id: 'electrical', panels: [
     { id: 'electrical', tools: [live('cableTray', 'cable', 'discipline:cable_tray', 'CT'),
@@ -224,6 +180,42 @@ export const RIBBON: RibbonTab[] = [
     { id: 'equipment', tools: [planned('plumbEquipment', 'panel', 'M9')] },
     { id: 'utilities', tools: [planned('drainage', 'pipe', 'M9'), planned('sewer', 'pipe', 'M9')] },
   ] },
+  { id: 'mass', panels: [
+    { id: 'model', tools: [
+      live('massProfile', 'massBox', 'sketch:mass', 'MASS'),
+      live('massBox', 'massBox', 'tool:massBox'),
+      live('massSphere', 'massSphere', 'tool:massSphere', 'SPHERE'),
+      live('massLoft', 'massLoft', 'tool:massLoft', 'LOFT'),
+      live('massSweep', 'massSweep', 'tool:massSweep', 'SWEEP'),
+      live('pushPull', 'pushPull', 'tool:pushPull', 'PP'),
+    ] },
+    { id: 'mesh', tools: [
+      live('meshProfile', 'meshPlane', 'sketch:mesh', 'MSK'),
+      live('meshBox', 'meshBox', 'tool:meshBox', 'MB'),
+      live('meshPlane', 'meshPlane', 'tool:meshPlane', 'MP'),
+      live('meshCylinder', 'meshCylinder', 'tool:meshCylinder', 'MC'),
+    ] },
+    modifyPanel,
+  ] },
+  { id: 'civil', panels: [
+    { id: 'site', tools: [live('terrain', 'terrain', 'discipline:terrain'), planned('grading', 'terrain', 'M9'),
+      planned('propertyLine', 'room', 'M9')] },
+    { id: 'transport', tools: [live('road', 'road', 'discipline:road'), planned('bridge', 'bridge', 'M9'),
+      planned('tunnel', 'road', 'M9')] },
+    { id: 'utilities', tools: [live('drainage', 'pipe', 'discipline:network_pipe:sewer'),
+      live('waterNetwork', 'pipe', 'discipline:network_pipe:water'), live('sewer', 'pipe', 'discipline:network_pipe:sewer'),
+      live('manhole', 'manhole', 'discipline:manhole')] },
+    datumPanel,
+  ] },
+  { id: 'infrastructure', panels: [
+    { id: 'networks', tools: [planned('utilityCorridor', 'cable', 'M9'),
+      live('waterNetwork', 'pipe', 'discipline:network_pipe:water'), live('sewer', 'pipe', 'discipline:network_pipe:sewer'),
+      live('manhole', 'manhole', 'discipline:manhole')] },
+    { id: 'transport', tools: [planned('rail', 'road', 'M9'), planned('bridge', 'bridge', 'M9'),
+      planned('tunnel', 'road', 'M9')] },
+    { id: 'structure', tools: [planned('dam', 'terrain', 'M9'),
+      planned('retaining', 'wall', 'M9'), live('foundation', 'foundation', 'discipline:foundation')] },
+  ] },
   { id: 'environment', panels: [
     { id: 'climate', tools: [
       live('sunTool', 'sun', 'env:open', 'ENV'), live('northTool', 'north', 'env:open'),
@@ -234,10 +226,6 @@ export const RIBBON: RibbonTab[] = [
     ] },
     modifyPanel,
   ] },
-  { id: 'materialsTab', panels: [
-    { id: 'types', tools: [live('materialsTool', 'material', 'materials:open', 'MAT'),
-      live('createMaterial', 'material', 'create:material')] },
-  ] },
   { id: 'annotate', panels: [
     { id: 'dimension', tools: [live('dimAligned', 'dimension', 'tool:dimension', 'DI'),
       planned('dimLinear', 'dimension', 'M4'), planned('dimAngular', 'dimension', 'M4')] },
@@ -245,14 +233,25 @@ export const RIBBON: RibbonTab[] = [
       planned('keynote', 'tag', 'M4'), planned('detailLine', 'dimension', 'M4')] },
     modifyPanel,
   ] },
-  { id: 'ai', panels: [
-    { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
-      live('aiPropose', 'ai', 'ai:propose'),
-      live('voiceTool', 'mic', 'voice:open', 'VOICE'),
-      live('imageBimTool', 'image', 'ai:image', 'IMG2BIM'),
-      live('arTool', 'ar', 'ar:open', 'AR')] },
-    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
-      live('modelAudit', 'check', 'ai:check')] },
+  { id: 'analysisTab', panels: [
+    { id: 'analysis', tools: [
+      live('analysisTool', 'load', 'analysis:open', 'ANL'),
+      live('loadCasesTool', 'load', 'analysis:open'),
+      live('combinationsTool', 'load', 'analysis:open'),
+      live('resultsTool', 'schedule', 'analysis:open'),
+      live('adkTool', 'schedule', 'adk:open', 'ADK'),
+    ] },
+    { id: 'structure', tools: [
+      live('column', 'column', 'tool:column', 'CL'), live('beam', 'beam', 'tool:beam', 'BM'),
+      live('foundation', 'foundation', 'discipline:foundation'),
+      live('brace', 'brace', 'discipline:brace'), live('truss', 'truss', 'discipline:truss_member'),
+    ] },
+    modifyPanel,
+  ] },
+  { id: 'modifyTab', panels: [modifyPanel] },
+  { id: 'materialsTab', panels: [
+    { id: 'types', tools: [live('materialsTool', 'material', 'materials:open', 'MAT'),
+      live('createMaterial', 'material', 'create:material')] },
   ] },
   { id: 'animationTab', panels: [
     { id: 'animation', tools: [
@@ -266,16 +265,14 @@ export const RIBBON: RibbonTab[] = [
       live('clientTourTool', 'film', 'tour:export', 'TOUR'),
     ] },
   ] },
-  { id: 'flowTab', panels: [
-    { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
-    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH'), live('planningTool', 'schedule', 'planning:open', 'COST')] },
-    { id: 'documentation', tools: [
-      live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
-      live('elevation', 'elevation', 'sheets:elevation'),
-      live('section', 'section', 'sheets:section'),
-      live('scheduleTool', 'schedule', 'sheets:plan'),
-    ] },
-    modifyPanel,
+  { id: 'ai', panels: [
+    { id: 'assistant', tools: [live('aiAssistant', 'ai', 'ai:open', 'AI'),
+      live('aiPropose', 'ai', 'ai:propose'),
+      live('voiceTool', 'mic', 'voice:open', 'VOICE'),
+      live('imageBimTool', 'image', 'ai:image', 'IMG2BIM'),
+      live('arTool', 'ar', 'ar:open', 'AR')] },
+    { id: 'checks', tools: [planned('codeCheck', 'check', 'M3'),
+      live('modelAudit', 'check', 'ai:check')] },
   ] },
   { id: 'manage', panels: [
     { id: 'types', tools: [live('createType', 'type', 'create:type'),
@@ -290,6 +287,30 @@ export const RIBBON: RibbonTab[] = [
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
       live('importIfc', 'import', 'import:open')] },
   ] },
+  { id: 'view', panels: [
+    { id: 'create', tools: [
+      live('view2d', 'view2d', 'view:2d'), live('view3d', 'view3d', 'view:3d'),
+      live('elevation', 'elevation', 'sheets:elevation'),
+      live('section', 'section', 'sheets:section'),
+      live('schedule', 'schedule', 'sheets:plan'),
+      live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
+    ] },
+    { id: 'graphics', tools: [
+      live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
+      live('catColumns', 'column', 'toggle:columns'), live('catBeams', 'beam', 'toggle:beams'),
+      live('catOpenings', 'door', 'toggle:openings'), live('catGrids', 'grid', 'toggle:grids'),
+      live('themeTool', 'settings', 'create:theme'),
+      live('customiseTool', 'settings', 'customise:open', 'UI'),
+    ] },
+    { id: 'camera', tools: [
+      live('cameraOrbit', 'view3d', 'camera:orbit'), live('cameraWalk', 'view3d', 'camera:walk'),
+      live('cameraFly', 'view3d', 'camera:fly'), live('arTool', 'ar', 'ar:open', 'AR'),
+    ] },
+    { id: 'render', tools: [
+      live('renderTool', 'view3d', 'render:now'), live('renderSettingsTool', 'settings', 'create:render'),
+      live('exportImageTool', 'export', 'render:export'),
+    ] },
+  ] },
   { id: 'window', panels: [{ id: 'windows', tools: [
     live('reopenPlan', 'view2d', 'window:plan'), live('reopen3d', 'view3d', 'window:3d'),
     live('nextView', 'windowTab', 'window:next'), live('closeView', 'close', 'window:close'),
@@ -299,6 +320,18 @@ export const RIBBON: RibbonTab[] = [
     live('visitWebsite', 'globe', 'help:website'), live('documentation', 'book', 'help:docs'),
     live('about', 'about', 'help:about'), live('shortcuts', 'keyboard', 'help:shortcuts'),
   ] }] },
+  { id: 'flowTab', panels: [
+    { id: 'flow', tools: [live('flowTool', 'flow', 'flow:open', 'FLOW')] },
+    { id: 'coordination', tools: [live('clashTool', 'clash', 'clash:open', 'CLASH'), live('planningTool', 'schedule', 'planning:open', 'COST')] },
+    { id: 'documentation', tools: [
+      live('sheetTool', 'sheet', 'sheets:plan', 'SHEET'),
+      live('elevation', 'elevation', 'sheets:elevation'),
+      live('section', 'section', 'sheets:section'),
+      live('scheduleTool', 'schedule', 'sheets:plan'),
+    ] },
+    modifyPanel,
+  ] },
+
 ];
 
 /** Live tools that work without an open project. */

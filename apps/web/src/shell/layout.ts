@@ -259,8 +259,30 @@ export function sanitizeLayout(raw: unknown, known: KnownLayoutIds): LayoutState
     }
   }
   const savedOrder = stringList(raw.tabOrder, new Set(known.tabIds));
-  const tabOrder = [...savedOrder,
-    ...known.tabIds.filter((t) => !savedOrder.includes(t))];
+  // SA-080 tab-order migration: a saved order that is exactly the
+  // pre-SA-080 default means "never customised" → adopt the new
+  // Revit-logical default. A genuinely customised order is kept,
+  // with new tabs (Mass/Modify) inserted at their default-relative
+  // position instead of dumped at the end.
+  const OLD_DEFAULT_ORDER = ['file', 'edit', 'view', 'architecture',
+    'interior', 'componentsTab', 'structure', 'analysisTab', 'civil',
+    'infrastructure', 'electrical', 'mechanical', 'plumbing',
+    'environment', 'materialsTab', 'annotate', 'ai', 'animationTab',
+    'flowTab', 'manage', 'window', 'help'];
+  let tabOrder: string[];
+  if (savedOrder.length === OLD_DEFAULT_ORDER.length
+      && savedOrder.every((id, i) => id === OLD_DEFAULT_ORDER[i])) {
+    tabOrder = [...known.tabIds];
+  } else {
+    tabOrder = [...savedOrder];
+    for (const id of known.tabIds) {
+      if (tabOrder.includes(id)) continue;
+      const after = known.tabIds.slice(known.tabIds.indexOf(id) + 1)
+        .find((x) => tabOrder.includes(x));
+      if (after) tabOrder.splice(tabOrder.indexOf(after), 0, id);
+      else tabOrder.push(id);
+    }
+  }
   return {
     version: 1,
     panels,
