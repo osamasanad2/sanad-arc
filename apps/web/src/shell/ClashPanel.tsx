@@ -2,6 +2,7 @@
 // discipline pair; clicking a clash selects both elements in the model.
 import { useCallback, useEffect, useState } from 'react';
 import type { ClashReport, CoreResponse } from '../model';
+import { pushError } from './errorStore';
 
 export default function ClashPanel({ lang, dispatch, onClose, onHighlight }: {
   lang: string;
@@ -19,10 +20,18 @@ export default function ClashPanel({ lang, dispatch, onClose, onHighlight }: {
       tolerance_m: toleranceMm / 1000 });
     if (res?.status === 'ok' && res.clash) {
       setReport(res.clash); setError(null);
+      // SA-081: clashes are recorded in the bottom error list.
+      for (const c of res.clash.clashes) {
+        pushError('warning',
+          `${c.a_name} × ${c.b_name} — overlap ${c.overlap_volume_m3.toFixed(3)} m³`,
+          ar ? 'كشف التعارضات' : 'Clash detection', c.a_id);
+      }
     } else {
       setError(res?.message ?? 'clash failed');
+      pushError('error', res?.message ?? 'clash failed',
+        ar ? 'كشف التعارضات' : 'Clash detection');
     }
-  }, [dispatch, toleranceMm]);
+  }, [dispatch, toleranceMm, ar]);
 
   useEffect(() => { run(); }, [run]);
 
