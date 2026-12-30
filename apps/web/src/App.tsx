@@ -422,11 +422,28 @@ export default function App(): JSX.Element {
   const [openingEditor, setOpeningEditor] = useState<{
     wallId: string; editId: string | null;
   } | null>(null);
+  // SA-084: wall opening drawn in the contextual Sketch tab on the
+  // wall-face elevation; wall picked first, then profile sketched.
+  const [openingSketchWall, setOpeningSketchWall] = useState<string | null>(null);
+  const [openingSketchEdit, setOpeningSketchEdit] = useState<string | null>(null);
   // SA-079 opening end-grip resize in plan (preview width; core on release).
   const [openingGrip, setOpeningGrip] = useState<{
     id: string; side: 'start' | 'end'; width: number; offset: number;
   } | null>(null);
   const [trimTarget, setTrimTarget] = useState<string | null>(null);
+  // SA-087: walls the owner explicitly unjoined (per browser).
+  const [unjoinedWalls, setUnjoinedWalls] = useState<string[]>(() => {
+    try { return JSON.parse(window.localStorage.getItem('sanad-arc-unjoined') ?? '[]'); }
+    catch { return []; }
+  });
+  const toggleUnjoin = useCallback((id: string) => {
+    setUnjoinedWalls((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      try { window.localStorage.setItem('sanad-arc-unjoined', JSON.stringify(next)); }
+      catch { /* ignore */ }
+      return next;
+    });
+  }, []);
   const setSelection = useCallback((ids: string[]) => {
     setSelectedIds(ids);
     setSelectedId(ids.length ? ids[ids.length - 1] : null);
@@ -571,7 +588,7 @@ export default function App(): JSX.Element {
   // SA-080 contextual Sketch session (Revit): while set, the Sketch
   // tab shows + is selected; Finish/Cancel return to prevTab.
   const [sketchCtx, setSketchCtx] = useState<
-    { target: 'wall' | 'floor' | 'roof' | 'ceiling' | 'component' | 'mass' | 'mesh';
+    { target: 'wall' | 'floor' | 'roof' | 'ceiling' | 'component' | 'mass' | 'mesh' | 'opening';
       prevTab: TabId } | null>(null);
   const sketchCtxRef = useRef<typeof sketchCtx>(null);
   sketchCtxRef.current = sketchCtx;
@@ -589,7 +606,6 @@ export default function App(): JSX.Element {
   const [sketchModifyPick, setSketchModifyPick] = useState<
     { chain: number; point: Point; axis?: Point } | null>(null);
   const sketchHistoryRef = useRef<SketchChain[][]>([]);
-  const [warningsOpen, setWarningsOpen] = useState(false);
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
   const [disciplinePoints, setDisciplinePoints] = useState<Point[]>([]);
@@ -1347,6 +1363,53 @@ export default function App(): JSX.Element {
     }
   }, [execute, lang, setSelection, pushPull]);
 
+  // SA-087: connected walls stay linked. After a wall moves (body
+  // drag, endpoint grip, 3D move/grip), walls whose endpoint coincided
+  // with its endpoint stretch/rotate to the new corner; a T-junction
+  // wall endpoint follows its host. Unjoined walls are exempt.
+  const followConnectedWalls = useCallback((
+    movedId: string,
+    orig: ElementKind,
+    next: ElementKind,
+  ) => {
+    if (!state || orig.kind !== 'wall' || next.kind !== 'wall') return;
+    if (unjoinedWalls.includes(movedId)) return;
+    const tol = 0.02;
+    for (const el of state.elements) {
+      if (el.id === movedId || el.kind.kind !== 'wall') continue;
+      if (unjoinedWalls.includes(el.id)) continue;
+      if (el.kind.base_level !== orig.base_level) continue;
+      let kind = el.kind;
+      let changed = false;
+      for (const which of ['start', 'end'] as const) {
+        const pt = kind[which];
+        // L corner: coincident with a moved-wall endpoint.
+        for (const mWhich of ['start', 'end'] as const) {
+          if (dist(pt, orig[mWhich]) <= tol) {
+            kind = { ...kind, [which]: next[mWhich] };
+            changed = true;
+          }
+        }
+        // T junction: this endpoint lies on the moved wall segment.
+        if (!changed) {
+          const proj = segmentProjection(pt, orig.start, orig.end);
+          const len = dist(orig.start, orig.end);
+          if (proj.d <= tol && proj.t > 0.01 && proj.t < 0.99 && len > 0) {
+            const np = {
+              x: next.start.x + (next.end.x - next.start.x) * proj.t,
+              y: next.start.y + (next.end.y - next.start.y) * proj.t,
+            };
+            kind = { ...kind, [which]: { x: round2(np.x), y: round2(np.y) } };
+            changed = true;
+          }
+        }
+      }
+      if (changed && dist(kind.start, kind.end) > 0.05) {
+        execute({ type: 'UpdateElement', id: el.id, kind });
+      }
+    }
+  }, [state, execute, unjoinedWalls]);
+
   const deleteSelected = useCallback(() => {
     if (selectedTagId) {
       execute({ type: 'DeleteRoomTag', id: selectedTagId });
@@ -1358,9 +1421,26 @@ export default function App(): JSX.Element {
       setSelectedDimensionId(null);
       return;
     }
-    const ids = (selectedIds.length ? selectedIds : (selected ? [selected.id] : []))
-      .filter((id) => !controls.assignments[id]?.locked);
-    if (!ids.length) return;
+    const wanted = selectedIds.length ? selectedIds : (selected ? [selected.id] : []);
+    const locked = wanted.filter((id) => controls.assignments[id]?.locked);
+    const ids = wanted.filter((id) => !controls.assignments[id]?.locked);
+    // SA-083: never fail silently — locked/pinned or empty selection
+    // explains itself in the bottom error list.
+    if (locked.length) {
+      const names = locked.map((id) =>
+        state?.elements.find((e) => e.id === id)?.name ?? id.slice(0, 8)).join(', ');
+      pushError('error', lang === 'ar'
+        ? `لا يمكن حذف ${names}: العنصر مقفل/مثبّت — ألغِ القفل أولًا`
+        : `Cannot delete ${names}: element is locked/pinned — unlock it first`,
+        lang === 'ar' ? 'حذف' : 'Delete', locked[0]);
+      setHint(lang === 'ar' ? 'العنصر مقفل — لا يمكن حذفه' : 'Element is locked — cannot delete');
+    }
+    if (!ids.length) {
+      if (!wanted.length) setHint(lang === 'ar'
+        ? 'لا شيء محددًا للحذف — انقر العنصر أولًا'
+        : 'Nothing selected to delete — click the element first');
+      return;
+    }
     // Hosted openings first so walls are deletable in the same batch.
     const ordered = [...ids].sort((a, b) => {
       const ka = state?.elements.find((e) => e.id === a)?.kind.kind;
@@ -1370,7 +1450,7 @@ export default function App(): JSX.Element {
     });
     for (const id of ordered) execute({ type: 'DeleteElement', id });
     setSelection([]);
-  }, [selected, selectedIds, selectedDimensionId, selectedTagId, execute, state, setSelection, controls]);
+  }, [selected, selectedIds, selectedDimensionId, selectedTagId, execute, state, setSelection, controls, lang]);
 
   const closeFloor = useCallback(() => {
     // SA-030: floor/roof/ceiling share the polygon tool; roof sits on
@@ -1490,6 +1570,7 @@ export default function App(): JSX.Element {
       component: [inPlace ? `Component · ${inPlace.name}` : 'Component',
         inPlace ? `مكون · ${inPlace.name}` : 'مكون'],
       mass: ['Mass', 'كتلة'], mesh: ['Mesh', 'مش'],
+      opening: ['Wall Opening', 'فتحة حائط'],
     };
     return labels[target][ar ? 1 : 0];
   };
@@ -1592,6 +1673,39 @@ export default function App(): JSX.Element {
     if (!loop) {
       setHint(SKETCH_ERRORS['sketch.open_loop'][ar ? 'ar' : 'en']); return;
     }
+    // SA-084: opening profile sketched on the wall face (u,v metres).
+    if (ctx.target === 'opening') {
+      const invalidOpening = validateLoop(loop);
+      if (invalidOpening) { setHint(SKETCH_ERRORS[invalidOpening][ar ? 'ar' : 'en']); return; }
+      if (!openingSketchWall) {
+        setHint(ar ? 'انقر على حائط أولًا' : 'Click a wall first'); return;
+      }
+      const drawn = normaliseDrawn('polygon',
+        loop.map((pt) => ({ u: pt.x, v: pt.y })));
+      const kind = { kind: 'wall_opening' as const,
+        host_wall: openingSketchWall, offset_along_wall: drawn.offset,
+        sill_height: drawn.sill, shape: drawn.shape };
+      if (openingSketchEdit) {
+        const res = execute({ type: 'UpdateElement', id: openingSketchEdit, kind });
+        if (res?.status === 'ok') {
+          setSelection([openingSketchEdit]);
+          setOpeningSketchWall(null); setOpeningSketchEdit(null);
+          endSketch(true);
+          setHint(ar ? 'حُدّثت الفتحة ✓' : 'Opening updated ✓');
+        } else setHint(res?.message ?? (ar ? 'رفضت النواة الفتحة' : 'Core rejected the opening'));
+      } else {
+        const newId = crypto.randomUUID();
+        const res = execute({ type: 'AddBimElement', id: newId,
+          name: 'Wall Opening', kind });
+        if (res?.status === 'ok') {
+          setSelection([newId]);
+          setOpeningSketchWall(null);
+          endSketch(true);
+          setHint(ar ? 'أُنشئت الفتحة ✓' : 'Wall opening created ✓');
+        } else setHint(res?.message ?? (ar ? 'رفضت النواة الفتحة' : 'Core rejected the opening'));
+      }
+      return;
+    }
     const invalid = validateLoop(loop);
     if (invalid) { setHint(SKETCH_ERRORS[invalid][ar ? 'ar' : 'en']); return; }
     const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
@@ -1644,7 +1758,8 @@ export default function App(): JSX.Element {
     } else setHint(res?.message ?? (ar ? 'رفضت النواة المقطع' : 'Core rejected the profile'));
   }, [sketchChains, sketchClicks, drawTool, lang, addWallSegment, endSketch,
     inPlace, finishInPlace, sketchOpts.height, activeLevelId, baseLevelId,
-    defaults, t, chosenType, definesSlope, roofSlopeDeg, execute, state, levelById]);
+    defaults, t, chosenType, definesSlope, roofSlopeDeg, execute, state, levelById,
+    openingSketchWall, openingSketchEdit, setSelection]);
 
   // Nearest sketch chain to a point (Modify pick), with projection.
   const nearestSketchChain = useCallback((p: Point):
@@ -2329,8 +2444,13 @@ export default function App(): JSX.Element {
       && ids.includes(el.kind.host_wall)));
     const kinds = targets.map((el) => translateKind3D(el.kind, d, state.elements));
     if (kinds.some((k) => k === null)) { setHint(s.verticalUnsupported); return; }
-    targets.forEach((el, i) => execute({ type: 'UpdateElement', id: el.id, kind: kinds[i] }));
-  }, [state, execute, s]);
+    targets.forEach((el, i) => {
+      const res = execute({ type: 'UpdateElement', id: el.id, kind: kinds[i] });
+      if (res?.status === 'ok' && kinds[i]) {
+        followConnectedWalls(el.id, el.kind, kinds[i] as ElementKind);
+      }
+    });
+  }, [state, execute, s, followConnectedWalls]);
 
   const edit3dCopy = useCallback((ids: string[], d: { x: number; y: number; z: number }) => {
     if (!state) return;
@@ -2425,9 +2545,11 @@ export default function App(): JSX.Element {
       execute({ type: 'UpdateElement', id, kind: { ...el.kind, top_level: null,
         unconnected_height: Math.max(0.1, round2(height)) } });
     } else {
-      execute({ type: 'UpdateElement', id, kind: { ...el.kind, [grip]: point } });
+      const nextKind = { ...el.kind, [grip]: point };
+      const res = execute({ type: 'UpdateElement', id, kind: nextKind });
+      if (res?.status === 'ok') followConnectedWalls(id, el.kind, nextKind);
     }
-  }, [state, execute]);
+  }, [state, execute, followConnectedWalls]);
 
   const edit3dTrim = useCallback((hitId: string | null, point: Point) => {
     if (!state) return;
@@ -3089,15 +3211,21 @@ export default function App(): JSX.Element {
     // switching to any other command cancels the sketch (Revit).
     const sketchTargets: Partial<Record<Tool, NonNullable<typeof sketchCtx>['target']>> = {
       wall: 'wall', floor: 'floor', roof: 'roof', ceiling: 'ceiling',
-      inPlace: 'component',
+      inPlace: 'component', wallOpening: 'opening',
     };
+    if (next === 'wallOpening') {
+      // SA-084: Sketch tab appears immediately; a selected wall is
+      // used at once, otherwise the first plan click picks the wall.
+      setOpeningSketchEdit(null);
+      setOpeningSketchWall(selected?.kind.kind === 'wall' ? selected.id : null);
+    }
     const target = sketchTargets[next];
     if (target) startSketch(target);
     else if (sketchCtxRef.current) {
       setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
       setSketchModifyArm(null); setSketchModifyPick(null);
     }
-  }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch]);
+  }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch, selected]);
   activateToolRef.current = activateTool;
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
@@ -3489,7 +3617,7 @@ export default function App(): JSX.Element {
         dispatch({ contract_version: 1, op: e.shiftKey ? 'redo' : 'undo' });
       } else if (mod && e.key.toLowerCase() === 'y') {
         e.preventDefault(); dispatch({ contract_version: 1, op: 'redo' });
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedDimensionId || selectedTagId)) {
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedId || selectedIds.length || selectedDimensionId || selectedTagId)) {
         e.preventDefault(); deleteSelected();
       } else if (!mod && e.key.toLowerCase() === 'r' && pendingComponent) {
         setPendingComponent((pc) => pc
@@ -3634,10 +3762,11 @@ export default function App(): JSX.Element {
       .map((el) => el.id);
   }
 
-  function hitTest(p: Point): ElementState | null {
+  function hitTest(p: Point, exclude?: Set<string>): ElementState | null {
     if (!state) return null;
     const tol = Math.max(0.15, 10 / view.scale);
-    const els = state.elements.filter(elementVisible);
+    const els = state.elements.filter(elementVisible)
+      .filter((el) => !exclude?.has(el.id));
     for (const el of els) {
       const k = el.kind;
       if (k.kind === 'door' || k.kind === 'window' || k.kind === 'wall_opening') {
@@ -3687,7 +3816,21 @@ export default function App(): JSX.Element {
         const mk = el.kind;
         const inFace = mk.faces.some((f) => pointInPolygon(p,
           f.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }))));
-        if (inFace || mk.vertices.some((v) => dist(p, { x: v.x, y: v.y }) <= tol)) return el;
+        // SA-083: mass/mesh also picks by projected edges and by its
+        // plan bounding box, so wireframe/transparent masses select
+        // reliably anywhere inside their footprint.
+        const nearEdge = mk.faces.some((f) => f.some((vi, i) => {
+          const a = mk.vertices[vi];
+          const b = mk.vertices[f[(i + 1) % f.length]];
+          return segmentProjection(p, { x: a.x, y: a.y }, { x: b.x, y: b.y }).d <= tol;
+        }));
+        const xs = mk.vertices.map((v) => v.x);
+        const ys = mk.vertices.map((v) => v.y);
+        const inBox = mk.vertices.length > 0
+          && p.x >= Math.min(...xs) - tol && p.x <= Math.max(...xs) + tol
+          && p.y >= Math.min(...ys) - tol && p.y <= Math.max(...ys) + tol;
+        if (inFace || nearEdge || inBox
+          || mk.vertices.some((v) => dist(p, { x: v.x, y: v.y }) <= tol)) return el;
       }
     }
     for (const el of els) {
@@ -3824,6 +3967,15 @@ export default function App(): JSX.Element {
     setHint(null);
     // SA-080 sketch session owns plan clicks while active
     // (snapping/inference via snap()).
+    if (sketchCtxRef.current?.target === 'opening' && !openingSketchWall) {
+      const near = nearestWall(raw);
+      if (!near || near.d > 0.6) { setHint(t.hintClickWall); return; }
+      setOpeningSketchWall(near.wall.id);
+      setHint(lang === 'ar'
+        ? 'ارسم شكل الفتحة على واجهة الحائط بأدوات الرسم — ✓ إنهاء'
+        : 'Draw the opening profile on the wall face — ✓ Finish');
+      return;
+    }
     if (sketchCtxRef.current) { sketchClick(snap(raw, e.shiftKey), raw); return; }
     if (tool === 'select' && meshMode !== 'object' && selected?.kind.kind === 'mesh') {
       // SA-033 sub-object pick in plan: nearest vertex / canonical edge /
@@ -3915,7 +4067,13 @@ export default function App(): JSX.Element {
       setSelectedTagId(null);
       const dim = tool === 'select' ? hitDimension(raw) : null;
       setSelectedDimensionId(dim?.id ?? null);
-      const hitId = dim ? null : (hitTest(raw)?.id ?? null);
+      let hitId = dim ? null : (hitTest(raw)?.id ?? null);
+      // SA-083: clicking the same spot again cycles to the next
+      // overlapping element (mass under/over other elements).
+      if (hitId && hitId === selectedId && !e.shiftKey) {
+        const next = hitTest(raw, new Set([hitId]));
+        if (next) hitId = next.id;
+      }
       if (e.shiftKey && hitId) {
         setSelection(selectedIds.includes(hitId)
           ? selectedIds.filter((id) => id !== hitId)
@@ -4705,7 +4863,10 @@ export default function App(): JSX.Element {
         } else {
           // Invalid verdict: status bar shows the core message verbatim
           // and rendering falls back to untouched core state (revert).
-          execute({ type: 'UpdateElement', id: finished.id, kind: finished.previewKind });
+          const res = execute({ type: 'UpdateElement', id: finished.id, kind: finished.previewKind });
+          if (res?.status === 'ok') {
+            followConnectedWalls(finished.id, finished.origKind, finished.previewKind);
+          }
         }
       }
     }
@@ -5032,8 +5193,16 @@ export default function App(): JSX.Element {
         onAddMaterial={() => setMaterialsOpen(true)}
         onEditOpeningShape={(id) => {
           const el = state?.elements.find((e) => e.id === id);
-          if (el?.kind.kind === 'wall_opening')
-            setOpeningEditor({ wallId: el.kind.host_wall, editId: id });
+          const ok = el?.kind;
+          if (ok?.kind === 'wall_opening') {
+            // SA-084: editing reopens the same Sketch tab on the wall face.
+            setOpeningSketchWall(ok.host_wall);
+            setOpeningSketchEdit(id);
+            startSketch('opening');
+            setSketchChains([{ closed: true, pts: openingOutline(ok.shape)
+              .map((pt) => ({ x: ok.offset_along_wall + pt.u,
+                y: ok.sill_height + pt.v })) }]);
+          }
         }}
         liveDims={liveDims} onLiveDim={commitLiveDim}
         activeViewName={activeView ? viewName(activeView) : s.none}
@@ -5382,47 +5551,8 @@ export default function App(): JSX.Element {
           })()}
         </div>
       )}
-      {hasProject && (state?.warnings?.length ?? 0) > 0 && (
-        <div className="shrink-0 border-b border-amber-300 bg-amber-50 px-3 py-1.5 text-[13px] text-amber-900">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-bold">
-              ⚠ {state!.warnings!.length} {lang === 'ar' ? 'تحذير هندسي' : 'engineering warning(s)'}
-            </span>
-            <span className="min-w-0 flex-1 truncate">{state!.warnings![0].message}</span>
-            <button type="button" className="rounded-full bg-amber-200 px-2.5 py-0.5 font-semibold"
-              onClick={() => setWarningsOpen(!warningsOpen)}>
-              {warningsOpen ? (lang === 'ar' ? 'إخفاء' : 'Hide')
-                : (lang === 'ar' ? 'عرض الكل' : 'Show all')}
-            </button>
-            <button type="button" disabled={!response?.can_undo}
-              className="rounded-full bg-amber-600 px-2.5 py-0.5 font-semibold text-white disabled:opacity-40"
-              onClick={() => dispatchAction('undo')}>
-              {lang === 'ar' ? 'تراجع عن آخر عملية' : 'Undo last operation'}
-            </button>
-          </div>
-          {warningsOpen && (
-            <ul className="mt-1.5 max-h-40 space-y-1 overflow-auto">
-              {state!.warnings!.map((w, i) => (
-                <li key={`${w.code}-${w.element_id}-${i}`} className="flex items-center">
-                  <button type="button"
-                    className="w-full rounded-lg bg-white/70 px-2.5 py-1 text-start hover:bg-white"
-                    onClick={() => { setSelection([w.element_id]); openProperties(); }}>
-                    <b>{w.element_name}</b> · {w.message}
-                    <span className="ms-2 font-mono text-[11px] opacity-60">{w.code}</span>
-                  </button>
-                  {w.code === 'element.duplicate' && (
-                    <button type="button"
-                      className="ms-2 shrink-0 rounded-full bg-red-600 px-2.5 py-1 text-xs font-bold text-white"
-                      onClick={() => execute({ type: 'DeleteElement', id: w.element_id })}>
-                      {lang === 'ar' ? 'حذف المكرر' : 'Delete duplicate'}
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
+      {/* SA-081/owner: engineering warnings never overlay the canvas
+          centre — they live only in the bottom error list. */}
 
       {/* SA-042 Modify options: floating panel under the Modify strip
           (AutoCAD/Revit style), EN/AR, works in 2D and 3D. */}
@@ -5849,6 +5979,18 @@ export default function App(): JSX.Element {
             </select>
           </label>
         )}
+        {hasProject && selected?.kind.kind === 'wall' && (
+          <button type="button" onClick={() => toggleUnjoin(selected.id)}
+            aria-pressed={unjoinedWalls.includes(selected.id)}
+            title={lang === 'ar'
+              ? 'الحوائط المتصلة تتحرك معًا؛ فك الارتباط لفصل هذا الحائط'
+              : 'Connected walls move together; unjoin to separate this wall'}
+            className="rounded-full border border-slate-300 bg-white px-2.5 py-0.5 font-semibold hover:bg-slate-100">
+            {unjoinedWalls.includes(selected.id)
+              ? (lang === 'ar' ? '🔗 إعادة ربط الحائط' : '🔗 Rejoin wall')
+              : (lang === 'ar' ? '⛓️‍💥 فك ارتباط الحائط' : '⛓️‍💥 Unjoin wall')}
+          </button>
+        )}
         {hasProject && tool === 'wallOpening' && (
           <>
             <label className="flex items-center gap-1.5">
@@ -6092,6 +6234,117 @@ export default function App(): JSX.Element {
                 projection={projection}
                 onProjection={(p) => { setProjection(p); if (viewMode === '2d') open3d(); }} />
             )}
+
+            {/* SA-084: wall-face elevation sketch surface for openings */}
+            {sketchCtx?.target === 'opening' && openingSketchWall && state && (() => {
+              const wall = state.elements.find((e) => e.id === openingSketchWall);
+              if (!wall || wall.kind.kind !== 'wall') return null;
+              const wk = wall.kind;
+              const wallLength = Math.max(1, dist(wk.start, wk.end));
+              const baseElev = levelById(wk.base_level)?.elevation ?? 0;
+              const wallHeight = Math.max(1, wk.top_level
+                ? (levelById(wk.top_level)?.elevation ?? baseElev + 3) - baseElev
+                : (wk.unconnected_height ?? 3));
+              const W = 780; const H = 440; const pad = 46;
+              const sc = Math.min((W - pad * 2) / wallLength, (H - pad * 2) / wallHeight);
+              const ox = (W - wallLength * sc) / 2;
+              const oy = (H + wallHeight * sc) / 2;
+              const X = (u: number) => ox + u * sc;
+              const Y = (v: number) => oy - v * sc;
+              const existing = state.elements.filter((e) =>
+                e.id !== openingSketchEdit
+                && (e.kind.kind === 'door' || e.kind.kind === 'window'
+                  || e.kind.kind === 'wall_opening')
+                && e.kind.host_wall === wall.id);
+              const preset = (tag: OpeningShapeTag) => {
+                const shape = presetShape(tag === 'polygon' || tag === 'freeform'
+                  ? 'rectangle' : tag,
+                  Math.max(0.05, openingOpts.width),
+                  Math.max(0.05, openingOpts.height));
+                const w = openingWidth(shape);
+                const u0 = Math.max(0, (wallLength - w) / 2);
+                setSketchChains([{ closed: true, pts: openingOutline(shape)
+                  .map((pt) => ({ x: u0 + pt.u,
+                    y: Math.max(0, openingOpts.sill) + pt.v })) }]);
+                setSketchClicks([]);
+              };
+              return (
+                <div data-testid="opening-sketch-face"
+                  className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-slate-950/70 p-3">
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
+                    <b className="text-emerald-200">
+                      {lang === 'ar' ? `واجهة الحائط · ${wall.name} — ارسم الفتحة`
+                        : `Wall face · ${wall.name} — draw the opening`}
+                    </b>
+                    {(['rectangle', 'arch', 'circle', 'triangle'] as OpeningShapeTag[]).map((tag) => (
+                      <button key={tag} type="button" onClick={() => preset(tag)}
+                        className="rounded-full bg-slate-700 px-2.5 py-1 font-semibold text-slate-100 hover:bg-slate-600">
+                        {openingShapeLabel(tag, lang === 'ar')}
+                      </button>
+                    ))}
+                  </div>
+                  <svg viewBox={`0 0 ${W} ${H}`} role="application"
+                    aria-label={lang === 'ar' ? 'رسم فتحة على واجهة الحائط' : 'Draw opening on wall face'}
+                    className="max-h-[62vh] w-full max-w-[820px] touch-none rounded-xl bg-slate-900 shadow-2xl"
+                    onClick={(e) => {
+                      const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+                      const px = (e.clientX - r.left) / r.width * W;
+                      const py = (e.clientY - r.top) / r.height * H;
+                      const pt = { x: Math.round(((px - ox) / sc) * 20) / 20,
+                        y: Math.round(((oy - py) / sc) * 20) / 20 };
+                      sketchClick(pt, pt);
+                    }}>
+                    <rect x={X(0)} y={Y(wallHeight)} width={wallLength * sc}
+                      height={wallHeight * sc} fill="#1e3a4c" stroke="#38bdf8" strokeWidth={2} />
+                    {Array.from({ length: Math.floor(wallLength) + 1 }, (_, i) => (
+                      <line key={`v${i}`} x1={X(i)} y1={Y(0)} x2={X(i)} y2={Y(wallHeight)}
+                        stroke="rgba(125,211,252,0.18)" />
+                    ))}
+                    {Array.from({ length: Math.floor(wallHeight) + 1 }, (_, i) => (
+                      <line key={`h${i}`} x1={X(0)} y1={Y(i)} x2={X(wallLength)} y2={Y(i)}
+                        stroke="rgba(125,211,252,0.18)" />
+                    ))}
+                    {existing.map((e) => {
+                      const k = e.kind as Extract<ElementKind,
+                        { kind: 'door' | 'window' | 'wall_opening' }>;
+                      const outline = k.kind === 'wall_opening'
+                        ? openingOutline(k.shape).map((pt) => ({
+                            u: k.offset_along_wall + pt.u, v: k.sill_height + pt.v }))
+                        : [{ u: k.offset_along_wall, v: 0 },
+                           { u: k.offset_along_wall + 0.9, v: 0 },
+                           { u: k.offset_along_wall + 0.9, v: 2.1 },
+                           { u: k.offset_along_wall, v: 2.1 }];
+                      return <polygon key={e.id}
+                        points={outline.map((pt) => `${X(pt.u)},${Y(pt.v)}`).join(' ')}
+                        fill="rgba(245,158,11,0.25)" stroke="#f59e0b"
+                        strokeDasharray="5 4" />;
+                    })}
+                    {sketchChains.map((c, i) => (
+                      <polygon key={i}
+                        points={c.pts.map((pt) => `${X(pt.x)},${Y(pt.y)}`).join(' ')}
+                        fill="rgba(52,211,153,0.30)" stroke="#34d399" strokeWidth={2.5}
+                        strokeLinejoin="round" />
+                    ))}
+                    {sketchClicks.length > 0 && (
+                      <polyline
+                        points={sketchClicks.map((pt) => `${X(pt.x)},${Y(pt.y)}`).join(' ')}
+                        fill="none" stroke="#34d399" strokeWidth={2.5} />
+                    )}
+                    {sketchClicks.map((pt, i) => (
+                      <circle key={i} cx={X(pt.x)} cy={Y(pt.y)} r={4} fill="#a7f3d0" />
+                    ))}
+                    <text x={X(0)} y={Y(0) + 20} fill="#bae6fd" fontSize={13}>
+                      {wallLength.toFixed(2)} m × {wallHeight.toFixed(2)} m
+                    </text>
+                  </svg>
+                  <span className="text-xs text-slate-300">
+                    {lang === 'ar'
+                      ? 'استخدم أدوات الرسم في تبويب Sketch بالأعلى، ثم ✓ إنهاء'
+                      : 'Use the Draw tools in the Sketch tab above, then ✓ Finish'}
+                  </span>
+                </div>
+              );
+            })()}
             {loadError && (
               <p className="m-6 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
                 {t.loadError}: {loadError}

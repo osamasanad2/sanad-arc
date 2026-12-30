@@ -107,7 +107,9 @@ export default function ViewCube({ s, mode, orientation, onOrient, onActivate3d,
   const [hoverEdge, setHoverEdge] = useState<number | null>(null);
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
 
-  const target = mode === '3d' ? orientation : { azimuth: Math.PI / 4, polar: 0.96 };
+  // SA-082: cube matches the canvas — Plan shows the flat TOP face
+  // (north up), 3D shows the isometric cube following the camera.
+  const target = mode === '3d' ? orientation : { azimuth: 0, polar: 0.02 };
   // Displayed orientation chases the target with an rAF lerp: face/edge
   // clicks and the 2D<->3D switch glide; drags stay responsive because
   // the chase factor is high and the target keeps moving.
