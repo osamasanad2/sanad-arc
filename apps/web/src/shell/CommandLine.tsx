@@ -109,6 +109,9 @@ export default function CommandLine({ prompt, placeholder, echo, onCommand }: {
             onBlur={() => setFocused(false)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
+                // SA-088: a typed command is submitted, not also a
+                // sketch Finish (empty Enter still finishes).
+                if (value.trim()) e.stopPropagation();
                 if (suggestions.length > 0 && query
                     && !COMMAND_SUGGESTIONS.some((c) => c.cmd === query)) {
                   submit(suggestions[Math.min(highlight, suggestions.length - 1)].cmd);
