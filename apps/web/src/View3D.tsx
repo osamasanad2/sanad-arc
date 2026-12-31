@@ -266,6 +266,7 @@ export default function View3D({
   onDoubleClickElement,
   arRequest = null,
   lang = 'en',
+  modelLocked = false,
 }: {
   state: View3DState;
   selectedId: string | null;
@@ -328,6 +329,8 @@ export default function View3D({
   /** SA-052: ribbon/voice AR request (nonce). */
   arRequest?: { nonce: number } | null;
   lang?: string;
+  /** SA-088: sketch-mode model lock — greyed, no select/drag/edit. */
+  modelLocked?: boolean;
 }): JSX.Element {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -345,6 +348,8 @@ export default function View3D({
   meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId };
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
   placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
+  const lockedRef = useRef(modelLocked);
+  lockedRef.current = modelLocked;
   const editRef = useRef({ selectedIds, editTool, snapEnabled, snapEndpoint,
     onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick,
     onPushPull, onPushPullPick });
@@ -959,6 +964,8 @@ export default function View3D({
     const onDown = (e: PointerEvent) => {
       downAt = { x: e.clientX, y: e.clientY };
       handledClick = false;
+      // SA-088: model frozen while sketching — orbit only.
+      if (lockedRef.current) { handledClick = true; return; }
       if (placementRef.current.placementTool || camRef.current.mode !== 'orbit') return;
       if (e.button !== 0) return;
       const edit = editRef.current;
@@ -1267,6 +1274,7 @@ export default function View3D({
       }
     };
     const onMove = (e: PointerEvent) => {
+      if (lockedRef.current) { ghost.visible = false; return; }
       const placement = placementRef.current;
       if (dragOpening) {
         const wall = dragOpening.wall;
@@ -1846,7 +1854,14 @@ export default function View3D({
   );
   return (
     <div className="relative h-full min-h-[240px] w-full" dir="ltr">
-      <div ref={mountRef} className="absolute inset-0" />
+      <div ref={mountRef} data-model-locked={modelLocked ? 'true' : undefined}
+        className="absolute inset-0"
+        style={modelLocked ? { filter: 'grayscale(1)', opacity: 0.55 } : undefined} />
+      {modelLocked && (
+        <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-full border border-emerald-300/50 bg-[#04150c]/85 px-3 py-1 text-[12px] font-semibold text-emerald-100 shadow-xl">
+          {lang === 'ar' ? '🔒 وضع الرسم — النموذج مقفل' : '🔒 Sketch mode — model locked'}
+        </div>
+      )}
       <div className="sa-hint-pill pointer-events-none absolute left-3 top-3">
         {camMode === 'orbit' ? hint : `${camMode === 'walk' ? 'Walk' : 'Fly'} · WASD move · drag look · Q/E down/up · Shift fast`}
       </div>

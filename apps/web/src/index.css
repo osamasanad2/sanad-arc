@@ -446,3 +446,10 @@ button:disabled { cursor: not-allowed; }
   .sa-header-label { display: none; }
   .sa-header select { max-width: 7rem; }
 }
+
+/* SA-088 Revit sketch-mode model lock: existing model greyed and
+   dimmed in plan while sketching; sketch geometry stays bright. */
+.sa-sketch-locked > *:not(.sa-sketch-layer) {
+  opacity: 0.32;
+  filter: grayscale(1);
+}

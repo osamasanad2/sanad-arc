@@ -401,7 +401,7 @@ export default function App(): JSX.Element {
     cornerSize: 0.5,
     arrayKind: 'rectangular' as 'rectangular' | 'polar' | 'path',
     polarCount: 5, polarAngle: 360, pathCount: 4,
-    paintMaterialId: '',
+    paintMaterialId: '', paintColor: '#c2410c', paintToType: false,
     alignAxis: 'x' as 'x' | 'y',
     profileVertex: 0, profileX: 0, profileY: 0,
   });
@@ -589,9 +589,25 @@ export default function App(): JSX.Element {
   // tab shows + is selected; Finish/Cancel return to prevTab.
   const [sketchCtx, setSketchCtx] = useState<
     { target: 'wall' | 'floor' | 'roof' | 'ceiling' | 'component' | 'mass' | 'mesh' | 'opening';
-      prevTab: TabId } | null>(null);
+      prevTab: TabId;
+      // SA-089 double-click edit: element being edited (wall id when
+      // target='opening' + wallMode='face'), wall face/path mode.
+      editId?: string; wallMode?: 'face' | 'path' } | null>(null);
   const sketchCtxRef = useRef<typeof sketchCtx>(null);
   sketchCtxRef.current = sketchCtx;
+  // SA-088 Revit sketch-mode model lock: while a sketch session is
+  // active the existing model is frozen — dimmed, non-selectable,
+  // non-draggable; only sketch geometry edits until Finish/Cancel.
+  // sketchCommitRef opens the gate only for the Finish commit itself.
+  const sketchCommitRef = useRef(false);
+  const sketchLockedText = lang === 'ar'
+    ? 'وضع الرسم — النموذج مقفل: أنهِ الرسم ✓ أو ألغِه ✗ أولاً'
+    : 'Sketch mode — model locked: Finish \u2713 or Cancel \u2717 the sketch first';
+  const blockSketchEdit = useCallback(() => {
+    pushError('warning', sketchLockedText,
+      lang === 'ar' ? 'وضع الرسم' : 'Sketch mode');
+    setHint(sketchLockedText);
+  }, [lang, sketchLockedText]);
   const activeTabRef = useRef<TabId>('architecture');
   activeTabRef.current = activeTab;
   const [sketchSelected, setSketchSelected] = useState(true);
@@ -606,6 +622,10 @@ export default function App(): JSX.Element {
   const [sketchModifyPick, setSketchModifyPick] = useState<
     { chain: number; point: Point; axis?: Point } | null>(null);
   const sketchHistoryRef = useRef<SketchChain[][]>([]);
+  // SA-089: drag sketch vertices/edges directly (plan + wall face).
+  const sketchDragRef = useRef<{ chain: number; idxs: number[];
+    start: Point; orig: Point[]; moved: boolean } | null>(null);
+  const lastTapRef = useRef<{ id: string; at: number } | null>(null);
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
   const [disciplinePoints, setDisciplinePoints] = useState<Point[]>([]);
@@ -624,6 +644,14 @@ export default function App(): JSX.Element {
       guide?: [Point, Point] } | null>(null);
   // SA-073 Push/Pull: face picked, drag/armed distance preview only —
   // the model is not mutated until commit dispatches EditMesh.
+  // SA-091 face-choice hover (Push/Pull dedicated tool, not Select).
+  const [faceHover, setFaceHover] = useState<{
+    elementId: string; face: number; polygon: Point[];
+    label: string } | null>(null);
+  // SA-092 sub-object vertex/edge drag (Rhino-style grips).
+  const subDragRef = useRef<{ elementId: string;
+    mode: 'vertex' | 'edge'; indices: number[];
+    start: Point; moved: boolean } | null>(null);
   const [pushPull, setPushPull] = useState<{
     elementId: string; face: number; normal: Pt3;
     polygon: Point[]; startPlan: Point; startScreenY: number;
@@ -699,6 +727,28 @@ export default function App(): JSX.Element {
   const dispatch = useCallback((request: unknown): CoreResponse | null => {
     const session = sessionRef.current;
     if (!session) return null;
+    // SA-088: sketch-mode model lock at the Command Bus — every
+    // mutating op is refused while sketching (read-only reports and
+    // the Finish commit pass); refusal lands in the bottom error
+    // list, never a centre-screen popup.
+    if (sketchCtxRef.current && !sketchCommitRef.current) {
+      const op = (request as { op?: string } | null)?.op ?? '';
+      const readOnly = [
+        'state', 'sevc_preview', 'sevc_compare', 'sevc_diff',
+        'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
+        'sheet_view', 'schedule', 'analysis_run', 'planning_report',
+        'adk_report', 'export_ifc',
+      ];
+      if (!readOnly.includes(op)) {
+        const ar = window.localStorage.getItem(LANG_KEY) === 'ar';
+        const msg = ar
+          ? 'وضع الرسم — النموذج مقفل: أنهِ الرسم \u2713 أو ألغِه \u2717 أولاً'
+          : 'Sketch mode — model locked: Finish \u2713 or Cancel \u2717 the sketch first';
+        pushError('warning', msg, ar ? 'وضع الرسم' : 'Sketch mode');
+        setHint(msg);
+        return null;
+      }
+    }
     // SA-075: while previewing a past version, only read-only ops (and
     // branch creation, which does not touch the model) may run.
     // Editing is blocked with a visible hint, never applied silently.
@@ -1574,26 +1624,36 @@ export default function App(): JSX.Element {
     };
     return labels[target][ar ? 1 : 0];
   };
-  const startSketch = useCallback((target: NonNullable<typeof sketchCtx>['target']) => {
+  const startSketch = useCallback((target: NonNullable<typeof sketchCtx>['target'],
+    opts?: { editId?: string; wallMode?: 'face' | 'path';
+      chains?: SketchChain[]; height?: number }) => {
     const prevTab = sketchCtxRef.current?.prevTab ?? activeTabRef.current;
-    setSketchCtx({ target, prevTab });
+    const ctx = { target, prevTab, editId: opts?.editId, wallMode: opts?.wallMode };
+    sketchCtxRef.current = ctx;
+    setSketchCtx(ctx);
     setSketchSelected(true);
-    setSketchChains([]); setSketchClicks([]);
+    setSketchChains(opts?.chains ?? []); setSketchClicks([]);
     setSketchModifyArm(null); setSketchModifyPick(null);
     sketchHistoryRef.current = [];
+    // SA-088: freeze the model — drop any model selection/drag so
+    // nothing existing can be edited until Finish/Cancel.
+    setSelection([]); setSelectedDimensionId(null); setSelectedTagId(null);
+    setDrag(null); setSelectionBox(null); setModifyPick(null);
+    setPushPull(null); setMeshSelection(null);
     setDrawTool('line');
     setSketchOpts((o) => ({ ...o, height:
-      target === 'mass' ? 6 : target === 'mesh' ? 3
+      opts?.height ?? (target === 'mass' ? 6 : target === 'mesh' ? 3
       : target === 'component'
         ? (inPlace?.shape === 'sweep' ? inPlace.profileHeight
           : inPlace?.profileWidth ?? 0.5)
-        : o.height }));
+        : o.height) }));
     setHint(lang === 'ar'
-      ? 'وضع الرسم: اختر أداة من تبويب «رسم» ثم انقر على المسقط — ✓ إنهاء أو ✗ إلغاء'
-      : 'Sketch mode: pick a Draw tool in the Sketch tab, click in plan — ✓ Finish or ✗ Cancel');
-  }, [lang, inPlace]);
+      ? 'وضع الرسم — النموذج مقفل: ارسم بأدوات تبويب «رسم»، ثم ✓ إنهاء أو ✗ إلغاء'
+      : 'Sketch mode — model locked: draw with the Sketch tab tools, then \u2713 Finish or \u2717 Cancel');
+  }, [lang, inPlace, setSelection]);
   const endSketch = useCallback((restoreTab = true) => {
     const prev = sketchCtxRef.current?.prevTab;
+    sketchCtxRef.current = null;
     setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
     setSketchModifyArm(null); setSketchModifyPick(null);
     sketchHistoryRef.current = [];
@@ -1604,6 +1664,73 @@ export default function App(): JSX.Element {
     endSketch(true);
     setHint(lang === 'ar' ? 'أُلغي الرسم — لم يُنشأ عنصر' : 'Sketch cancelled — no element created');
   }, [endSketch, lang]);
+  // SA-089: double-click/double-tap an element opens Edit Sketch
+  // with its existing profile loaded; model locked (SA-088) until
+  // Finish applies to the same element or Cancel discards.
+  const startEditSketch = useCallback((el: ElementState): boolean => {
+    if (!state?.initialized || sketchCtxRef.current) return false;
+    const k = el.kind;
+    const toPlanView = () => {
+      if (viewMode === '3d') {
+        const plan = openViews.find((v) => v.kind === 'floorPlan');
+        if (plan) setActiveViewId(plan.id);
+        else if (defaults?.l0) openPlan(defaults.l0.id);
+      }
+    };
+    if (k.kind === 'wall') {
+      // Clarification: wall face first — draw any opening shape;
+      // Path mode toggle edits the wall path itself.
+      setOpeningSketchEdit(null);
+      setOpeningSketchWall(el.id);
+      setTool('wallOpening');
+      startSketch('opening', { editId: el.id, wallMode: 'face' });
+      return true;
+    }
+    if (k.kind === 'wall_opening') {
+      setOpeningSketchEdit(el.id);
+      setOpeningSketchWall(k.host_wall);
+      setTool('wallOpening');
+      startSketch('opening', { editId: k.host_wall, wallMode: 'face',
+        chains: [{ closed: true, pts: openingOutline(k.shape)
+          .map((pt) => ({ x: k.offset_along_wall + pt.u,
+            y: k.sill_height + pt.v })) }] });
+      return true;
+    }
+    if (k.kind === 'floor' || k.kind === 'roof' || k.kind === 'ceiling') {
+      toPlanView(); setTool(k.kind);
+      startSketch(k.kind, { editId: el.id,
+        chains: [{ closed: true, pts: k.boundary.map((pt) => ({ ...pt })) }] });
+      return true;
+    }
+    if (k.kind === 'component') {
+      const computed = (state.components ?? []).find((c) => c.element_id === el.id);
+      if (!computed || computed.footprint.length < 3) return false;
+      toPlanView(); setTool('inPlace');
+      startSketch('component', { editId: el.id,
+        chains: [{ closed: true, pts: computed.footprint.map((pt) => ({ ...pt })) }] });
+      return true;
+    }
+    if (k.kind === 'mesh') {
+      const zs = k.vertices.map((v) => v.z);
+      const z0 = Math.min(...zs); const z1 = Math.max(...zs);
+      const seen = new Set<string>(); const pts: Point[] = [];
+      for (const v of k.vertices) {
+        if (Math.abs(v.z - z0) > 1e-6) continue;
+        const key = `${v.x.toFixed(4)},${v.y.toFixed(4)}`;
+        if (!seen.has(key)) { seen.add(key); pts.push({ x: v.x, y: v.y }); }
+      }
+      if (pts.length < 3) return false;
+      const cx = pts.reduce((a, q) => a + q.x / pts.length, 0);
+      const cy = pts.reduce((a, q) => a + q.y / pts.length, 0);
+      pts.sort((a, b) => Math.atan2(a.y - cy, a.x - cx)
+        - Math.atan2(b.y - cy, b.x - cx));
+      toPlanView(); setTool('massBox');
+      startSketch('mass', { editId: el.id, height: Math.max(0.1, z1 - z0),
+        chains: [{ closed: true, pts }] });
+      return true;
+    }
+    return false;
+  }, [state, viewMode, openViews, defaults, openPlan, startSketch]);
   const pushSketchHistory = useCallback(() => {
     sketchHistoryRef.current = [...sketchHistoryRef.current.slice(-49),
       sketchChains.map((c) => ({ pts: [...c.pts], closed: c.closed }))];
@@ -1635,7 +1762,7 @@ export default function App(): JSX.Element {
     } else setSketchChains((cs) => cs.slice(0, -1));
   }, [sketchClicks.length]);
 
-  const finishSketch = useCallback(() => {
+  const finishSketchInner = useCallback(() => {
     const ctx = sketchCtxRef.current;
     if (!ctx) return;
     // Commit a pending line/spline chain first (Enter behaviour).
@@ -1652,6 +1779,27 @@ export default function App(): JSX.Element {
       if (!chains.length) {
         setHint(ar ? 'ارسم خط جدار أولًا' : 'Draw a wall line first'); return;
       }
+      if (ctx.editId) {
+        // SA-089 wall path edit: first segment updates the same wall
+        // (hosted doors/windows/openings revalidated by core), extra
+        // segments become new connected walls.
+        const el = state?.elements.find((e) => e.id === ctx.editId);
+        const segs = chains.flatMap((c) => c.closed
+          ? ringSegments(c.pts) : chainSegments(c.pts));
+        if (!el || el.kind.kind !== 'wall' || !segs.length) return;
+        const res = execute({ type: 'UpdateElement', id: el.id,
+          kind: { ...el.kind, start: segs[0][0], end: segs[0][1] } });
+        if (res?.status !== 'ok') {
+          const msg = res?.message ?? (ar ? 'رفضت النواة تعديل الجدار' : 'Core rejected the wall edit');
+          pushError('error', msg, ar ? 'تحرير جدار' : 'Edit wall', el.id);
+          setHint(msg); return;
+        }
+        for (const [a, b] of segs.slice(1)) addWallSegment(a, b);
+        setSelection([el.id]);
+        endSketch(true);
+        setHint(ar ? 'حُدّث مسار الجدار ✓' : 'Wall path updated ✓');
+        return;
+      }
       let made = 0;
       for (const c of chains) {
         const segs = c.closed ? ringSegments(c.pts) : chainSegments(c.pts);
@@ -1663,7 +1811,7 @@ export default function App(): JSX.Element {
       return;
     }
     // Sweep components finish from an open path, not a loop.
-    if (ctx.target === 'component' && inPlace?.shape === 'sweep') {
+    if (ctx.target === 'component' && !ctx.editId && inPlace?.shape === 'sweep') {
       const path = chains.flatMap((c) => c.pts);
       if (path.length < 2) { setHint(ar ? 'ارسم مسار الكنس أولًا' : 'Draw the sweep path first'); return; }
       if (finishInPlace(path, sketchOpts.height)) endSketch(true);
@@ -1710,6 +1858,51 @@ export default function App(): JSX.Element {
     if (invalid) { setHint(SKETCH_ERRORS[invalid][ar ? 'ar' : 'en']); return; }
     const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
     if (!levelId) { setHint(t.hintDefaultsFirst); return; }
+    if (ctx.editId && (ctx.target === 'floor' || ctx.target === 'roof'
+        || ctx.target === 'ceiling' || ctx.target === 'component'
+        || ctx.target === 'mass' || ctx.target === 'mesh')) {
+      const el = state?.elements.find((e) => e.id === ctx.editId);
+      if (!el) return;
+      let kind: unknown = null;
+      if (el.kind.kind === 'floor' || el.kind.kind === 'roof'
+          || el.kind.kind === 'ceiling') {
+        kind = { ...el.kind, boundary: loop };
+      } else if (el.kind.kind === 'component') {
+        const xs = loop.map((q) => q.x); const ys = loop.map((q) => q.y);
+        kind = { ...el.kind, position: {
+          x: (Math.min(...xs) + Math.max(...xs)) / 2,
+          y: (Math.min(...ys) + Math.max(...ys)) / 2 } };
+      } else if (el.kind.kind === 'mesh') {
+        const z0 = Math.min(...el.kind.vertices.map((v) => v.z));
+        const h = Math.max(0.1, sketchOpts.height);
+        const n = loop.length;
+        const vertices = [
+          ...loop.map((q) => ({ x: q.x, y: q.y, z: z0 })),
+          ...loop.map((q) => ({ x: q.x, y: q.y, z: z0 + h })),
+        ];
+        const faces: number[][] = [
+          loop.map((_, i) => n - 1 - i),
+          loop.map((_, i) => n + i),
+        ];
+        for (let i = 0; i < n; i++) {
+          const j = (i + 1) % n;
+          faces.push([i, j, n + j], [i, n + j, n + i]);
+        }
+        kind = { ...el.kind, vertices, faces };
+      }
+      if (!kind) return;
+      const res = execute({ type: 'UpdateElement', id: el.id, kind });
+      if (res?.status === 'ok') {
+        setSelection([el.id]);
+        endSketch(true);
+        setHint(ar ? 'حُدّث العنصر ✓' : 'Element updated ✓');
+      } else {
+        const msg = res?.message ?? (ar ? 'رفضت النواة التعديل' : 'Core rejected the edit');
+        pushError('error', msg, ar ? 'تحرير سكتش' : 'Edit sketch', el.id);
+        setHint(msg);
+      }
+      return;
+    }
     if (ctx.target === 'floor' || ctx.target === 'roof' || ctx.target === 'ceiling') {
       const family = ctx.target;
       const polyType = chosenType(family);
@@ -1760,6 +1953,12 @@ export default function App(): JSX.Element {
     inPlace, finishInPlace, sketchOpts.height, activeLevelId, baseLevelId,
     defaults, t, chosenType, definesSlope, roofSlopeDeg, execute, state, levelById,
     openingSketchWall, openingSketchEdit, setSelection]);
+  // SA-088: the Finish commit is the one model mutation allowed
+  // while the sketch lock is on.
+  const finishSketch = useCallback(() => {
+    sketchCommitRef.current = true;
+    try { finishSketchInner(); } finally { sketchCommitRef.current = false; }
+  }, [finishSketchInner]);
 
   // Nearest sketch chain to a point (Modify pick), with projection.
   const nearestSketchChain = useCallback((p: Point):
@@ -2869,7 +3068,12 @@ export default function App(): JSX.Element {
         if (!ids.length) { setHint(s.needSelection); break; }
         armPick('matchType', null); break;
       case 'createSimilar': createSimilar(); break;
-      case 'paint': armPick('paint', 'paint'); break;
+      case 'paint':
+        armPick('paint', 'paint');
+        setHint(lang === 'ar'
+          ? 'اختر المادة ثم انقر عنصرًا لدهانه — يبقى نشطًا لعدة نقرات، Esc للخروج'
+          : 'Choose a material, then click an element to paint it — stays active, Esc exits');
+        break;
       case 'editProfile': armPick('editProfile', 'editProfile'); break;
       case 'delete': deleteSelected(); break;
     }
@@ -3093,16 +3297,35 @@ export default function App(): JSX.Element {
     }
     if (pick === 'paint') {
       if (!modifyOpts.paintMaterialId) {
-        setHint(ar ? 'اختر خامة في لوحة الدهان أولًا' : 'Pick a material in the Paint panel first');
+        setHint(ar ? 'اختر المادة أولًا من لوحة الدهان' : 'Choose a material in the Paint panel first');
         return true;
       }
       if (!hit || !('type_id' in hit.kind)) { setHint(modifyHint('paint', lang)); return true; }
       if (guardPinned([hit.id])) return true;
-      const res = execute({ type: 'SetTypeMaterial', type_id: hit.kind.type_id,
-        material_id: modifyOpts.paintMaterialId });
-      if (res?.status === 'ok')
-        setHint(ar ? `دُهن نوع «${hit.name}» ✓ — انقر عناصر أخرى أو Esc`
-          : `Painted the type of “${hit.name}” ✓ — click more or Esc`);
+      if (modifyOpts.paintToType) {
+        const res = execute({ type: 'SetTypeMaterial', type_id: hit.kind.type_id,
+          material_id: modifyOpts.paintMaterialId });
+        if (res?.status === 'ok')
+          setHint(ar ? `دُهن نوع «${hit.name}» كله ✓ — انقر عناصر أخرى أو Esc`
+            : `Painted the whole type of “${hit.name}” ✓ — click more or Esc`);
+        return true;
+      }
+      // SA-093 instance-only: duplicate the type with the material
+      // and assign it to this element alone (quantities follow).
+      const srcType = (state.types ?? []).find((ty) => ty.id === (hit.kind as { type_id: string }).type_id);
+      if (!srcType) return true;
+      const mat = (state.materials ?? []).find((m) => m.id === modifyOpts.paintMaterialId);
+      const newTypeId = crypto.randomUUID();
+      const kind = { ...srcType.kind, material_id: modifyOpts.paintMaterialId };
+      const r1 = execute({ type: 'CreateType', id: newTypeId,
+        name: `${srcType.name} · ${mat?.name ?? 'Paint'}`, kind });
+      if (r1?.status !== 'ok') { setHint(r1?.message ?? 'Paint rejected'); return true; }
+      const r2 = execute({ type: 'ChangeType', id: hit.id, type_id: newTypeId });
+      if (r2?.status === 'ok') {
+        setSelection([hit.id]);
+        setHint(ar ? `دُهن «${hit.name}» بـ${mat?.name ?? ''} ✓ — انقر عناصر أخرى أو Esc`
+          : `Painted “${hit.name}” ${mat?.name ?? ''} ✓ — click more or Esc`);
+      } else setHint(r2?.message ?? 'Paint rejected');
       return true;
     }
     if (pick === 'editProfile') {
@@ -3184,6 +3407,9 @@ export default function App(): JSX.Element {
   }, [state?.initialized, execute, createDefaults, dispatch, activeLevelId, baseLevelId, open3d]);
 
   const activateTool = useCallback((next: Tool) => {
+    // SA-088: no other model tool while sketching (Revit greys them
+    // out); Pan stays available for navigation.
+    if (sketchCtxRef.current && next !== 'pan') { blockSketchEdit(); return; }
     setModifyPick(null); setPickFirst(null); setPickTargetId(null);
     setTool(next);
     setWallStart(null);
@@ -3221,14 +3447,29 @@ export default function App(): JSX.Element {
     }
     const target = sketchTargets[next];
     if (target) startSketch(target);
-    else if (sketchCtxRef.current) {
-      setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
-      setSketchModifyArm(null); setSketchModifyPick(null);
-    }
-  }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch, selected]);
+    // SA-091: face-edit tools prompt to choose a face (status bar,
+    // never centre screen); hover highlights the candidate face.
+    if (next === 'pushPull') setHint(lang === 'ar'
+      ? 'اختر الوجه الذي تريد تعديله — مرّر فوق وجه كتلة ثم انقر واسحب (Tab للتنقل بين الأوجه، Esc للإلغاء)'
+      : 'Select a face to edit — hover a mass face, click and drag (Tab cycles faces, Esc cancels)');
+    if (next === 'wallOpening' && !selected) setHint(lang === 'ar'
+      ? 'اختر وجه الحائط — انقر حائطًا لرسم الفتحة على وجهه'
+      : 'Select a wall face — click a wall to sketch the opening on its face');
+  }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch, selected, blockSketchEdit, lang]);
   activateToolRef.current = activateTool;
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
+    // SA-088: while sketching only view/navigation/read-only actions
+    // pass; model actions are refused into the bottom error list.
+    if (sketchCtxRef.current) {
+      const allowed = action.startsWith('toggle:') || action.startsWith('view:')
+        || action.startsWith('window:') || action.startsWith('camera:')
+        || action.startsWith('help:') || action.startsWith('env:')
+        || action.startsWith('sheets:')
+        || ['language', 'customise:open', 'clash:open', 'analysis:open',
+          'adk:open', 'sevc:open', 'tool:pan'].includes(action);
+      if (!allowed) { blockSketchEdit(); return; }
+    }
     if (action.startsWith('tool:')) { activateTool(action.slice(5) as Tool); return; }
     if (action === 'sketch:component') {
       if (!state?.initialized) { setHint(s.needProject); return; }
@@ -3380,12 +3621,21 @@ export default function App(): JSX.Element {
     }
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
-    activeLevelId, lang, selectedIds, selectedId, s, state, startSketch]);
+    activeLevelId, lang, selectedIds, selectedId, s, state, startSketch, blockSketchEdit]);
 
   // SA-021 command line: real commands only (tools/actions), honest
   // unknown-command echo; future AI entry point, no fake AI.
   const runCommandLine = useCallback((raw: string) => {
     const cmd = raw.trim().toUpperCase();
+    // SA-088: command-bar model commands are disabled while
+    // sketching, with the reason in the bottom error list.
+    if (sketchCtxRef.current) {
+      if (cmd === 'FINISH' || cmd === 'DONE') { finishSketch(); return; }
+      if (cmd === 'CANCEL') { cancelSketch(); return; }
+      if (['HELP', '?', 'PA', 'PAN', '2D', 'PLAN', '3D', 'DARK', 'LIGHT'].includes(cmd)) {
+        // fall through to the read-only/view handling below
+      } else { blockSketchEdit(); return; }
+    }
     const toolCommands: Record<string, Tool> = {
       WA: 'wall', WALL: 'wall', DR: 'door', DOOR: 'door', WN: 'window',
       WINDOW: 'window', WO: 'wallOpening', OPENING: 'wallOpening',
@@ -3465,7 +3715,7 @@ export default function App(): JSX.Element {
       default: setHint(t.commandUnknown.replace('{cmd}', cmd)); break;
     }
   }, [state?.initialized, activateTool, deleteSelected, open3d, dispatchAction, dispatch,
-    saveNow, newProject, exportFile, s, t]);
+    saveNow, newProject, exportFile, s, t, finishSketch, cancelSketch, blockSketchEdit]);
 
   // SA-059: native desktop menu -> same actions as the ribbon.
   useEffect(() => {
@@ -3515,9 +3765,19 @@ export default function App(): JSX.Element {
       return;
     }
     if (modifyPick) {
+      // Esc cancels paint/measure/any Modify pick fully → Select.
       setModifyPick(null); setPickFirst(null); setPickTargetId(null);
-      setMeasurePts([]);
-      setHint(lang === 'ar' ? 'أُلغيت أداة التعديل' : 'Modify tool cancelled');
+      setMeasurePts([]); setModifyPanel(null);
+      activateTool('select');
+      setHint(lang === 'ar' ? 'أُلغي الأمر — أداة التحديد' : 'Command cancelled — Select tool');
+      return;
+    }
+    if (tool === 'pushPull' && !pushPull) {
+      setFaceHover(null); activateTool('select'); return;
+    }
+    if (meshMode !== 'object') {
+      setMeshMode('object'); setMeshSelection(null);
+      setHint(lang === 'ar' ? 'خرجت من تحرير النقطة/الحافة/الوجه' : 'Exited vertex/edge/face editing');
       return;
     }
     if (pushPull) {
@@ -3537,10 +3797,15 @@ export default function App(): JSX.Element {
       setHint(lang === 'ar' ? 'أُلغيت الخطوة — Esc مجددًا للتحديد' : 'Step cancelled — Esc again for Select');
       return;
     }
+    // Final Esc: clear selection/prompts/modes → Select idle (arrow
+    // cursor). Never deletes an element.
     setSelectedId(null); setSelectedIds([]); setSelectedDimensionId(null);
     setSelectionBox(null); setDrag(null); setSelectedTagId(null);
     setFileMenuOpen(false); setDialog(null); setPaletteOpen(false);
+    setFaceHover(null); setMeshMode('object'); setMeshSelection(null);
+    setModifyPanel(null); setPendingComponent(null);
     activateTool('select');
+    setHint(lang === 'ar' ? 'أُلغي الأمر — أداة التحديد' : 'Command cancelled — Select tool');
   }, [modifyPick, floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
     mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull,
     sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch]);
@@ -3560,6 +3825,46 @@ export default function App(): JSX.Element {
         e.preventDefault(); cancelStep(); return;
       }
       if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return;
+      // SA-091: Tab cycles candidate faces while choosing a face.
+      if (e.type === 'keydown' && e.key === 'Tab' && tool === 'pushPull'
+          && !sketchCtxRef.current) {
+        e.preventDefault();
+        const elId = faceHover?.elementId ?? selectedId;
+        const el = state?.elements.find((x) => x.id === elId);
+        if (el?.kind.kind === 'mesh' && el.kind.faces.length) {
+          const next = ((faceHover?.face ?? -1) + 1) % el.kind.faces.length;
+          const mk = el.kind;
+          setFaceHover({ elementId: el.id, face: next,
+            polygon: mk.faces[next].map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y })),
+            label: `Face ${next + 1}/${mk.faces.length}` });
+          setSelection([el.id]);
+          setMeshMode('face');
+          setMeshSelection({ elementId: el.id, mode: 'face', indices: [next] });
+        }
+        return;
+      }
+      // SA-088: keyboard edits only the sketch while sketching.
+      if (sketchCtxRef.current) {
+        const mod0 = e.ctrlKey || e.metaKey;
+        if (e.type === 'keydown' && (e.key === 'Delete' || e.key === 'Backspace')) {
+          e.preventDefault();
+          if (sketchClicks.length) setSketchClicks((c) => c.slice(0, -1));
+          else if (sketchChains.length) {
+            pushSketchHistory();
+            setSketchChains((cs) => cs.slice(0, -1));
+            setHint(lang === 'ar' ? 'حُذف آخر خط رسم' : 'Last sketch line deleted');
+          } else blockSketchEdit();
+          return;
+        }
+        if (e.type === 'keydown' && mod0 && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+          e.preventDefault(); undoSketchSegment(); return;
+        }
+        if (e.type === 'keydown' && e.key !== 'F8' && e.code !== 'Space') {
+          // Model shortcuts (copy/paste/select-all/undo/redo/save/
+          // tool letters) are refused; Enter/Esc handled above.
+          if (mod0 || /^[a-z]$/i.test(e.key)) { e.preventDefault(); blockSketchEdit(); return; }
+        }
+      }
       // SA-073: typing a number during Push/Pull sets exact distance.
       if (e.type === 'keydown' && pushPull && !e.ctrlKey && !e.metaKey
           && (/^[0-9.\-]$/.test(e.key) || e.key === 'Backspace')) {
@@ -3642,7 +3947,8 @@ export default function App(): JSX.Element {
     };
   }, [dispatch, deleteSelected, selectedId, selectedDimensionId, floorPoints, closeFloor, saveNow,
     newProject, activateTool, state, selectedTagId, pendingComponent, selectedIds, execute, setSelection,
-    tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks, pushPull]);
+    tool, disciplinePoints, placeDiscipline, finishCommand, cancelStep, wallStart, gridStart, sepStart, dimPicks, pushPull,
+    sketchClicks.length, sketchChains.length, pushSketchHistory, undoSketchSegment, blockSketchEdit, lang]);
 
   const elementVisible = useCallback((el: ElementState): boolean => {
     if (!controlsVisible(controls, el)) return false;
@@ -3977,6 +4283,17 @@ export default function App(): JSX.Element {
       return;
     }
     if (sketchCtxRef.current) { sketchClick(snap(raw, e.shiftKey), raw); return; }
+    // SA-089 double-tap (phone) = double-click edit sketch.
+    if ((tool === 'select' || tool === 'move') && e.detail < 2) {
+      const hit0 = hitTest(raw);
+      const now = Date.now();
+      if (hit0 && lastTapRef.current?.id === hit0.id
+          && now - lastTapRef.current.at < 400) {
+        lastTapRef.current = null;
+        if (startEditSketch(hit0)) return;
+      }
+      lastTapRef.current = hit0 ? { id: hit0.id, at: now } : null;
+    }
     if (tool === 'select' && meshMode !== 'object' && selected?.kind.kind === 'mesh') {
       // SA-033 sub-object pick in plan: nearest vertex / canonical edge /
       // containing face of the selected mesh; Shift adds to selection.
@@ -4530,6 +4847,34 @@ export default function App(): JSX.Element {
       return;
     }
     if (e.button !== 0 || !state?.initialized) return;
+    // SA-088: no model select/drag/grips while sketching; the click
+    // belongs to the sketch (onPlanClick) or Pick Lines/Walls.
+    // SA-089: pressing a sketch vertex/edge drags it instead.
+    if (sketchCtxRef.current) {
+      if (sketchCtxRef.current.target === 'opening') return;
+      const { px, py } = eventPoint(e);
+      const raw = toPlan(px, py);
+      const tol = Math.max(0.15, 12 / view.scale);
+      for (let ci = 0; ci < sketchChains.length; ci++) {
+        const c = sketchChains[ci];
+        const vi = c.pts.findIndex((q) => dist(raw, q) <= tol);
+        if (vi >= 0) {
+          pushSketchHistory();
+          sketchDragRef.current = { chain: ci, idxs: [vi], start: raw,
+            orig: [{ ...c.pts[vi] }], moved: false };
+          return;
+        }
+      }
+      const near = nearestSketchChain(raw);
+      if (near && near.d <= tol) {
+        const c = sketchChains[near.chain];
+        const idxs = [near.seg, (near.seg + 1) % c.pts.length];
+        pushSketchHistory();
+        sketchDragRef.current = { chain: near.chain, idxs, start: raw,
+          orig: idxs.map((i) => ({ ...c.pts[i] })), moved: false };
+      }
+      return;
+    }
     // SA-078: an armed Modify pick owns the click — mousedown must
     // not steal the selection/drag before onPlanClick completes it.
     if (modifyPick) return;
@@ -4560,6 +4905,62 @@ export default function App(): JSX.Element {
         distance: 0, typed: '', phase: 'drag', moved: false });
       setHint(null);
       return;
+    }
+    // SA-092: grab a vertex/edge grip of the selected mass/mesh and
+    // drag it (Rhino-style); commit one EditMesh on release.
+    if (tool === 'select' && (meshMode === 'vertex' || meshMode === 'edge')
+        && selected?.kind.kind === 'mesh') {
+      const { px, py } = eventPoint(e);
+      const raw = toPlan(px, py);
+      const mk = selected.kind;
+      const tol = Math.max(0.2, 14 / view.scale);
+      if (meshMode === 'vertex') {
+        let best = -1; let bd = tol;
+        mk.vertices.forEach((v, i) => {
+          const d = dist(raw, { x: v.x, y: v.y });
+          if (d <= bd) { bd = d; best = i; }
+        });
+        if (best >= 0) {
+          const indices = e.shiftKey && meshSelection?.elementId === selected.id
+            ? [...new Set([...meshSelection.indices, best])] : [best];
+          setMeshSelection({ elementId: selected.id, mode: 'vertex', indices });
+          subDragRef.current = { elementId: selected.id, mode: 'vertex',
+            indices, start: raw, moved: false };
+          return;
+        }
+      } else {
+        const edges = (state.meshes ?? [])
+          .find((m) => m.element_id === selected.id)?.edges ?? [];
+        let best = -1; let bd = tol;
+        edges.forEach(([a, b], i) => {
+          const d = segmentProjection(raw,
+            { x: mk.vertices[a].x, y: mk.vertices[a].y },
+            { x: mk.vertices[b].x, y: mk.vertices[b].y }).d;
+          if (d <= bd) { bd = d; best = i; }
+        });
+        if (best >= 0) {
+          const indices = e.shiftKey && meshSelection?.elementId === selected.id
+            ? [...new Set([...meshSelection.indices, best])] : [best];
+          setMeshSelection({ elementId: selected.id, mode: 'edge', indices });
+          subDragRef.current = { elementId: selected.id, mode: 'edge',
+            indices, start: raw, moved: false };
+          return;
+        }
+      }
+    }
+    // SA-092 face mode: click face arms dedicated Push/Pull on it.
+    if (tool === 'select' && meshMode === 'face'
+        && selected?.kind.kind === 'mesh') {
+      const { px, py } = eventPoint(e);
+      const hit = pickPushPullFace(toPlan(px, py));
+      if (hit && hit.elementId === selected.id) {
+        activateTool('pushPull');
+        setMeshSelection({ elementId: hit.elementId, mode: 'face',
+          indices: [hit.face] });
+        setFaceHover({ elementId: hit.elementId, face: hit.face,
+          polygon: hit.polygon, label: 'Face' });
+        return;
+      }
     }
     // SA-020: drag editing with select/move/copy tools (left button).
     if (tool !== 'select' && tool !== 'move' && tool !== 'copy') return;
@@ -4662,6 +5063,31 @@ export default function App(): JSX.Element {
   }
   function onMouseMove(e: React.PointerEvent): void {
     const { px, py } = eventPoint(e);
+    if (subDragRef.current) {
+      const raw = toPlan(px, py);
+      const d = subDragRef.current;
+      if (dist(raw, d.start) > 0.01) d.moved = true;
+      setCursor(raw);
+      setHint(lang === 'ar'
+        ? `سحب ${d.mode === 'vertex' ? 'نقطة' : 'حافة'}: Δ ${(raw.x - d.start.x).toFixed(2)}, ${(raw.y - d.start.y).toFixed(2)} م`
+        : `Drag ${d.mode}: Δ ${(raw.x - d.start.x).toFixed(2)}, ${(raw.y - d.start.y).toFixed(2)} m`);
+      return;
+    }
+    if (sketchDragRef.current) {
+      const raw = toPlan(px, py);
+      const d = sketchDragRef.current;
+      const delta = { x: raw.x - d.start.x, y: raw.y - d.start.y };
+      if (Math.hypot(delta.x, delta.y) > 0.01) d.moved = true;
+      setSketchChains((cs) => cs.map((c, ci) => ci !== d.chain ? c : {
+        ...c, pts: c.pts.map((q, i) => {
+          const oi = d.idxs.indexOf(i);
+          return oi < 0 ? q : { x: d.orig[oi].x + delta.x,
+            y: d.orig[oi].y + delta.y };
+        }),
+      }));
+      setCursor(raw);
+      return;
+    }
     if (panRef.current) {
       const dx = px - panRef.current.px;
       const dy = py - panRef.current.py;
@@ -4782,9 +5208,52 @@ export default function App(): JSX.Element {
       }
       return;
     }
+    if (tool === 'pushPull' && !pushPull) {
+      const hit = pickPushPullFace(raw);
+      if (hit) {
+        const el = state?.elements.find((x) => x.id === hit.elementId);
+        const area = ringArea(hit.polygon);
+        const label = Math.abs(hit.normal.z) > 0.7
+          ? (hit.normal.z > 0 ? 'Top' : 'Bottom') : 'Side';
+        setFaceHover({ elementId: hit.elementId, face: hit.face,
+          polygon: hit.polygon,
+          label: `${el?.name ?? ''} · ${label} face · ${area.toFixed(2)} m²` });
+      } else setFaceHover(null);
+    }
     setCursor(snap(raw, e.shiftKey));
   }
-  function onMouseUp(): void {
+  function onMouseUp(e?: React.PointerEvent): void {
+    if (subDragRef.current) {
+      const d = subDragRef.current;
+      subDragRef.current = null;
+      if (d.moved && e) {
+        const { px, py } = eventPoint(e);
+        const raw = toPlan(px, py);
+        let delta = { x: raw.x - d.start.x, y: raw.y - d.start.y, z: 0 };
+        if (ortho) delta = Math.abs(delta.x) >= Math.abs(delta.y)
+          ? { ...delta, y: 0 } : { ...delta, x: 0 };
+        if (snapGrid) delta = { ...delta,
+          x: Math.round(delta.x * 20) / 20, y: Math.round(delta.y * 20) / 20 };
+        const res = execute({ type: 'EditMesh', id: d.elementId,
+          operation: { operation: 'transform_sub_object',
+            selection: { mode: d.mode, indices: d.indices },
+            transform: { transform: 'translate', delta } } });
+        if (res?.status === 'ok') {
+          suppressClickRef.current = true;
+          setHint(lang === 'ar' ? 'تم تشكيل العنصر ✓' : 'Reshaped ✓');
+        } else {
+          const msg = res?.message ?? 'Edit rejected';
+          pushError('error', msg, lang === 'ar' ? 'تحرير نقطة/حافة' : 'Vertex/edge edit', d.elementId);
+          setHint(msg);
+        }
+      }
+      return;
+    }
+    if (sketchDragRef.current) {
+      if (sketchDragRef.current.moved) suppressClickRef.current = true;
+      sketchDragRef.current = null;
+      return;
+    }
     if (pushPull && tool === 'pushPull' && pushPull.phase === 'drag') {
       suppressClickRef.current = true;
       if (pushPull.moved && Math.abs(pushPull.distance) >= 0.005) {
@@ -5059,23 +5528,37 @@ export default function App(): JSX.Element {
   const toolFamily = TOOL_FAMILY[tool];
   const familyTypes = toolFamily
     ? (state?.types ?? []).filter((ty) => ty.kind.family === toolFamily) : [];
+  // Cursor states: idle/Select arrow, drawing crosshair, Paint
+  // brush, Push/face-choice pointer, vertex/edge move/grab, pan grab.
+  const planCursorName = modifyPick === 'paint' ? 'paint'
+    : sketchCtx ? 'crosshair'
+    : tool === 'pushPull' ? 'pointer'
+    : tool === 'pan' ? 'grab'
+    : meshMode === 'vertex' || meshMode === 'edge' ? 'move'
+    : tool === 'select' ? 'arrow' : 'crosshair';
+  const planCursorClass = planCursorName === 'arrow' ? 'cursor-default'
+    : planCursorName === 'pointer' ? 'cursor-pointer'
+    : planCursorName === 'grab' ? 'cursor-grab'
+    : planCursorName === 'move' ? 'cursor-move'
+    : planCursorName === 'paint' ? 'cursor-pointer' : 'cursor-crosshair';
   const qatBtn = 'sa-qat-btn rounded-lg p-1.5 text-slate-600 hover:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-35';
 
   // SA-076 dockable panels: content is the existing Browser /
   // Properties / Modify UI unchanged; DockPanel + layout decide
   // where each one lives (dock left/right/top/bottom or float).
   const ls = layoutStrings(lang);
-  const sketching = Boolean(sketchCtx) && viewMode !== '3d';
+  const sketching = Boolean(sketchCtx); // SA-088: any view
   // SA-080 Sketch tab status: closed-loop area/perimeter or chain
   // count; live dimension from last click to cursor.
   const sketchLoop = sketchCtx ? joinChainsToLoop(sketchChains) : null;
-  const sketchStatus = !sketchCtx ? '' : sketchLoop
+  const sketchStatus = !sketchCtx ? ''
+    : `${lang === 'ar' ? '🔒 وضع الرسم — النموذج مقفل' : '🔒 Sketch mode — model locked'} · ${sketchLoop
     ? (lang === 'ar'
       ? `حلقة مغلقة ✓ · المساحة ${ringArea(sketchLoop).toFixed(2)} م² · المحيط ${chainLength(sketchLoop, true).toFixed(2)} م`
       : `Closed loop ✓ · area ${ringArea(sketchLoop).toFixed(2)} m² · perimeter ${chainLength(sketchLoop, true).toFixed(2)} m`)
     : (lang === 'ar'
       ? `${sketchChains.length} خط رسم · ${sketchClicks.length} نقطة جارية — أغلق الحلقة ثم ✓ إنهاء (المنحنيات تُقسّم لقطع مستقيمة)`
-      : `${sketchChains.length} sketch line(s) · ${sketchClicks.length} point(s) in progress — close the loop, then ✓ Finish (curves tessellate to segments)`);
+      : `${sketchChains.length} sketch line(s) · ${sketchClicks.length} point(s) in progress — close the loop, then ✓ Finish (curves tessellate to segments)`)}`;
   const sketchLiveDim = sketchCtx && cursor && sketchClicks.length
     ? `${uLen(dist(sketchClicks[sketchClicks.length - 1], cursor))} · ${
         Math.round(Math.atan2(cursor.y - sketchClicks[sketchClicks.length - 1].y,
@@ -5163,6 +5646,41 @@ export default function App(): JSX.Element {
           })}
         </div>
       ))}
+      {/* SA-090/092: dedicated Push/Pull (not Select) + sub-object modes */}
+      <div role="group" aria-label={lang === 'ar' ? 'وجه' : 'Face'}
+        className={modifyHorizontal
+          ? 'ms-1 flex shrink-0 items-stretch gap-0.5 border-s border-slate-300 ps-1'
+          : 'flex flex-col gap-0.5'}>
+        <button type="button" data-testid="push-pull-btn"
+          aria-pressed={tool === 'pushPull'}
+          title={lang === 'ar' ? 'دفع/سحب وجه (PP) — اختر الوجه ثم اسحب' : 'Push/Pull face (PP) — select a face, then drag'}
+          onClick={() => activateTool('pushPull')}
+          className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${tool === 'pushPull' ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200'}`}>
+          ⤢ {lang === 'ar' ? 'دفع Push' : 'Push/Pull'}
+        </button>
+        {(['vertex', 'edge', 'face'] as const).map((m) => (
+          <button key={m} type="button" data-testid={`subobject-${m}`}
+            aria-pressed={meshMode === m}
+            title={lang === 'ar'
+              ? `تحرير ${m === 'vertex' ? 'النقطة' : m === 'edge' ? 'الحافة' : 'الوجه'} — حدّد كتلة ثم اسحب`
+              : `Edit ${m} — select a mass, then drag`}
+            onClick={() => {
+              if (selected?.kind.kind !== 'mesh') {
+                setHint(lang === 'ar'
+                  ? 'حدّد كتلة/مش أولًا ثم اسحب النقطة أو الحافة أو الوجه'
+                  : 'Select a mass/mesh first, then drag a vertex, edge or face');
+                return;
+              }
+              setMeshMode(meshMode === m ? 'object' : m);
+              if (meshMode === m) setMeshSelection(null);
+              activateTool('select');
+            }}
+            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${meshMode === m ? 'bg-sky-600 font-medium text-white' : 'text-slate-700 hover:bg-slate-200'}`}>
+            {m === 'vertex' ? '•' : m === 'edge' ? '╱' : '▣'}{' '}
+            {lang === 'ar' ? (m === 'vertex' ? 'نقطة' : m === 'edge' ? 'حافة' : 'وجه') : m}
+          </button>
+        ))}
+      </div>
       <span className={`${modifyHorizontal ? 'ms-auto self-center' : 'mt-auto text-center'} shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700`} dir="ltr">
         {s.selectedCount.replace('{n}', String(selectedIds.length))}
       </span>
@@ -5173,11 +5691,11 @@ export default function App(): JSX.Element {
     browser: (
       <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
         selectedDimensionId={selectedDimensionId}
-        onSelectDimension={(id) => { setSelectedDimensionId(id); setSelectedId(null); setBrowserOpen(false); }}
-        onEditLevel={(level) => { setEditLevel(level); setDialog('editLevel'); setBrowserOpen(false); }}
-        onEditGrid={(grid) => { setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
+        onSelectDimension={(id) => { if (sketchCtx) { blockSketchEdit(); return; } setSelectedDimensionId(id); setSelectedId(null); setBrowserOpen(false); }}
+        onEditLevel={(level) => { if (sketchCtx) { blockSketchEdit(); return; } setEditLevel(level); setDialog('editLevel'); setBrowserOpen(false); }}
+        onEditGrid={(grid) => { if (sketchCtx) { blockSketchEdit(); return; } setEditGrid(grid); setDialog('editGrid'); setBrowserOpen(false); }}
         onDeleteGrid={(grid) => execute({ type: 'DeleteGrid', id: grid.id })}
-        onSelect={(id) => { setSelectedId(id); setSelectedDimensionId(null); }}
+        onSelect={(id) => { if (sketchCtx) { blockSketchEdit(); return; } setSelectedId(id); setSelectedDimensionId(null); }}
         onRenameElement={startRename}
         onOpenPlan={(id) => { openPlan(id); setBrowserOpen(false); }}
         onOpen3d={() => { open3d(); setBrowserOpen(false); }}
@@ -5397,7 +5915,8 @@ export default function App(): JSX.Element {
             else { setActiveTab(tab); setFileMenuOpen(false); setSketchSelected(false); }
           }}
           sketchLabel={sketchCtx
-            ? `${s.tabs.sketch} · ${sketchTargetLabel(sketchCtx.target)}` : null}
+            ? `${s.tabs.sketch} · ${sketchCtx.editId
+              ? (lang === 'ar' ? 'تحرير ' : 'Edit ') : ''}${sketchTargetLabel(sketchCtx.target)}` : null}
           sketchSelected={Boolean(sketchCtx) && sketchSelected}
           onSketchTab={() => setSketchSelected(true)}
           sketchPanel={sketchCtx ? (
@@ -5440,6 +5959,37 @@ export default function App(): JSX.Element {
                 sketchClick(pt, pt);
               }}
               extra={<>
+                {sketchCtx.wallMode && sketchCtx.editId && (<>
+                  <button type="button" data-testid="wall-mode-face"
+                    aria-pressed={sketchCtx.wallMode === 'face'}
+                    onClick={() => {
+                      const wall = state?.elements.find((e) => e.id === sketchCtx.editId);
+                      if (!wall || wall.kind.kind !== 'wall') return;
+                      setOpeningSketchEdit(null);
+                      setOpeningSketchWall(wall.id);
+                      setTool('wallOpening');
+                      startSketch('opening', { editId: wall.id, wallMode: 'face' });
+                    }}
+                    className={`rounded-lg px-2 py-1 font-semibold ${sketchCtx.wallMode === 'face'
+                      ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-white'}`}>
+                    {lang === 'ar' ? 'واجهة الحائط · فتحة' : 'Wall face · Opening'}
+                  </button>
+                  <button type="button" data-testid="wall-mode-path"
+                    aria-pressed={sketchCtx.wallMode === 'path'}
+                    onClick={() => {
+                      const wall = state?.elements.find((e) => e.id === sketchCtx.editId);
+                      if (!wall || wall.kind.kind !== 'wall') return;
+                      setOpeningSketchWall(null);
+                      setTool('wall');
+                      startSketch('wall', { editId: wall.id, wallMode: 'path',
+                        chains: [{ closed: false,
+                          pts: [{ ...wall.kind.start }, { ...wall.kind.end }] }] });
+                    }}
+                    className={`rounded-lg px-2 py-1 font-semibold ${sketchCtx.wallMode === 'path'
+                      ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-white'}`}>
+                    {lang === 'ar' ? 'مسار الجدار' : 'Wall path'}
+                  </button>
+                </>)}
                 {(sketchCtx.target === 'floor' || sketchCtx.target === 'roof'
                   || sketchCtx.target === 'ceiling') && (
                   <button type="button" onClick={autoBoundaryFromWalls}
@@ -5889,10 +6439,48 @@ export default function App(): JSX.Element {
                   <option key={m.id} value={m.id}>{m.name}</option>
                 ))}
               </select></label>
+            <span className="flex max-w-[420px] flex-wrap items-center gap-1">
+              {(state?.materials ?? []).slice(0, 18).map((m) => (
+                <button key={m.id} type="button" title={m.name}
+                  aria-label={m.name} data-paint-material={m.name}
+                  aria-pressed={modifyOpts.paintMaterialId === m.id}
+                  onClick={() => setModifyOpts((o) => ({ ...o, paintMaterialId: m.id }))}
+                  className={`h-6 w-6 rounded-full border-2 ${modifyOpts.paintMaterialId === m.id ? 'border-sky-600 ring-2 ring-sky-300' : 'border-slate-300'}`}
+                  style={{ background: m.appearance?.color ?? '#94a3b8' }} />
+              ))}
+            </span>
+            <label className="flex items-center gap-1.5">
+              {lang === 'ar' ? 'لون مخصص' : 'Custom colour'}
+              <input type="color" value={modifyOpts.paintColor}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, paintColor: e.target.value }))}
+                className="h-7 w-9 cursor-pointer rounded border border-slate-300" />
+              <button type="button" className="rounded-full border border-slate-300 px-2 py-0.5 hover:bg-slate-100"
+                onClick={() => {
+                  const id = crypto.randomUUID();
+                  const res = execute({ type: 'CreateMaterial', id,
+                    name: `${lang === 'ar' ? 'لون' : 'Colour'} ${modifyOpts.paintColor}`,
+                    category: 'paint', density_kg_m3: null,
+                    appearance: { color: modifyOpts.paintColor,
+                      roughness: 0.6, metalness: 0, opacity: 1,
+                      texture_key: null, texture_repeat_m: null } });
+                  if (res?.status === 'ok')
+                    setModifyOpts((o) => ({ ...o, paintMaterialId: id }));
+                  else setHint(res?.message ?? 'Material rejected');
+                }}>
+                {lang === 'ar' ? 'استخدم اللون' : 'Use colour'}
+              </button>
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={modifyOpts.paintToType}
+                onChange={(e) => setModifyOpts((o) => ({ ...o, paintToType: e.target.checked }))} />
+              {lang === 'ar' ? 'تطبيق على النوع كله' : 'Apply to whole type'}
+            </label>
             <button type="button" onClick={() => setMaterialsOpen(true)}
               className="rounded-full border border-slate-300 px-2.5 py-1 hover:bg-slate-100">
               {lang === 'ar' ? 'مكتبة الخامات' : 'Materials library'}</button>
-            <span className="text-slate-600">{modifyHint('paint', lang)}</span>
+            <span className="text-slate-600">
+              {lang === 'ar' ? 'اختر المادة ثم انقر عنصرًا' : 'Choose a material, then click an element'}
+            </span>
           </>)}
           {modifyPanel === 'measure' && (
             <span className="text-slate-600">{modifyHint('measure', lang)}</span>
@@ -6078,6 +6666,8 @@ export default function App(): JSX.Element {
 
       {/* Main: browser | canvas | properties */}
       {selected?.kind.kind === 'mesh' && (
+        <div className="relative z-40 h-0">
+        <div className="absolute inset-x-0 top-0 shadow-lg">
         <MeshPanel element={selected}
           computed={(state?.meshes ?? []).find((m) => m.element_id === selected.id)}
           mode={meshMode} selection={meshSelection} rtl={rtl}
@@ -6148,6 +6738,8 @@ export default function App(): JSX.Element {
               : (lang === 'ar' ? 'لا عناصر قابلة للتحويل — جرّب تقسيم الواجهة أولًا'
                 : 'Nothing convertible — try Panelize facade first.'));
           }} />
+        </div>
+        </div>
       )}
       {/* SA-076 panels docked top (horizontal strips) */}
       {zonePanels('top').filter((id) => id !== 'modify')
@@ -6286,7 +6878,44 @@ export default function App(): JSX.Element {
                   <svg viewBox={`0 0 ${W} ${H}`} role="application"
                     aria-label={lang === 'ar' ? 'رسم فتحة على واجهة الحائط' : 'Draw opening on wall face'}
                     className="max-h-[62vh] w-full max-w-[820px] touch-none rounded-xl bg-slate-900 shadow-2xl"
+                    onPointerDown={(e) => {
+                      const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+                      const pt = { x: ((e.clientX - r.left) / r.width * W - ox) / sc,
+                        y: (oy - (e.clientY - r.top) / r.height * H) / sc };
+                      for (let ci = 0; ci < sketchChains.length; ci++) {
+                        const vi = sketchChains[ci].pts
+                          .findIndex((q) => dist(pt, q) <= 0.18);
+                        if (vi >= 0) {
+                          pushSketchHistory();
+                          sketchDragRef.current = { chain: ci, idxs: [vi],
+                            start: pt, orig: [{ ...sketchChains[ci].pts[vi] }],
+                            moved: false };
+                          return;
+                        }
+                      }
+                    }}
+                    onPointerMove={(e) => {
+                      const d = sketchDragRef.current;
+                      if (!d) return;
+                      const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+                      const pt = { x: Math.round((((e.clientX - r.left) / r.width * W - ox) / sc) * 20) / 20,
+                        y: Math.round(((oy - (e.clientY - r.top) / r.height * H) / sc) * 20) / 20 };
+                      const delta = { x: pt.x - d.start.x, y: pt.y - d.start.y };
+                      if (Math.hypot(delta.x, delta.y) > 0.01) d.moved = true;
+                      setSketchChains((cs) => cs.map((c, ci) => ci !== d.chain ? c : {
+                        ...c, pts: c.pts.map((q, i) => i !== d.idxs[0] ? q
+                          : { x: d.orig[0].x + delta.x, y: d.orig[0].y + delta.y }),
+                      }));
+                    }}
+                    onPointerUp={() => {
+                      if (sketchDragRef.current?.moved)
+                        suppressClickRef.current = true;
+                      sketchDragRef.current = null;
+                    }}
                     onClick={(e) => {
+                      if (suppressClickRef.current) {
+                        suppressClickRef.current = false; return;
+                      }
                       const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
                       const px = (e.clientX - r.left) / r.width * W;
                       const py = (e.clientY - r.top) / r.height * H;
@@ -6399,14 +7028,21 @@ export default function App(): JSX.Element {
             {hasProject && activeView && viewMode === '3d' && (
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
                 <View3D state={state!} selectedId={selectedId} selectedIds={selectedIds}
+                  modelLocked={Boolean(sketchCtx)}
                   editTool={tool} snapEnabled={snapGrid} snapEndpoint={snapEndpoint}
                   onSelect={(id, additive) => {
+                    if (sketchCtx) { blockSketchEdit(); return; }
                     if (additive && id) {
                       setSelection(selectedIds.includes(id)
                         ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
                     } else setSelection(id ? [id] : []);
                   }}
-                  onDoubleClickElement={startRename}
+                  onDoubleClickElement={(id, x, y) => {
+                    if (sketchCtx) { blockSketchEdit(); return; }
+                    const el = state?.elements.find((e) => e.id === id);
+                    if (el && startEditSketch(el)) return;
+                    startRename(id, x, y);
+                  }}
                   onEditMove={edit3dMove}
                   onEditCopy={(ids, d) => {
                     const count = Math.max(1, Math.floor(modifyOpts.copyCount));
@@ -6514,15 +7150,23 @@ export default function App(): JSX.Element {
 
             {hasProject && activeView && viewMode === '2d' && (
               <>
-                <svg ref={svgRef} className="h-full w-full cursor-crosshair touch-none bg-white"
+                <svg ref={svgRef} data-sketch-locked={sketchCtx ? 'true' : undefined}
+                  data-cursor={planCursorName}
+                        style={modifyPick === 'paint'
+                          ? { cursor: 'url("data:image/svg+xml;utf8,<svg xmlns=%27http://www.w3.org/2000/svg%27 width=%2728%27 height=%2728%27><text y=%2722%27 font-size=%2722%27>🖌️</text></svg>") 4 24, pointer' }
+                          : undefined}
+                        className={`h-full w-full touch-none bg-white ${planCursorClass} ${sketchCtx ? 'sa-sketch-locked' : ''}`}
                   onClick={onPlanClick}
                   onDoubleClick={(e) =>
                   {
                     // SA-055: double-click finishes any drawing command.
+                    if (sketchCtx) { finishCommand(); return; }
                     if (tool !== 'select' && tool !== 'move') { finishCommand(); return; }
-                    // SA-044: double-click an element in plan = rename.
+                    // SA-089: double-click element = Edit Sketch;
+                    // unsupported kinds keep SA-044 rename.
                     const { px, py } = eventPoint(e);
                     const hit = hitTest(toPlan(px, py));
+                    if (hit && startEditSketch(hit)) return;
                     if (hit) startRename(hit.id, e.clientX, e.clientY);
                   }}
                   onPointerDown={onMouseDown} onPointerMove={onMouseMove}
@@ -7132,14 +7776,28 @@ export default function App(): JSX.Element {
                       </g>
                     );
                   })()}
+                  {/* SA-091 candidate face highlight + label */}
+                  {tool === 'pushPull' && faceHover && !pushPull && (
+                    <g pointerEvents="none" data-testid="face-hover">
+                      <polygon points={faceHover.polygon.map((q) => toScreen(q))
+                        .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                        fill="#f59e0b" fillOpacity={0.35} stroke="#d97706"
+                        strokeWidth={2.5} strokeDasharray="7 4" />
+                      <text x={toScreen(faceHover.polygon[0]).x + 8}
+                        y={toScreen(faceHover.polygon[0]).y - 8}
+                        fontSize={12} fontWeight={700} fill="#92400e">
+                        {faceHover.label}
+                      </text>
+                    </g>
+                  )}
                   {/* SA-080 sketch session geometry */}
                   {sketchCtx && sketchLoop && (
-                    <polygon points={sketchLoop.map((q) => toScreen(q))
+                    <polygon className="sa-sketch-layer" points={sketchLoop.map((q) => toScreen(q))
                       .map((pt) => `${pt.x},${pt.y}`).join(' ')}
                       fill="#34d399" fillOpacity={0.18} stroke="none" pointerEvents="none" />
                   )}
                   {sketchCtx && sketchChains.map((c, ci) => (
-                    <g key={`sketch-chain-${ci}`} pointerEvents="none">
+                    <g key={`sketch-chain-${ci}`} className="sa-sketch-layer" pointerEvents="none">
                       <polyline points={(c.closed ? [...c.pts, c.pts[0]] : c.pts)
                         .map((q) => toScreen(q)).map((pt) => `${pt.x},${pt.y}`).join(' ')}
                         fill="none" stroke="#059669" strokeWidth={2.4}
@@ -7154,7 +7812,7 @@ export default function App(): JSX.Element {
                     const preview = sketchPreview();
                     if (!preview || preview.length < 2) return null;
                     return (
-                      <g pointerEvents="none">
+                      <g className="sa-sketch-layer" pointerEvents="none">
                         <polyline points={preview.map((q) => toScreen(q))
                           .map((pt) => `${pt.x},${pt.y}`).join(' ')}
                           fill="#93c5fd" fillOpacity={0.15} stroke="#2563eb"

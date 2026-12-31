@@ -2,6 +2,11 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## Publish update — 2026-12-31 (SA-088..093 sketch lock / edit / Push / Paint / Esc)
+
+- SA-088 Revit sketch-mode model lock (dimmed, non-selectable, dispatch guard, refusals to bottom error list, Pick Lines/Walls still allowed); SA-089 double-click/double-tap Edit Sketch (wall = wall-face opening sketch + Face/Path toggle, drag vertices/edges, Finish same element); SA-090 dedicated Push button only — Select never pushes (owner correction); SA-091 face-choice prompt «اختر الوجه» + hover highlight + Tab cycle; SA-092 Modify Vertex/Edge/Face drag (Rhino-style, Shift multi, one EditMesh per drag); SA-093 Paint swatches/custom colour, instance-only by default, Apply-to-Type toggle; global Esc cancels any command → Select; cursor states (arrow idle, crosshair drawing, brush paint, pointer push, move vertex). MeshPanel overlays canvas (no layout shift). Headless laptop+phone suites ALL PASS, web build clean, no core changes. Record: `docs/development/tasks/SA-088-093.md` (honest limits there).
+- Owner visual confirmation on phone/laptop pending.
+
 ## Publish update — 2026-12-31 (SA-081 error list below everything)
 
 - SA-081 on `task/SA-081-error-list-bottom`: persistent **Errors / قائمة الأخطاء** strip as the lowest element in the app (below canvas, Modify, Design History, status bar). Collapsed badge bar (error/warning/info counts, newest message), expandable resizable list persisted per browser, grouped duplicates, dismiss/clear-all, click-to-locate element entries. Wired to real sources only: core command rejections (incl. opening overlap, NotImplemented as warning), engineering warnings, rejection/failure tool hints (sketch loop, save corrupt/failed), clash results. Web build clean; headless-Chromium verified laptop + phone (sketch closed-loop error recorded, badge, expand, clear, Finish/Cancel visible on phone). Record: `docs/development/tasks/SA-081.md`.
