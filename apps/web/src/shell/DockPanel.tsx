@@ -23,6 +23,9 @@ export interface DockPanelProps {
   narrow: boolean;
   /** Modify strip in horizontal form: header sits inline at the start. */
   inlineHeader?: boolean;
+  /** SA-100: hold the panel's layout space while invisible/inert
+   *  (Modify strip during sketching) so the canvas cannot jump. */
+  reserved?: boolean;
   /** Another panel shares this side column (height becomes explicit). */
   stacked?: boolean;
   drawerOpen?: boolean;
@@ -36,6 +39,13 @@ export interface DockPanelProps {
 
 const headerBtn =
   'sa-dock-btn shrink-0 rounded-md px-1.5 py-1 text-[13px] leading-none text-slate-500 hover:bg-slate-200 hover:text-slate-800';
+
+// SA-100 reserved (space-holding) presentation: same box, invisible,
+// non-interactive, removed from tab order / accessibility tree.
+const reservedCls = 'invisible pointer-events-none select-none';
+const reservedRef = (reserved?: boolean) => (el: HTMLDivElement | null) => {
+  if (el) (el as unknown as { inert: boolean }).inert = Boolean(reserved);
+};
 
 export default function DockPanel(p: DockPanelProps): JSX.Element {
   const { layout: lay, strings: ls } = p;
@@ -203,7 +213,9 @@ export default function DockPanel(p: DockPanelProps): JSX.Element {
   if (p.narrow) {
     return (
       <div data-testid={`dock-panel-${p.id}`} data-dock="strip" dir={p.rtl ? 'rtl' : 'ltr'}
-        className="flex shrink-0 items-center border-b border-slate-300 bg-slate-100">
+        ref={reservedRef(p.reserved)} aria-hidden={p.reserved || undefined}
+        data-reserved={p.reserved || undefined}
+        className={`flex shrink-0 items-center border-b border-slate-300 bg-slate-100 ${p.reserved ? reservedCls : ''}`}>
         {header}
         {p.children}
       </div>
@@ -222,8 +234,10 @@ export default function DockPanel(p: DockPanelProps): JSX.Element {
       slimTab = (
         <div data-testid={lay.collapsed ? `dock-panel-${p.id}` : `dock-tabwrap-${p.id}`}
           data-dock={lay.dock} dir={p.rtl ? 'rtl' : 'ltr'}
+          ref={reservedRef(p.reserved)} aria-hidden={p.reserved || undefined}
+          data-reserved={p.reserved || undefined}
           data-state={lay.collapsed ? 'collapsed' : 'autohide'}
-          className={`flex min-h-0 w-9 flex-1 shrink-0 flex-col items-center bg-slate-100 py-2 dark:bg-slate-800 ${
+          className={`flex min-h-0 w-9 flex-1 shrink-0 flex-col items-center bg-slate-100 py-2 dark:bg-slate-800 ${p.reserved ? reservedCls + ' ' : ''}${
             lay.dock === 'left' ? 'border-e' : 'border-s'} border-slate-300`}>
           <button type="button" data-testid={`dock-tab-${p.id}`}
             title={`${p.title} — ${ls.expand}`} aria-label={`${p.title} — ${ls.expand}`}
@@ -242,8 +256,10 @@ export default function DockPanel(p: DockPanelProps): JSX.Element {
     slimTab = (
       <div data-testid={lay.collapsed ? `dock-panel-${p.id}` : `dock-tabwrap-${p.id}`}
         data-dock={lay.dock} dir={p.rtl ? 'rtl' : 'ltr'}
+        ref={reservedRef(p.reserved)} aria-hidden={p.reserved || undefined}
+        data-reserved={p.reserved || undefined}
         data-state={lay.collapsed ? 'collapsed' : 'autohide'}
-        className={`flex h-8 shrink-0 items-center gap-2 border-b border-slate-300 bg-slate-100 px-2 dark:bg-slate-800 ${
+        className={`flex h-8 shrink-0 items-center gap-2 border-b border-slate-300 bg-slate-100 px-2 dark:bg-slate-800 ${p.reserved ? reservedCls + ' ' : ''}${
           lay.dock === 'float' ? 'fixed z-40 rounded-lg border shadow-xl' : ''}`}
         style={lay.dock === 'float'
           ? { left: lay.x, top: lay.y, width: Math.min(lay.width, 280) } : undefined}>
@@ -331,13 +347,15 @@ export default function DockPanel(p: DockPanelProps): JSX.Element {
       data-testid={`dock-panel-${p.id}`}
       data-dock={lay.dock}
       dir={p.rtl ? 'rtl' : 'ltr'}
+      ref={reservedRef(p.reserved)} aria-hidden={p.reserved || undefined}
+      data-reserved={p.reserved || undefined}
       data-state={flyout ? 'flyout' : 'open'}
       data-pinned={lay.pinned}
       onMouseLeave={() => { if (flyout) setAutoOpen(false); }}
       onBlur={(e) => {
         if (flyout && !e.currentTarget.contains(e.relatedTarget as Node)) setAutoOpen(false);
       }}
-      className={`${positionCls} flex min-h-0 shrink-0 overflow-hidden bg-white dark:bg-slate-900 ${
+      className={`${positionCls} flex min-h-0 shrink-0 overflow-hidden bg-white dark:bg-slate-900 ${p.reserved ? reservedCls + ' ' : ''}${
         p.inlineHeader ? 'flex-row items-stretch' : 'flex-col'} ${
         slimSide && !flyout ? (lay.dock === 'left' ? 'border-e' : 'border-s') + ' border-slate-300' : ''} ${
         lay.dock === 'top' && !flyout ? 'border-b border-slate-300'
