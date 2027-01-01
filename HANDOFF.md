@@ -2,6 +2,12 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-096 — P0 core stabilization (external audit 2027-01-01)
+
+- Owner-commissioned audit (readiness 23/100, advanced prototype) verified claim-by-claim against SA-095 main; all six P0s reproduced then fixed with regression tests (`crates/sanad-core/tests/audit_p0_tests.rs`): takeoff O(W³) → context-once (400 walls 4662→12.5 ms release), T-join -perp disappearance, column self-weight axial UDL, clash sloped pipe/duct (subdivided slope prisms), IFC psets + triangulated/polygonal face sets + semicolon-in-string, SEVC creation-order preservation. WASM: single takeoff per response, `sevc_json` only on repo change. Workspace 259 tests green, WASM regenerated, web build clean. Records: `docs/development/AUDIT-2027-01-01-ROADMAP.md`, `docs/development/tasks/SA-096.md`.
+- Queued next: P1 correctness/performance architecture per roadmap record; first code slice AISC 360-22 steel (free official PDF, clean-room, owner reviewing engineer) after P0 — not started.
+- Owner visual confirmation on phone/laptop pending.
+
 ## SA-094/095 — Push/Pull all components + Paint activation (2027-01-01)
 
 - SA-094: Push/Pull now works on **every component kind** (owner: «اريد تستخدمه في جميع الكمبوننت»). Root cause: plan/3D face picking only accepted mesh elements, so sketch/catalog/studio components had no pickable face. Now: sketch prism top=height, side=profile edge offset; catalog face normal picks Width/Depth/Height parameter (readout names it); studio/procedural/sweep picked part edits; nested picked part only; linked instances scope toggle in options bar (This instance only default = type cloned, All linked (N)); adaptive points scale with bbox (authoring metadata only, no core adaptive parameters); impossible deform → bottom error + Convert-to-mesh/Keep offer in status area, never silent. Plan hover/drag/typed/Tab + 3D raycast hover/drag/typed. Commit = one atomic core `execute_batch` (one undo). Select never pushes; Esc cancels.
