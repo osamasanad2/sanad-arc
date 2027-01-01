@@ -7,7 +7,7 @@ use crate::model::Project;
 /// the command is kept for labels/audit (UI, future SEVC).
 #[derive(Debug, Clone, PartialEq)]
 struct HistoryEntry {
-    command: Command,
+    commands: Vec<Command>,
     snapshot: Project,
 }
 
@@ -69,11 +69,42 @@ impl CommandHistory {
             return result;
         }
         self.undo.push(HistoryEntry {
-            command: command.clone(),
+            commands: vec![command.clone()],
             snapshot: before,
         });
         self.redo.clear();
         result
+    }
+
+    /// SA-094: execute a batch atomically as ONE history step (e.g.
+    /// Push/Pull on a shared component type = clone type + change type
+    /// + resize). Every command goes through the same Command Bus on a
+    /// candidate clone; any Invalid leaves the project, undo and redo
+    /// stacks untouched. A no-op batch records no entry.
+    pub fn execute_batch(&mut self, commands: &[Command]) -> ValidationResult {
+        if commands.is_empty() {
+            return ValidationResult::Invalid(
+                "command.batch_empty: batch requires at least one command".into(),
+            );
+        }
+        let before = self.project.clone();
+        let mut candidate = self.project.clone();
+        for command in commands {
+            let result = CommandBus::apply(command, &mut candidate);
+            if result != ValidationResult::Ok {
+                return result;
+            }
+        }
+        if candidate == before {
+            return ValidationResult::Ok;
+        }
+        self.project = candidate;
+        self.undo.push(HistoryEntry {
+            commands: commands.to_vec(),
+            snapshot: before,
+        });
+        self.redo.clear();
+        ValidationResult::Ok
     }
 
     /// Restore the exact state before the last state-changing command.
@@ -84,7 +115,7 @@ impl CommandHistory {
         };
         let after = std::mem::replace(&mut self.project, entry.snapshot);
         self.redo.push(HistoryEntry {
-            command: entry.command,
+            commands: entry.commands,
             snapshot: after,
         });
         true
@@ -99,7 +130,7 @@ impl CommandHistory {
         };
         let before = std::mem::replace(&mut self.project, entry.snapshot);
         self.undo.push(HistoryEntry {
-            command: entry.command,
+            commands: entry.commands,
             snapshot: before,
         });
         true

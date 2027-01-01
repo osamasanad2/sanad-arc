@@ -6,6 +6,8 @@ import type { AnalysisOverlay, OpeningShape } from './model';
 import { openingHeight, openingOutline, openingWidth } from './opening';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { uLen } from './units';
+import { compFaceFromHit, type CompFace } from './shell/componentPushPull';
+import { materialColor } from './shell/typeCatalog';
 
 // SA-018: Three.js 3D view. Geometry is derived ONLY from core state
 // (prisms: profile + extrusion, per ADR-0007). Openings are rendered by
@@ -263,6 +265,7 @@ export default function View3D({
   onTrimPick,
   onPushPull,
   onPushPullPick,
+  onPaintPick,
   onDoubleClickElement,
   arRequest = null,
   lang = 'en',
@@ -322,8 +325,10 @@ export default function View3D({
   onTrimPick?: (id: string | null, point: Point) => void;
   /** SA-073 Push/Pull in 3D: drag a mesh/mass face along its normal;
    * a click without drag arms it in App for typed exact distance. */
-  onPushPull?: (id: string, face: number, distance: number) => void;
-  onPushPullPick?: (id: string, face: number) => void;
+  onPushPull?: (id: string, face: number, distance: number, comp?: CompFace) => void;
+  onPushPullPick?: (id: string, face: number, comp?: CompFace) => void;
+  /** SA-095 Paint in 3D: click an element to paint it. */
+  onPaintPick?: (id: string) => void;
   /** SA-044: double-click an element to rename it inline. */
   onDoubleClickElement?: (id: string, x: number, y: number) => void;
   /** SA-052: ribbon/voice AR request (nonce). */
@@ -352,9 +357,9 @@ export default function View3D({
   lockedRef.current = modelLocked;
   const editRef = useRef({ selectedIds, editTool, snapEnabled, snapEndpoint,
     onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick,
-    onPushPull, onPushPullPick });
+    onPushPull, onPushPullPick, onPaintPick });
   editRef.current = { selectedIds, editTool, snapEnabled, snapEndpoint,
-    onPushPull, onPushPullPick,
+    onPushPull, onPushPullPick, onPaintPick,
     onEditMove, onEditCopy, onEditRotate, onEditMirror, onEditScale, onWallGrip, onTrimPick };
   const [readout, setReadout] = useState<string | null>(null);
   // SA-052 WebXR AR: immersive-ar where device/browser support it,
@@ -789,7 +794,21 @@ export default function View3D({
     scene.add(inferenceMarker);
     let ppDrag: { id: string; face: number; normal: THREE.Vector3;
       start: THREE.Vector3; faceObject: THREE.Object3D;
+      basePos: THREE.Vector3; ghostNormal: THREE.Vector3;
+      comp?: CompFace; label: string;
       distance: number; moved: boolean } | null = null;
+    let ppHover: { obj: THREE.Object3D; emissive: number;
+      intensity: number } | null = null;
+    const clearPpHover = () => {
+      if (!ppHover) return;
+      const mat = (ppHover.obj as THREE.Mesh).material as
+        THREE.MeshStandardMaterial | undefined;
+      if (mat?.emissive) {
+        mat.emissive.setHex(ppHover.emissive);
+        mat.emissiveIntensity = ppHover.intensity;
+      }
+      ppHover = null;
+    };
     const rayAt = (e: PointerEvent): THREE.Raycaster => {
       const rect = renderer.domElement.getBoundingClientRect();
       const ndc = new THREE.Vector2(
@@ -972,19 +991,101 @@ export default function View3D({
       const hits = rayAt(e).intersectObjects(model.children, true);
       const hit = hits[0];
       const gripHit = gripOfHit(hits);
-      // SA-073 Push/Pull: press any mesh/mass face, drag along its
-      // normal (ghost face follows; commit on release via App).
+      // SA-095 Paint in 3D: click an element/face to paint it.
+      if (edit.editTool === 'paint') {
+        const id = idOfHit(hit);
+        if (id) edit.onPaintPick?.(id);
+        else readoutRef.current(lang === 'ar'
+          ? 'اختر المادة ثم انقر عنصرًا لدهانه'
+          : 'Choose a material, then click an element to paint it');
+        handledClick = true;
+        return;
+      }
+      // SA-073/094 Push/Pull: press any mesh/mass face OR any
+      // component part face, drag along its normal (ghost follows;
+      // commit on release via App).
       if (edit.editTool === 'pushPull') {
-        const faceHit = hits.find((h) => typeof h.object.userData.meshFace === 'number');
+        clearPpHover();
+        const faceHit = hits.find((h) =>
+          typeof h.object.userData.meshFace === 'number'
+          || typeof h.object.userData.compPart === 'number');
         if (!faceHit) {
-          readoutRef.current('Push/Pull: click a mesh/mass face');
+          readoutRef.current(lang === 'ar'
+            ? 'اختر الوجه — انقر وجه كتلة أو أي مكون'
+            : 'Select a face — click a mass or any component face');
           handledClick = true;
           return;
         }
         const id = faceHit.object.userData.elementId as string;
-        const face = faceHit.object.userData.meshFace as number;
         const el = placementRef.current.state.elements.find((x) => x.id === id);
-        if (!el || el.kind.kind !== 'mesh') { handledClick = true; return; }
+        if (!el) { handledClick = true; return; }
+        if (typeof faceHit.object.userData.compPart === 'number'
+            && el.kind.kind === 'component') {
+          const partIndex = faceHit.object.userData.compPart as number;
+          const computed = (placementRef.current.state.components ?? [])
+            .find((c) => c.element_id === id);
+          const type = placementRef.current.state.types
+            .find((t) => t.id === (el.kind as { type_id: string }).type_id);
+          const hasDef = Boolean(
+            (type?.parameters?.studio_definition as { value?: string })
+              ?.value);
+          // World normal -> component-local (plan x/y, z up).
+          const wn = faceHit.face
+            ? faceHit.face.normal.clone().transformDirection(
+              faceHit.object.matrixWorld)
+            : new THREE.Vector3(0, 1, 0);
+          const planN = { x: wn.x, y: -wn.z };
+          const rotA = el.kind.rotation;
+          const localN = {
+            x: planN.x * Math.cos(-rotA) - planN.y * Math.sin(-rotA),
+            y: planN.x * Math.sin(-rotA) + planN.y * Math.cos(-rotA),
+            z: wn.y,
+          };
+          const planHit = { x: faceHit.point.x - el.kind.position.x,
+            y: -faceHit.point.z - el.kind.position.y };
+          const hitLocal = {
+            x: planHit.x * Math.cos(-rotA) - planHit.y * Math.sin(-rotA),
+            y: planHit.x * Math.sin(-rotA) + planHit.y * Math.cos(-rotA),
+          };
+          const comp = computed
+            ? compFaceFromHit(
+              computed as never, hasDef ? {} : null, partIndex, localN,
+              hitLocal)
+            : undefined;
+          // Snap drag normal to the face axis (clean dimension drag).
+          const axisN = comp
+            ? (comp.axis === 2 ? { x: 0, y: 0, z: comp.sign }
+              : comp.edge !== undefined && hasDef
+                ? localN
+                : comp.axis === 0
+                  ? { x: comp.sign, y: 0, z: 0 }
+                  : { x: 0, y: comp.sign, z: 0 })
+            : localN;
+          const worldPlan = {
+            x: axisN.x * Math.cos(rotA) - axisN.y * Math.sin(rotA),
+            y: axisN.x * Math.sin(rotA) + axisN.y * Math.cos(rotA),
+          };
+          const normal = new THREE.Vector3(worldPlan.x, axisN.z, -worldPlan.y)
+            .normalize();
+          const label = comp
+            ? (comp.partIndex < 0
+              ? (['Width', 'Depth', 'Height'][comp.axis])
+              : comp.edge !== undefined
+                ? `Profile edge ${comp.edge + 1}`
+                : `Part ${comp.partIndex + 1} ${['width', 'depth', 'height'][comp.axis]}`)
+            : 'Face';
+          selectRef.current(id, false);
+          ppDrag = { id, face: partIndex, normal,
+            start: faceHit.point.clone(), faceObject: faceHit.object,
+            basePos: faceHit.object.position.clone(),
+            ghostNormal: new THREE.Vector3(axisN.x, axisN.z, -axisN.y),
+            comp, label, distance: 0, moved: false };
+          controls.enabled = false;
+          readoutRef.current(`Push/Pull ${label} 0.00 m`);
+          return;
+        }
+        const face = faceHit.object.userData.meshFace as number;
+        if (el.kind.kind !== 'mesh') { handledClick = true; return; }
         const verts = el.kind.vertices;
         const loop = el.kind.faces[face] ?? [];
         let nx = 0, ny = 0, nz = 0;
@@ -995,11 +1096,13 @@ export default function View3D({
           nz += (a.x - b.x) * (a.y + b.y);
         }
         const nl = Math.hypot(nx, ny, nz) || 1;
-        // World (x, z, -y): normal maps to (nx, nz, -ny).
         const normal = new THREE.Vector3(nx / nl, nz / nl, -ny / nl);
         selectRef.current(id, false);
         ppDrag = { id, face, normal, start: faceHit.point.clone(),
-          faceObject: faceHit.object, distance: 0, moved: false };
+          faceObject: faceHit.object,
+          basePos: faceHit.object.position.clone(),
+          ghostNormal: normal.clone(), label: 'Face',
+          distance: 0, moved: false };
         controls.enabled = false;
         readoutRef.current('Push/Pull 0.00 m — drag along the face normal');
         return;
@@ -1115,6 +1218,32 @@ export default function View3D({
         p.node.position.set(p.pos.x + d.x, p.pos.y + d.z, p.pos.z - d.y);
     };
     const onDragMove = (e: PointerEvent) => {
+      // SA-094 face-choice hover in 3D: highlight + label the
+      // candidate mass/component face before the click.
+      if (!ppDrag && editRef.current.editTool === 'pushPull'
+          && e.buttons === 0 && !lockedRef.current) {
+        const hits = rayAt(e).intersectObjects(model.children, true);
+        const faceHit = hits.find((h) =>
+          typeof h.object.userData.meshFace === 'number'
+          || typeof h.object.userData.compPart === 'number');
+        if (faceHit && ppHover?.obj !== faceHit.object) {
+          clearPpHover();
+          const mat = (faceHit.object as THREE.Mesh).material as
+            THREE.MeshStandardMaterial | undefined;
+          if (mat?.emissive) {
+            ppHover = { obj: faceHit.object,
+              emissive: mat.emissive.getHex(),
+              intensity: mat.emissiveIntensity };
+            mat.emissive.setHex(0xd97706);
+            mat.emissiveIntensity = 0.55;
+          }
+          const el = placementRef.current.state.elements
+            .find((x) => x.id === faceHit.object.userData.elementId);
+          readoutRef.current(lang === 'ar'
+            ? `اختر الوجه: ${el?.name ?? ''} — انقر واسحب`
+            : `Select a face: ${el?.name ?? ''} — click and drag`);
+        } else if (!faceHit) clearPpHover();
+      }
       if (ppDrag) {
         // Closest parameter along the normal line to the pointer ray.
         const ray = rayAt(e).ray;
@@ -1126,10 +1255,10 @@ export default function View3D({
         const t = Math.abs(denom) < 1e-6 ? 0 : (b * e2 - d) / denom;
         ppDrag.distance = snapStep(t);
         ppDrag.moved = ppDrag.moved || Math.abs(ppDrag.distance) > 0.001;
-        ppDrag.faceObject.position.copy(
-          ppDrag.normal.clone().multiplyScalar(ppDrag.distance));
+        ppDrag.faceObject.position.copy(ppDrag.basePos.clone().add(
+          ppDrag.ghostNormal.clone().multiplyScalar(ppDrag.distance)));
         readoutRef.current(
-          `Push/Pull ${ppDrag.distance > 0 ? '+' : ''}${ppDrag.distance.toFixed(2)} m`);
+          `Push/Pull ${ppDrag.label} ${ppDrag.distance > 0 ? '+' : ''}${ppDrag.distance.toFixed(2)} m`);
         return;
       }
       if (meshDrag) {
@@ -1322,14 +1451,15 @@ export default function View3D({
       if (ppDrag) {
         const finished = ppDrag;
         ppDrag = null;
-        finished.faceObject.position.set(0, 0, 0);
+        finished.faceObject.position.copy(finished.basePos);
         controls.enabled = camRef.current.mode === 'orbit';
         downAt = null;
         if (finished.moved && Math.abs(finished.distance) >= 0.005) {
-          edit.onPushPull?.(finished.id, finished.face, finished.distance);
+          edit.onPushPull?.(finished.id, finished.face, finished.distance,
+            finished.comp);
         } else {
           // Click without drag: arm in App for typed exact distance.
-          edit.onPushPullPick?.(finished.id, finished.face);
+          edit.onPushPullPick?.(finished.id, finished.face, finished.comp);
         }
         return;
       }
@@ -2091,7 +2221,16 @@ function buildModel(
     const type = kind.type_id ? typeById(kind.type_id) : undefined;
     const mid = type && 'material_id' in type.kind ? type.kind.material_id : null;
     const mat = mid ? (state.materials ?? []).find((m) => m.id === mid) : undefined;
-    if (mat?.appearance) appearanceByElement.set(el.id, mat.appearance);
+    if (mat) {
+      appearanceByElement.set(el.id, {
+        color: materialColor(mat),
+        roughness: mat.appearance?.roughness ?? null,
+        metalness: mat.appearance?.metalness ?? null,
+        opacity: mat.appearance?.opacity ?? null,
+        texture_key: mat.appearance?.texture_key ?? null,
+        texture_repeat_m: mat.appearance?.texture_repeat_m ?? null,
+      });
+    }
   }
   const elevation = (id: string) => state.levels.find((l) => l.id === id)?.elevation ?? 0;
   const spanHeight = (
@@ -2553,12 +2692,23 @@ function buildModel(
       group.position.set(k.position.x, elevation(k.level) + k.elevation_offset, -k.position.y);
       group.rotation.y = k.rotation;
       model.add(group);
-      for (const part of computed?.parts ?? []) {
+      const partList = computed?.parts ?? [];
+      for (let partIndex = 0; partIndex < partList.length; partIndex++) {
+        const part = partList[partIndex];
         const [cx, cy, cz] = part.center;
         const [sx, sy, sz] = part.size;
         let mesh: THREE.Mesh;
         const partMat = material(part.role, selected);
         if (part.color) partMat.color.set(part.color);
+        // SA-095: painted type material tints every part (glass stays
+        // translucent). Unpainted components keep part colours.
+        const painted = appearanceByElement.get(el.id);
+        if (painted?.color) {
+          partMat.color.set(painted.color);
+          if (part.role === 'glass') {
+            partMat.transparent = true; partMat.opacity = 0.45;
+          }
+        }
         if (part.shape === 'cone') {
           mesh = new THREE.Mesh(
             new THREE.ConeGeometry(Math.max(sx, sy) / 2, sz, 20), partMat);
@@ -2608,6 +2758,7 @@ function buildModel(
         mesh.castShadow = part.role !== 'glass';
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;
+        mesh.userData.compPart = partIndex;
         group.add(mesh);
       }
     } else if (k.kind === 'discipline') {

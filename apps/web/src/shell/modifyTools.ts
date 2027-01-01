@@ -186,9 +186,15 @@ export function modifyDisabledReason(
       return isProfile(first) || first.kind.kind === 'wall' ? null
         : need('Edit Profile needs a floor/roof/ceiling or a wall',
             'تحرير المقطع يحتاج بلاطة/سقفًا أو جدارًا');
-    case 'matchType': case 'paint':
+    case 'matchType':
       return 'type_id' in first.kind ? null
         : need('Needs an element with a type', 'يحتاج عنصرًا له نوع');
+    case 'paint':
+      // SA-095: Paint is verb-first and must ALWAYS activate (owner:
+      // «زر paint مش مفعل» — it was disabled whenever the current
+      // selection had no type, e.g. a room/opening). Unpaintable
+      // clicks explain themselves in the bottom error list.
+      return null;
     case 'createSimilar':
       return first.kind.kind !== 'generic' && first.kind.kind !== 'room' ? null
         : need('Create Similar is not available for this element',

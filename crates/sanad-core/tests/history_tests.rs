@@ -373,3 +373,30 @@ fn rename_to_same_name_is_noop_and_preserves_redo() {
     assert!(history.undo());
     assert_eq!(history.project().element_count(), 0);
 }
+
+// SA-094: atomic batch is one undo step; a failing batch changes nothing.
+#[test]
+fn execute_batch_is_atomic_and_one_undo_step() {
+    let mut history = history_with_project();
+    assert_eq!(
+        history.execute_batch(&[add(ELEMENT_1, "Wall"), add(ELEMENT_2, "Column")]),
+        ValidationResult::Ok
+    );
+    assert_eq!(history.project().element_count(), 2);
+    assert!(history.undo());
+    assert_eq!(history.project().element_count(), 0);
+    assert!(history.redo());
+    assert_eq!(history.project().element_count(), 2);
+    // Duplicate id inside the batch: whole batch rejected, no mutation.
+    let before = history.project().clone();
+    let result = history.execute_batch(&[add(ELEMENT_3, "Beam"), add(ELEMENT_3, "Beam 2")]);
+    assert!(matches!(result, ValidationResult::Invalid(_)));
+    assert_eq!(history.project(), &before);
+    // Empty batch rejected; undo still undoes the good batch only.
+    assert!(matches!(
+        history.execute_batch(&[]),
+        ValidationResult::Invalid(_)
+    ));
+    assert!(history.undo());
+    assert_eq!(history.project().element_count(), 0);
+}

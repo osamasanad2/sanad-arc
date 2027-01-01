@@ -38,3 +38,26 @@ export const WINDOW_PRESETS: OpeningPreset[] = [
   { key: 'win1800', name: 'Window 1.8x1.5', width: 1.8, height: 1.5, sill: 0.8 },
   { key: 'winFloor', name: 'Floor Window 1.5x2.4', width: 1.5, height: 2.4, sill: 0.1 },
 ];
+
+/** SA-095: display colour per preset material. Preset materials were
+ * created with no appearance, so Paint swatches were all grey and a
+ * painted element showed no change. New materials carry the colour
+ * as appearance; existing projects resolve it by name. */
+export const MATERIAL_COLORS: Record<string, string> = {
+  'Concrete Block': '#b8b0a4',
+  'Clay Brick': '#b45a41',
+  'Reinforced Concrete': '#9aa0a6',
+  'Tempered Glass': '#7fc4d8',
+  'Curtain Wall Glazing': '#5b8fb9',
+  'Gypsum Board': '#ece7db',
+  'Natural Stone': '#a89a83',
+  'Insulated Sandwich Panel': '#d7dde3',
+};
+export const materialColor = (
+  m: { name: string; appearance?: { color: string | null } | null },
+): string => m.appearance?.color ?? MATERIAL_COLORS[m.name] ?? '#94a3b8';
+export const materialAppearance = (name: string) => ({
+  color: MATERIAL_COLORS[name] ?? null, roughness: 0.85, metalness: 0,
+  opacity: name.includes('Glass') || name.includes('Glazing') ? 0.45 : 1,
+  texture_key: null, texture_repeat_m: null,
+});
