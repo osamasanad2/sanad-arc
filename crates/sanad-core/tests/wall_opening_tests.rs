@@ -732,6 +732,7 @@ fn scale_lone_opening_scales_shape() {
             pivot: pt(0.0, 0.0),
             factor: 1.5,
             scale_z: false,
+            new_type_ids: vec![],
         },
     );
     // Shape + sill scale; offset unchanged (door/window type-scale rule).

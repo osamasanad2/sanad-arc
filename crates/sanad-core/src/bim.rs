@@ -1019,6 +1019,46 @@ impl ElementKind {
 
     /// Host wall for hosted openings (door/window/wall opening),
     /// else `None`.
+    /// SA-100: does this kind reference `level` (base/top/own)?
+    pub fn references_level(&self, level: LevelId) -> bool {
+        match self {
+            ElementKind::Wall {
+                base_level,
+                top_level,
+                ..
+            }
+            | ElementKind::Column {
+                base_level,
+                top_level,
+                ..
+            }
+            | ElementKind::Stair {
+                base_level,
+                top_level,
+                ..
+            }
+            | ElementKind::Ramp {
+                base_level,
+                top_level,
+                ..
+            } => *base_level == level || *top_level == Some(level),
+            ElementKind::Floor { level: l, .. }
+            | ElementKind::Beam { level: l, .. }
+            | ElementKind::Room {
+                level: l,
+                upper_limit: _,
+                ..
+            }
+            | ElementKind::RoomSeparator { level: l, .. }
+            | ElementKind::Roof { level: l, .. }
+            | ElementKind::Ceiling { level: l, .. }
+            | ElementKind::Component { level: l, .. }
+            | ElementKind::Discipline { level: l, .. } => *l == level,
+            ElementKind::Mesh { level: l, .. } => *l == Some(level),
+            _ => false,
+        }
+    }
+
     pub fn host_wall(&self) -> Option<ElementId> {
         match self {
             ElementKind::Door { host_wall, .. }

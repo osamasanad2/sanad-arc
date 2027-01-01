@@ -15,7 +15,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::bim::{
-    DisciplineShape, ElementKind, OpeningPoint, OpeningShape, Parameters, Point2, TypeId, TypeKind,
+    DisciplineShape, ElementKind, ElementType, OpeningPoint, OpeningShape, Parameters, Point2,
+    TypeId, TypeKind,
 };
 use crate::components::{component_parts, studio_definition_of, studio_parts};
 use crate::mesh::MeshVertex;
@@ -61,6 +62,9 @@ pub struct ModifyPlan {
     pub add: Vec<Element>,
     pub remove: Vec<ElementId>,
     pub type_kinds: Vec<(TypeId, TypeKind)>,
+    /// SA-100: cloned types created by the edit (Scale of a shared
+    /// type clones it for the selected instances only).
+    pub add_types: Vec<ElementType>,
 }
 
 impl ModifyPlan {
@@ -68,6 +72,9 @@ impl ModifyPlan {
     /// Removals run last so hosted openings can be re-hosted onto a
     /// replacement wall before the old segment disappears.
     pub fn apply_to(&self, project: &mut Project) {
+        for ty in &self.add_types {
+            project.add_type(ty.clone());
+        }
         for (id, kind) in &self.replace {
             project.replace_element_kind(*id, kind.clone());
         }
@@ -440,6 +447,7 @@ pub fn scale_elements(
     pivot: Point2,
     factor: f64,
     scale_z: bool,
+    new_type_ids: &[TypeId],
 ) -> Result<ModifyPlan, String> {
     if !factor.is_finite() || factor <= 0.0 {
         return Err("scale.invalid: factor must be finite and positive".into());
@@ -451,7 +459,66 @@ pub fn scale_elements(
         pt(px + (x - px) * factor, py + (y - py) * factor)
     };
     let mut plan = ModifyPlan::default();
-    let mut scaled_types: HashSet<TypeId> = HashSet::new();
+    // SA-100: scaling a type shared with UNSELECTED instances must not
+    // resize them. Clone the type for the selected instances (caller
+    // supplies fresh type ids); scale in place only when every
+    // instance is selected.
+    let selected: HashSet<ElementId> = ids.iter().copied().collect();
+    let mut clone_of: std::collections::HashMap<TypeId, TypeId> = Default::default();
+    let mut next_new = 0usize;
+    for el in &els {
+        if !scales_type(el, ids) {
+            continue;
+        }
+        let Some(type_id) = el.kind().type_id() else {
+            continue;
+        };
+        if clone_of.contains_key(&type_id) || plan.type_kinds.iter().any(|(t, _)| *t == type_id) {
+            continue;
+        }
+        let Some(ty) = project.type_by_id(type_id) else {
+            return Err("type.not_found: element type does not exist".into());
+        };
+        let Some(scaled) = scaled_type_kind(ty, factor)? else {
+            continue;
+        };
+        let shared = project
+            .elements()
+            .iter()
+            .any(|e| e.kind().type_id() == Some(type_id) && !selected.contains(&e.id()));
+        if shared {
+            let Some(new_id) = new_type_ids.get(next_new) else {
+                return Err("scale.shared_type: type is shared with unselected elements; supply a new type id to clone it for the selection".into());
+            };
+            next_new += 1;
+            if project.type_by_id(*new_id).is_some() || project.id_exists(new_id.value()) {
+                return Err("id.duplicate: new type id already exists".into());
+            }
+            let mut name = format!("{} \u{d7}{factor}", ty.name);
+            let mut n = 2;
+            while project.types().iter().any(|t| t.name == name)
+                || plan.add_types.iter().any(|t| t.name == name)
+            {
+                name = format!("{} \u{d7}{factor} ({n})", ty.name);
+                n += 1;
+            }
+            plan.add_types.push(ElementType {
+                id: *new_id,
+                name,
+                kind: scaled,
+                parameters: ty.parameters.clone(),
+            });
+            clone_of.insert(type_id, *new_id);
+        } else {
+            plan.type_kinds.push((type_id, scaled));
+        }
+    }
+    let remap = |kind: ElementKind| -> ElementKind {
+        match kind.type_id().and_then(|t| clone_of.get(&t)) {
+            Some(new_id) => with_type_id(kind, *new_id),
+            None => kind,
+        }
+    };
     for el in els {
         if let Some(host) = el.kind().host_wall() {
             if !ids.contains(&host) {
@@ -475,8 +542,11 @@ pub fn scale_elements(
                             shape: scale_opening_shape(shape, factor)?,
                         },
                     ));
-                } else {
-                    scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
+                } else if let Some(new_id) =
+                    el.kind().type_id().and_then(|t| clone_of.get(&t).copied())
+                {
+                    plan.replace
+                        .push((el.id(), with_type_id(el.kind().clone(), new_id)));
                 }
                 continue;
             }
@@ -486,8 +556,7 @@ pub fn scale_elements(
             ElementKind::Column { .. } | ElementKind::Component { .. } => {
                 // Position scales about the pivot; size via type.
                 plan.replace
-                    .push((el.id(), map_kind(el.kind(), &f, &|r| r, None)?));
-                scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
+                    .push((el.id(), remap(map_kind(el.kind(), &f, &|r| r, None)?)));
             }
             ElementKind::Mesh { vertices, .. } => {
                 let z = if scale_z {
@@ -503,16 +572,13 @@ pub fn scale_elements(
                     .push((el.id(), map_kind(el.kind(), &f, &|r| r, z)?));
             }
             ElementKind::Discipline { shape, .. } => {
+                let _ = shape;
                 plan.replace
-                    .push((el.id(), map_kind(el.kind(), &f, &|r| r, None)?));
-                if matches!(shape, DisciplineShape::Point { .. }) {
-                    scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
-                }
+                    .push((el.id(), remap(map_kind(el.kind(), &f, &|r| r, None)?)));
             }
             ElementKind::Stair { .. } => {
                 plan.replace
-                    .push((el.id(), map_kind(el.kind(), &f, &|r| r, None)?));
-                scale_type_of(project, el, factor, &mut scaled_types, &mut plan)?;
+                    .push((el.id(), remap(map_kind(el.kind(), &f, &|r| r, None)?)));
             }
             _ => {
                 plan.replace
@@ -591,24 +657,45 @@ fn mirror_opening_shape(shape: &OpeningShape) -> Result<OpeningShape, String> {
     })
 }
 
-fn scale_type_of(
-    project: &Project,
-    el: &Element,
-    factor: f64,
-    done: &mut HashSet<TypeId>,
-    plan: &mut ModifyPlan,
-) -> Result<(), String> {
-    let Some(type_id) = el.kind().type_id() else {
-        return Ok(());
-    };
-    if !done.insert(type_id) {
-        return Ok(());
+/// Does scaling this element scale its type dimensions?
+fn scales_type(el: &Element, ids: &[ElementId]) -> bool {
+    if let Some(host) = el.kind().host_wall() {
+        return !ids.contains(&host) && !matches!(el.kind(), ElementKind::WallOpening { .. });
     }
-    let Some(ty) = project.type_by_id(type_id) else {
-        return Err("type.not_found: element type does not exist".into());
-    };
+    match el.kind() {
+        ElementKind::Column { .. } | ElementKind::Component { .. } | ElementKind::Stair { .. } => {
+            true
+        }
+        ElementKind::Discipline { shape, .. } => matches!(shape, DisciplineShape::Point { .. }),
+        _ => false,
+    }
+}
+
+fn with_type_id(mut kind: ElementKind, new_id: TypeId) -> ElementKind {
+    match &mut kind {
+        ElementKind::Wall { type_id, .. }
+        | ElementKind::Floor { type_id, .. }
+        | ElementKind::Column { type_id, .. }
+        | ElementKind::Beam { type_id, .. }
+        | ElementKind::Door { type_id, .. }
+        | ElementKind::Window { type_id, .. }
+        | ElementKind::Stair { type_id, .. }
+        | ElementKind::Roof { type_id, .. }
+        | ElementKind::Ramp { type_id, .. }
+        | ElementKind::Ceiling { type_id, .. }
+        | ElementKind::Component { type_id, .. }
+        | ElementKind::Mesh { type_id, .. }
+        | ElementKind::Discipline { type_id, .. } => *type_id = new_id,
+        _ => {}
+    }
+    kind
+}
+
+/// Scaled type payload, or None for kinds whose thickness is a
+/// construction property Scale must not change (wall/floor/...).
+fn scaled_type_kind(ty: &ElementType, factor: f64) -> Result<Option<TypeKind>, String> {
     let s = |v: Quantity<Length>| q(v.value() * factor);
-    let kind = match &ty.kind {
+    Ok(Some(match &ty.kind {
         TypeKind::Column {
             width,
             depth,
@@ -702,13 +789,8 @@ fn scale_type_of(
             diameter: diameter.map(s).transpose()?,
             material_id: *material_id,
         },
-        // Wall/floor/roof/ceiling/ramp thickness is a construction
-        // property, not plan size: Scale does not change it (Revit
-        // does not scale wall thickness either).
-        _ => return Ok(()),
-    };
-    plan.type_kinds.push((type_id, kind));
-    Ok(())
+        _ => return Ok(None),
+    }))
 }
 
 // -------------------------------------------------------------- Stretch
@@ -956,6 +1038,10 @@ pub fn join_elements(
     if a.kind().tag() != b.kind().tag() || a.kind().type_id() != b.kind().type_id() {
         return Err("join.mismatch: join needs two elements of the same kind and type".into());
     }
+    // SA-100: never merge elements from different floors/spans.
+    if level_of(a.kind()) != level_of(b.kind()) || top_of(a.kind()) != top_of(b.kind()) {
+        return Err("join.level_mismatch: elements are on different levels".into());
+    }
     let (Some((a0, a1)), Some((b0, b1))) = (linear(a.kind()), linear(b.kind())) else {
         return Err("join.unsupported: join supports linear elements only".into());
     };
@@ -1101,6 +1187,9 @@ pub fn corner_edit(
     }
     let a = element(project, first_id)?;
     let b = element(project, second_id)?;
+    if level_of(a.kind()) != level_of(b.kind()) || top_of(a.kind()) != top_of(b.kind()) {
+        return Err("corner.level_mismatch: elements are on different levels".into());
+    }
     let (Some((a0, a1)), Some((b0, b1))) = (linear(a.kind()), linear(b.kind())) else {
         return Err("corner.unsupported: chamfer/fillet supports linear elements only".into());
     };
@@ -1225,6 +1314,45 @@ pub fn corner_edit(
         ));
     }
     for (i, pair) in points.windows(2).enumerate() {
+        // SA-100: between two walls the connecting piece is a WALL of
+        // the same type/span (closes the room and the 3D corner);
+        // between two beams a beam; otherwise a room separator.
+        let (start, end) = (pt(pair[0].0, pair[0].1)?, pt(pair[1].0, pair[1].1)?);
+        let kind = match (a.kind(), b.kind()) {
+            (
+                ElementKind::Wall {
+                    type_id,
+                    base_level,
+                    top_level,
+                    unconnected_height,
+                    ..
+                },
+                ElementKind::Wall { .. },
+            ) => ElementKind::Wall {
+                type_id: *type_id,
+                start,
+                end,
+                base_level: *base_level,
+                top_level: *top_level,
+                unconnected_height: *unconnected_height,
+            },
+            (
+                ElementKind::Beam {
+                    type_id,
+                    level: bl,
+                    elevation_offset,
+                    ..
+                },
+                ElementKind::Beam { .. },
+            ) => ElementKind::Beam {
+                type_id: *type_id,
+                level: *bl,
+                start,
+                end,
+                elevation_offset: *elevation_offset,
+            },
+            _ => ElementKind::RoomSeparator { level, start, end },
+        };
         plan.add.push(Element::with_kind(
             new_ids[i],
             if fillet {
@@ -1232,11 +1360,7 @@ pub fn corner_edit(
             } else {
                 "Chamfer".into()
             },
-            ElementKind::RoomSeparator {
-                level,
-                start: pt(pair[0].0, pair[0].1)?,
-                end: pt(pair[1].0, pair[1].1)?,
-            },
+            kind,
             Parameters::new(),
         ));
     }
@@ -1259,6 +1383,16 @@ fn level_of(kind: &ElementKind) -> Option<crate::bim::LevelId> {
         | ElementKind::Component { level, .. }
         | ElementKind::Discipline { level, .. } => Some(*level),
         ElementKind::Mesh { level, .. } => *level,
+        _ => None,
+    }
+}
+
+fn top_of(kind: &ElementKind) -> Option<crate::bim::LevelId> {
+    match kind {
+        ElementKind::Wall { top_level, .. }
+        | ElementKind::Column { top_level, .. }
+        | ElementKind::Stair { top_level, .. }
+        | ElementKind::Ramp { top_level, .. } => *top_level,
         _ => None,
     }
 }

@@ -206,6 +206,7 @@ fn scale_wall_about_pivot_and_column_type() {
             pivot: pt(1.0, 0.0),
             factor: 2.0,
             scale_z: false,
+            new_type_ids: vec![],
         },
     );
     // Wall: start on pivot stays, end 5 -> 1 + (5-1)*2 = 9.
@@ -238,6 +239,7 @@ fn scale_wall_about_pivot_and_column_type() {
             pivot: pt(0.0, 0.0),
             factor: 0.0,
             scale_z: false,
+            new_type_ids: vec![],
         },
         "scale.invalid",
     );
@@ -396,7 +398,8 @@ fn chamfer_and_fillet_corner_between_walls() {
     let mut h = setup();
     wall(&mut h, 100, "A", (0.0, 0.0), (6.0, 0.0));
     wall(&mut h, 101, "B", (6.0, 0.0), (6.0, 6.0));
-    // Chamfer 1 m: A ends at (5,0), B starts at (6,1), one separator.
+    // Chamfer 1 m: A ends at (5,0), B starts at (6,1), one WALL piece
+    // (SA-100: separator left a 3D/room gap between walls).
     ok(
         &mut h,
         &Command::CornerEdit {
@@ -410,7 +413,7 @@ fn chamfer_and_fillet_corner_between_walls() {
     approx(wall_ends(&h, 100).1 .0, 5.0);
     approx(wall_ends(&h, 101).0 .1, 1.0);
     match h.project().element(eid(102)).unwrap().kind() {
-        ElementKind::RoomSeparator { start, end, .. } => {
+        ElementKind::Wall { start, end, .. } => {
             approx(start.x.value(), 5.0);
             approx(end.y.value(), 1.0);
         }
@@ -435,7 +438,7 @@ fn chamfer_and_fillet_corner_between_walls() {
     // Third arc segment starts 30° along the arc: centre (5,1),
     // angle -60° => x = 5 + cos(60°) = 5.5.
     match h.project().element(eid(112)).unwrap().kind() {
-        ElementKind::RoomSeparator { start, .. } => {
+        ElementKind::Wall { start, .. } => {
             assert!((start.x.value() - 5.5).abs() < 0.02, "{}", start.x.value());
         }
         other => panic!("{other:?}"),

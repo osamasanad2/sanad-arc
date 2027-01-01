@@ -358,47 +358,71 @@ fn build_schedule(
             }
         }
     }
-    // Longest-path (critical) via memoized DFS; detects cycles.
-    fn longest(
+    // SA-100 CPM: forward pass (early start = max of own start_day and
+    // every predecessor early finish), backward pass for late dates;
+    // critical = total float ~ 0. Cycle detection via DFS colouring.
+    let by_id: HashMap<&str, &ScheduleTaskInput> = raw.iter().map(|t| (t.id.as_str(), t)).collect();
+    fn early_finish(
         id: &str,
-        raw: &[ScheduleTaskInput],
-        memo: &mut HashMap<String, f64>,
+        by_id: &HashMap<&str, &ScheduleTaskInput>,
+        memo: &mut HashMap<String, (f64, f64)>,
         stack: &mut Vec<String>,
-    ) -> Result<f64, String> {
+    ) -> Result<(f64, f64), String> {
         if let Some(v) = memo.get(id) {
             return Ok(*v);
         }
         if stack.iter().any(|s| s == id) {
             return Err(format!("planning.task_cycle: {id}"));
         }
-        let t = raw.iter().find(|x| x.id == id).unwrap();
+        let t = by_id[id];
         stack.push(id.into());
-        let mut best: f64 = 0.0;
+        let mut es = t.start_day;
         for p in &t.predecessors {
-            best = best.max(longest(p, raw, memo, stack)?);
+            es = es.max(early_finish(p, by_id, memo, stack)?.1);
         }
         stack.pop();
-        let v = best + t.duration_days;
+        let v = (es, es + t.duration_days);
         memo.insert(id.into(), v);
         Ok(v)
     }
-    let mut memo = HashMap::new();
-    let mut crit_len: f64 = 0.0;
+    let mut early: HashMap<String, (f64, f64)> = HashMap::new();
     for t in &raw {
-        crit_len = crit_len.max(longest(&t.id, &raw, &mut memo, &mut Vec::new())?);
+        early_finish(&t.id, &by_id, &mut early, &mut Vec::new())?;
     }
-    let duration = raw
-        .iter()
-        .map(|t| t.start_day + t.duration_days)
-        .fold(0.0, f64::max);
+    let duration = early.values().map(|v| v.1).fold(0.0, f64::max);
+    // Backward pass in reverse topological order (by early finish desc
+    // is safe: successors finish no earlier than predecessors).
+    let mut successors: HashMap<&str, Vec<&str>> = HashMap::new();
+    for t in &raw {
+        for p in &t.predecessors {
+            successors
+                .entry(p.as_str())
+                .or_default()
+                .push(t.id.as_str());
+        }
+    }
+    let mut order: Vec<&ScheduleTaskInput> = raw.iter().collect();
+    order.sort_by(|a, b| early[&b.id].1.partial_cmp(&early[&a.id].1).unwrap());
+    let mut late_start: HashMap<String, f64> = HashMap::new();
+    for t in order {
+        let lf = successors
+            .get(t.id.as_str())
+            .map(|ss| {
+                ss.iter()
+                    .map(|s| late_start[*s])
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .unwrap_or(duration);
+        late_start.insert(t.id.clone(), lf - t.duration_days);
+    }
     let at = input.at_day.max(0.0);
     let mut built: Vec<ElementId> = Vec::new();
     let mut progress_ids: Vec<ElementId> = Vec::new();
     let tasks = raw
         .iter()
         .map(|t| {
-            let end = t.start_day + t.duration_days;
-            let progress = ((at - t.start_day) / t.duration_days).clamp(0.0, 1.0);
+            let (es, ef) = early[&t.id];
+            let progress = ((at - es) / t.duration_days).clamp(0.0, 1.0);
             if progress >= 1.0 {
                 built.extend(&t.element_ids);
             } else if progress > 0.0 {
@@ -407,21 +431,14 @@ fn build_schedule(
             TaskComputed {
                 id: t.id.clone(),
                 name: t.name.clone(),
-                start_day: t.start_day,
-                end_day: end,
+                start_day: es,
+                end_day: ef,
                 duration_days: t.duration_days,
                 level_id: t.level_id,
                 element_ids: t.element_ids.clone(),
                 predecessors: t.predecessors.clone(),
                 progress_at_day: progress,
-                on_critical_path: (memo.get(&t.id).copied().unwrap_or(0.0) - crit_len).abs() < 1e-9
-                    || t.predecessors.iter().any(|p| {
-                        (memo.get(p).copied().unwrap_or(0.0) + t.duration_days
-                            - memo.get(&t.id).copied().unwrap_or(0.0))
-                        .abs()
-                            < 1e-9
-                            && (memo.get(&t.id).copied().unwrap_or(0.0) - crit_len).abs() < 1e-9
-                    }),
+                on_critical_path: (late_start[&t.id] - es).abs() < 1e-9,
             }
         })
         .collect();
@@ -588,6 +605,15 @@ fn simulate(
             .iter()
             .filter(|e| matches!(e.kind(), ElementKind::Door { .. }))
         {
+            // SA-100: never route evacuation through another floor.
+            let host_level = d
+                .kind()
+                .host_wall()
+                .and_then(|host| project.element(host))
+                .and_then(|h| element_level(h.kind()));
+            if host_level != Some(level) {
+                continue;
+            }
             if let Some((center, _, _)) = opening_center(project, d.id()) {
                 let dist = ((center[0] - seed.x.value()).powi(2)
                     + (center[1] - seed.y.value()).powi(2))
@@ -625,7 +651,7 @@ pub fn planning_report(project: &Project, input: &PlanningInput) -> Result<Plann
             "Cost 5D: core quantities x user unit prices; defaults are placeholders, not market rates.".into(),
             "Schedule 4D: user/auto tasks linked to levels and elements.".into(),
             "Daylight v1 approximation: window/opening orientation + core sun position; not a lux/energy simulation or code check.".into(),
-            "Evacuation v1 approximation: straight-line distance to nearest door; not a fire-code egress check.".into(),
+            "Evacuation v1 approximation: straight-line distance to nearest door on the same level; not a fire-code egress check.".into(),
         ],
     })
 }
