@@ -199,6 +199,9 @@ function appearanceMaterial(elementId: string, sx: number, sy: number, selected:
     }
     mat.map = tex;
   }
+  // SA-102: selection restyles this material in place (applySelection);
+  // the tag records the selected emissive intensity for that update.
+  mat.userData.saSelEmissiveIntensity = 0.35;
   if (selected) { mat.emissive = new THREE.Color(0xb45309); mat.emissiveIntensity = 0.35; }
   return mat;
 }
@@ -1639,7 +1642,15 @@ export default function View3D({
     };
   }, []);
 
-  // Rebuild model prisms whenever core state / selection changes.
+  // SA-102: geometry rebuild ONLY when core state, textures or
+  // curvature shading change. Selection / mesh sub-object changes go
+  // through the in-place applySelection effect below and never
+  // dispose or recreate model meshes. Counters are exposed as data
+  // attributes on the mount for browser benchmarks (a selection click
+  // must raise saSelectionUpdates, not saModelBuilds).
+  const modelBuildsRef = useRef(0);
+  const selectionUpdatesRef = useRef(0);
+  const selectionKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const model = modelRef.current;
     if (!model) return;
@@ -1651,7 +1662,10 @@ export default function View3D({
         (disposable.material as THREE.Material | undefined)?.dispose();
       });
     }
-    buildModel(model, state, selectedId, meshMode, meshSelection, selectedIds, curvatureShading);
+    buildModel(model, state, curvatureShading);
+    modelBuildsRef.current += 1;
+    if (mountRef.current)
+      mountRef.current.dataset.saModelBuilds = String(modelBuildsRef.current);
     // SA-041: tag each top-level node with its element base elevation
     // so construction phasing can reveal level by level.
     const elevOf = (id: string | undefined): number => {
@@ -1721,7 +1735,26 @@ export default function View3D({
       }
     }
     if (state.elements.length === 0) framedForRef.current = null;
-    }, [state, selectedId, selectedIds, meshMode, meshSelection, texturesReady, curvatureShading]);
+    }, [state, texturesReady, curvatureShading]);
+
+  // SA-102: selection-only update — restyle materials/emissive/
+  // outlines in place and rebuild only the small selection overlay
+  // (edit grips, mesh vertex spheres, edge grip tubes). Runs after
+  // the geometry effect on state changes (declaration order) so a
+  // fresh build is immediately restyled for the current selection.
+  useEffect(() => {
+    const model = modelRef.current;
+    if (!model) return;
+    const key = JSON.stringify([modelBuildsRef.current, selectedId,
+      selectedIds, meshMode, meshSelection]);
+    if (key === selectionKeyRef.current) return;
+    selectionKeyRef.current = key;
+    applySelection(model, state, selectedId, selectedIds, meshMode, meshSelection);
+    selectionUpdatesRef.current += 1;
+    if (mountRef.current)
+      mountRef.current.dataset.saSelectionUpdates =
+        String(selectionUpdatesRef.current);
+  }, [state, selectedId, selectedIds, meshMode, meshSelection]);
 
   // SA-042 dimension readout for the primary selection (drag updates
   // override it live; core state change restores the measured size).
@@ -2043,7 +2076,9 @@ export default function View3D({
   );
   return (
     <div className="relative h-full min-h-[240px] w-full" dir="ltr">
-      <div ref={mountRef} data-model-locked={modelLocked ? 'true' : undefined}
+      <div ref={mountRef} data-testid="view3d-mount"
+        data-sa-model-builds="0" data-sa-selection-updates="0"
+        data-model-locked={modelLocked ? 'true' : undefined}
         className="absolute inset-0"
         style={modelLocked ? { filter: 'grayscale(1)', opacity: 0.55 } : undefined} />
       {modelLocked && (
@@ -2221,6 +2256,8 @@ function material(kind: string, selected: boolean): THREE.MeshStandardMaterial {
     mat.envMapIntensity = 1.2;
     mat.side = THREE.DoubleSide;
   }
+  // SA-102: see appearanceMaterial — in-place selection restyle tag.
+  mat.userData.saSelEmissiveIntensity = kind === 'window' ? 0.35 : 0.42;
   if (selected) {
     // Selection glow keeps the material readable (no flat red fill).
     mat.emissive = new THREE.Color(0xb45309);
@@ -2248,30 +2285,28 @@ function box(
   mesh.castShadow = kind !== 'window' && kind !== 'glassWall' && kind !== 'curtain';
   mesh.receiveShadow = true;
   mesh.userData.elementId = elementId;
-  if (selected) {
-    // Crisp amber edge outline on top of the emissive glow. Raycast
-    // disabled so selection clicks still land on the solid geometry.
-    const edges = new THREE.LineSegments(
-      new THREE.EdgesGeometry(mesh.geometry),
-      new THREE.LineBasicMaterial({ color: 0xd97706 }),
-    );
-    edges.raycast = () => undefined;
-    mesh.add(edges);
-  }
+  // SA-102: crisp amber edge outline is created lazily by
+  // applySelection on first selection and cached as a child
+  // (visible toggled), so unselected boxes pay no EdgesGeometry cost
+  // and selection clicks still land on the solid geometry.
+  mesh.userData.saOutline = true;
   parent.add(mesh);
 }
 
+// SA-102: buildModel builds NEUTRAL (unselected) geometry only.
+// Everything selection-dependent — emissive glow, amber outlines,
+// mesh face/edge hot colours, vertex spheres, edge grip tubes, edit
+// grips, room/discipline/opening highlight colours — is applied in
+// place by applySelection below, tagging materials/nodes here with
+// the values that update needs. Picking userData (elementId,
+// meshFace, compPart, vertexIndices, edgeEndpoints, doorPivot) is
+// set exactly as before, so Paint / Push/Pull / sub-object picking
+// are unchanged.
 function buildModel(
   model: THREE.Group,
   state: View3DState,
-  selectedId: string | null,
-  meshMode: 'object' | 'vertex' | 'edge' | 'face' = 'object',
-  meshSelection: { elementId: string; mode: 'vertex' | 'edge' | 'face';
-    indices: number[] } | null = null,
-  selectedIds: string[] = [],
   curvatureShading = false): void {
-  const selectedSet = new Set(selectedIds.length ? selectedIds
-    : (selectedId ? [selectedId] : []));
+  const selectedSet = new Set<string>();
   const typeById = (id: string) => state.types.find((t) => t.id === id);
   // SA-039: resolve each element's material appearance via its type.
   appearanceByElement.clear();
@@ -2382,13 +2417,7 @@ function buildModel(
         mesh.castShadow = true;
         mesh.receiveShadow = true;
         mesh.userData.elementId = el.id;
-        if (selected) {
-          const edges = new THREE.LineSegments(
-            new THREE.EdgesGeometry(geo),
-            new THREE.LineBasicMaterial({ color: 0xd97706 }));
-          edges.raycast = () => undefined;
-          mesh.add(edges);
-        }
+        mesh.userData.saOutline = true; // SA-102 lazy outline
         model.add(mesh);
         continue;
       }
@@ -2444,15 +2473,16 @@ function buildModel(
           // Outline edges on both faces + invisible pick surface inside
           // the real hole (opacity 0: the opening stays truly open).
           const outline = openingOutline(opening.shape);
-          const openingSelected = selectedSet.has(opening.id);
           for (const zSign of [-1, 1]) {
             const pts = outline.map((pt) => new THREE.Vector3(
               opening.offset + pt.u, opening.sill + pt.v,
               zSign * (thickness / 2 + 0.002)));
             const loop = new THREE.LineLoop(
               new THREE.BufferGeometry().setFromPoints(pts),
-              new THREE.LineBasicMaterial({
-                color: openingSelected ? 0xdc2626 : 0x7c3aed }));
+              new THREE.LineBasicMaterial({ color: 0x7c3aed }));
+            loop.material.userData.saBaseColor = 0x7c3aed;
+            loop.material.userData.saSelColor = 0xdc2626;
+            loop.userData.elementId = opening.id;
             loop.raycast = () => undefined;
             group.add(loop);
           }
@@ -2830,11 +2860,14 @@ function buildModel(
         electrical: 0xd97706, mechanical: 0x0284c7, plumbing: 0x0891b2,
         civil: 0x65a30d, infrastructure: 0x7c3aed, structure: 0x64748b,
       };
+      const baseColor = colors[computed?.discipline ?? ''] ?? 0x334155;
       const mat = new THREE.MeshStandardMaterial({
-        color: selected ? 0xdc2626 : (colors[computed?.discipline ?? ''] ?? 0x334155),
+        color: baseColor,
         roughness: 0.55, metalness: 0.25,
         transparent: computed?.item === 'terrain', opacity: computed?.item === 'terrain' ? 0.85 : 1,
       });
+      mat.userData.saBaseColor = baseColor;
+      mat.userData.saSelColor = 0xdc2626;
       const baseY = elevation(k.level);
       if (k.shape.shape === 'terrain' && computed) {
         const verts: number[] = [];
@@ -2894,7 +2927,6 @@ function buildModel(
         const v = k.vertices[i];
         return [v.x, v.z, -v.y];
       };
-      const sel = meshSelection?.elementId === el.id ? meshSelection.indices : [];
       k.faces.forEach((face, fi) => {
         const tris: number[] = [];
         for (let i = 1; i + 1 < face.length; i++) {
@@ -2903,7 +2935,6 @@ function buildModel(
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', new THREE.Float32BufferAttribute(tris, 3));
         geometry.computeVertexNormals();
-        const hot = selected && meshMode === 'face' && sel.includes(fi);
         // SA-072 curvature shading: blue flat -> green -> red sharp,
         // from core face_curvature (mean dihedral deviation, rad).
         const curv = curvatureShading
@@ -2912,15 +2943,16 @@ function buildModel(
         const curvColor = curv === null ? null
           : new THREE.Color().setHSL(Math.max(0, 0.66 - Math.min(curv, 1.2) * 0.55), 0.85, 0.5).getHex();
         const mat = new THREE.MeshStandardMaterial({
-          color: hot ? 0xf59e0b : curvColor ?? (selected ? 0x38bdf8 : MATERIAL_SPECS.mesh.color),
+          color: curvColor ?? MATERIAL_SPECS.mesh.color,
           roughness: 0.55, metalness: 0.05, side: THREE.DoubleSide, flatShading: true,
-          transparent: true, opacity: hot ? 0.95 : curvColor !== null ? 0.95 : 0.88,
+          transparent: true, opacity: curvColor !== null ? 0.95 : 0.88,
         });
         const faceMesh = new THREE.Mesh(geometry, mat);
         faceMesh.castShadow = true;
         faceMesh.receiveShadow = true;
         faceMesh.userData.elementId = el.id;
         faceMesh.userData.meshFace = fi;
+        faceMesh.userData.saCurvColor = curvColor;
         const vIdx: number[] = [];
         for (let i = 1; i + 1 < face.length; i++)
           vIdx.push(face[0], face[i], face[i + 1]);
@@ -2929,55 +2961,20 @@ function buildModel(
       });
       const edges = (state.meshes ?? []).find((m) => m.element_id === el.id)?.edges ?? [];
       edges.forEach(([a, b], ei) => {
-        const hot = selected && meshMode === 'edge' && sel.includes(ei);
         const geometry = new THREE.BufferGeometry().setFromPoints([
           new THREE.Vector3(...(v3(a) as [number, number, number])),
           new THREE.Vector3(...(v3(b) as [number, number, number])),
         ]);
         const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({
-          color: hot ? 0xf59e0b : 0x0369a1,
+          color: 0x0369a1,
         }));
+        line.material.userData.saBaseColor = 0x0369a1;
+        line.material.userData.saHotColor = 0xf59e0b;
         line.userData.elementId = el.id;
         line.userData.meshEdge = ei;
         line.userData.edgeEndpoints = [a, b];
         model.add(line);
-        // SA-099 fat invisible-ish edge grip tube (thin lines are
-        // nearly unclickable, owner: Edge not working).
-        if (selected && meshMode === 'edge') {
-          const pa = new THREE.Vector3(...(v3(a) as [number, number, number]));
-          const pb = new THREE.Vector3(...(v3(b) as [number, number, number]));
-          const len = pa.distanceTo(pb) || 0.001;
-          const tube = new THREE.Mesh(
-            new THREE.CylinderGeometry(hot ? 0.09 : 0.065, hot ? 0.09 : 0.065, len, 8),
-            new THREE.MeshBasicMaterial({ color: hot ? 0xf59e0b : 0x0284c7,
-              transparent: true, opacity: hot ? 0.85 : 0.4, depthTest: false }));
-          tube.position.copy(pa.clone().add(pb).multiplyScalar(0.5));
-          tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
-            pb.clone().sub(pa).normalize());
-          tube.renderOrder = 9;
-          tube.userData.elementId = el.id;
-          tube.userData.meshEdge = ei;
-          model.add(tube);
-        }
       });
-      if (selected) {
-        k.vertices.forEach((v, vi) => {
-          const hot = meshMode === 'vertex' && sel.includes(vi);
-          const sphere = new THREE.Mesh(
-            new THREE.SphereGeometry(
-              hot ? 0.14 : meshMode === 'vertex' ? 0.11 : 0.055, 14, 12),
-            new THREE.MeshStandardMaterial({
-              color: hot ? 0xf59e0b : 0xffffff, roughness: 0.4,
-              depthTest: meshMode !== 'vertex',
-            }),
-          );
-          if (meshMode === 'vertex') sphere.renderOrder = 9;
-          sphere.position.set(v.x, v.z, -v.y);
-          sphere.userData.elementId = el.id;
-          sphere.userData.meshVertex = vi;
-          model.add(sphere);
-        });
-      }
     }
     if (k.kind === 'room_separator') {
       const len = Math.hypot(k.end.x - k.start.x, k.end.y - k.start.y);
@@ -2989,12 +2986,8 @@ function buildModel(
     }
     // door/window render inside their host wall decomposition; generic: none.
   }
-  // SA-042 edit grips for the primary selection (object mode only;
-  // mesh sub-object modes keep their vertex/edge/face picking).
-  if (selectedId && meshMode === 'object') {
-    const el = state.elements.find((e) => e.id === selectedId);
-    if (el) addEditGrips(model, state, el);
-  }
+  // SA-042 edit grips: added by applySelection overlay (object mode
+  // only; mesh sub-object modes keep vertex/edge/face picking).
   // SA-023: rooms as translucent volumes from the core-derived boundary.
   for (const room of state.rooms ?? []) {
     if (!room.boundary || room.boundary.outer.length < 3) continue;
@@ -3016,14 +3009,242 @@ function buildModel(
       depth: Math.max(0.1, height - 0.05), bevelEnabled: false,
     });
     const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-      color: selectedSet.has(room.element_id) ? 0xf59e0b : 0x38bdf8,
-      transparent: true, opacity: selectedSet.has(room.element_id) ? 0.22 : 0.1,
+      color: 0x38bdf8,
+      transparent: true, opacity: 0.1,
       roughness: 0.4, depthWrite: false,
     }));
+    mesh.material.userData.saBaseColor = 0x38bdf8;
+    mesh.material.userData.saSelColor = 0xf59e0b;
+    mesh.material.userData.saBaseOpacity = 0.1;
+    mesh.material.userData.saSelOpacity = 0.22;
     mesh.rotation.x = -Math.PI / 2;
     mesh.position.y = elevation(el.kind.level) + 0.02;
     mesh.userData.elementId = room.element_id;
     model.add(mesh);
+  }
+}
+
+/** SA-102: in-place selection update. Restyles existing model
+ * materials/emissive/outlines and rebuilds ONLY the small selection
+ * overlay (SA-042 edit grips, SA-033/099 mesh vertex spheres and
+ * edge grip tubes, tagged saSelectionOverlay as direct model
+ * children so existing picking / drag-preview code that scans
+ * model.children keeps working unchanged). Model geometry, Paint/
+ * appearance materials (colour/map untouched) and picking userData
+ * are never disposed or recreated here. */
+function applySelection(
+  model: THREE.Group,
+  state: View3DState,
+  selectedId: string | null,
+  selectedIds: string[],
+  meshMode: 'object' | 'vertex' | 'edge' | 'face',
+  meshSelection: { elementId: string; mode: 'vertex' | 'edge' | 'face';
+    indices: number[] } | null,
+): void {
+  const selectedSet = new Set(selectedIds.length ? selectedIds
+    : (selectedId ? [selectedId] : []));
+  // Overlay identity: grips depend on (selectedId, object mode),
+  // mesh grips on (selected meshes, meshMode). When only the picked
+  // sub-object indices change, reuse the existing spheres/tubes and
+  // restyle them below — recreating them would detach the live
+  // mesh-drag preview references captured at pointerdown.
+  const meshSelectedIds = state.elements
+    .filter((el) => el.kind.kind === 'mesh' && selectedSet.has(el.id))
+    .map((el) => el.id);
+  const overlayKey = JSON.stringify([selectedId, meshMode, meshSelectedIds]);
+  const hasOverlay = model.children.some((c) => c.userData.saSelectionOverlay);
+  const overlayExpected = Boolean(
+    (selectedId && meshMode === 'object') || meshSelectedIds.length);
+  const reuseOverlay = model.userData.saOverlayKey === overlayKey
+    && (hasOverlay || !overlayExpected);
+  if (!reuseOverlay) {
+    // Drop the previous overlay (grips/spheres/tubes only).
+    for (const child of [...model.children]) {
+      if (!child.userData.saSelectionOverlay) continue;
+      model.remove(child);
+      child.traverse((node) => {
+        const disposable = node as THREE.Mesh;
+        disposable.geometry?.dispose();
+        (disposable.material as THREE.Material | undefined)?.dispose();
+      });
+    }
+    model.userData.saOverlayKey = overlayKey;
+  }
+  const subIndices = (id: string): number[] =>
+    meshSelection?.elementId === id ? meshSelection.indices : [];
+  // Collect first: lazy outline creation adds children while styling.
+  const nodes: THREE.Object3D[] = [];
+  model.traverse((n) => nodes.push(n));
+  for (const node of nodes) {
+    const elementId = node.userData.elementId as string | undefined;
+    if (!elementId) continue;
+    const selected = selectedSet.has(elementId);
+    const rawMat = (node as THREE.Mesh).material as
+      THREE.Material | THREE.Material[] | undefined;
+    const mats = rawMat ? (Array.isArray(rawMat) ? rawMat : [rawMat]) : [];
+    for (const mat of mats) {
+      const std = mat as THREE.MeshStandardMaterial;
+      const intensity = mat.userData.saSelEmissiveIntensity as number | undefined;
+      if (intensity !== undefined && std.emissive) {
+        if (selected) {
+          std.emissive.setHex(0xb45309);
+          std.emissiveIntensity = intensity;
+        } else {
+          std.emissive.setHex(0x000000);
+          std.emissiveIntensity = 1;
+        }
+      }
+      if (mat.userData.saSelColor !== undefined && std.color) {
+        std.color.setHex(selected
+          ? mat.userData.saSelColor as number
+          : mat.userData.saBaseColor as number);
+      }
+      if (mat.userData.saSelOpacity !== undefined) {
+        mat.opacity = selected
+          ? mat.userData.saSelOpacity as number
+          : mat.userData.saBaseOpacity as number;
+      }
+    }
+    // Mesh face: hot (picked sub-object) > curvature > selected > base.
+    if (typeof node.userData.meshFace === 'number' && mats[0]) {
+      const std = mats[0] as THREE.MeshStandardMaterial;
+      const hot = selected && meshMode === 'face'
+        && subIndices(elementId).includes(node.userData.meshFace);
+      const curvColor = node.userData.saCurvColor as number | null;
+      std.color.setHex(hot ? 0xf59e0b
+        : curvColor ?? (selected ? 0x38bdf8 : MATERIAL_SPECS.mesh.color));
+      std.opacity = hot || curvColor !== null ? 0.95 : 0.88;
+    }
+    // Mesh edge line: hot amber, otherwise base blue.
+    if (typeof node.userData.meshEdge === 'number'
+        && (node as THREE.Line).isLine && mats[0]) {
+      const hot = selected && meshMode === 'edge'
+        && subIndices(elementId).includes(node.userData.meshEdge);
+      (mats[0] as THREE.LineBasicMaterial).color.setHex(hot
+        ? mats[0].userData.saHotColor as number
+        : mats[0].userData.saBaseColor as number);
+    }
+    // Amber box/wall outline: created once on first selection, then
+    // cached on the mesh and visibility-toggled.
+    if (node.userData.saOutline) {
+      let outline = node.children.find((c) => c.userData.saOutlineChild);
+      if (selected && !outline) {
+        outline = new THREE.LineSegments(
+          new THREE.EdgesGeometry((node as THREE.Mesh).geometry),
+          new THREE.LineBasicMaterial({ color: 0xd97706 }),
+        );
+        outline.raycast = () => undefined;
+        outline.userData.saOutlineChild = true;
+        node.add(outline);
+      }
+      if (outline) outline.visible = selected;
+    }
+  }
+  if (reuseOverlay) {
+    // Restyle hot vertex spheres / edge tubes in place.
+    for (const child of model.children) {
+      if (!child.userData.saSelectionOverlay) continue;
+      const id = child.userData.elementId as string;
+      const sel = subIndices(id);
+      if (typeof child.userData.meshVertex === 'number') {
+        const hot = meshMode === 'vertex'
+          && sel.includes(child.userData.meshVertex);
+        const base = child.userData.saGripRadius as number;
+        child.scale.setScalar(
+          (hot ? 0.14 : meshMode === 'vertex' ? 0.11 : 0.055) / base);
+        ((child as THREE.Mesh).material as THREE.MeshStandardMaterial)
+          .color.setHex(hot ? 0xf59e0b : 0xffffff);
+      } else if (typeof child.userData.meshEdge === 'number') {
+        const hot = sel.includes(child.userData.meshEdge);
+        const base = child.userData.saGripRadius as number;
+        const k = (hot ? 0.09 : 0.065) / base;
+        child.scale.set(k, 1, k);
+        const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
+        mat.color.setHex(hot ? 0xf59e0b : 0x0284c7);
+        mat.opacity = hot ? 0.85 : 0.4;
+      }
+    }
+    return;
+  }
+  // ---- Selection overlay (small, rebuilt per selection change) ----
+  const elevOf = (id: string): number => {
+    const el = state.elements.find((e) => e.id === id);
+    if (!el) return 0;
+    const k = el.kind as unknown as Record<string, unknown>;
+    const lvl = (k.base_level ?? k.level) as string | undefined;
+    return state.levels.find((l) => l.id === lvl)?.elevation ?? 0;
+  };
+  const tagOverlay = (before: Set<THREE.Object3D>) => {
+    for (const child of model.children) {
+      if (before.has(child)) continue;
+      child.userData.saSelectionOverlay = true;
+      const id = child.userData.elementId as string | undefined;
+      child.userData.elementIds = id ? [id] : [];
+      child.userData.animElev = id ? elevOf(id) : 0;
+    }
+  };
+  // SA-042 edit grips for the primary selection (object mode only;
+  // mesh sub-object modes keep their vertex/edge/face picking).
+  if (selectedId && meshMode === 'object') {
+    const el = state.elements.find((e) => e.id === selectedId);
+    if (el) {
+      const before = new Set(model.children);
+      addEditGrips(model, state, el);
+      tagOverlay(before);
+    }
+  }
+  // SA-033/099 mesh sub-object grips for every selected mesh:
+  // vertex spheres always (small in object/face mode, large +
+  // depth-test-off in vertex mode), fat edge tubes in edge mode.
+  for (const el of state.elements) {
+    if (el.kind.kind !== 'mesh' || !selectedSet.has(el.id)) continue;
+    const k = el.kind;
+    const sel = subIndices(el.id);
+    const before = new Set(model.children);
+    if (meshMode === 'edge') {
+      const v3 = (i: number) => {
+        const v = k.vertices[i];
+        return new THREE.Vector3(v.x, v.z, -v.y);
+      };
+      const edges = (state.meshes ?? [])
+        .find((m) => m.element_id === el.id)?.edges ?? [];
+      edges.forEach(([a, b], ei) => {
+        const hot = sel.includes(ei);
+        const pa = v3(a); const pb = v3(b);
+        const len = pa.distanceTo(pb) || 0.001;
+        const tube = new THREE.Mesh(
+          new THREE.CylinderGeometry(hot ? 0.09 : 0.065, hot ? 0.09 : 0.065, len, 8),
+          new THREE.MeshBasicMaterial({ color: hot ? 0xf59e0b : 0x0284c7,
+            transparent: true, opacity: hot ? 0.85 : 0.4, depthTest: false }));
+        tube.position.copy(pa.clone().add(pb).multiplyScalar(0.5));
+        tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+          pb.clone().sub(pa).normalize());
+        tube.renderOrder = 9;
+        tube.userData.elementId = el.id;
+        tube.userData.meshEdge = ei;
+        tube.userData.saGripRadius = hot ? 0.09 : 0.065;
+        model.add(tube);
+      });
+    }
+    k.vertices.forEach((v, vi) => {
+      const hot = meshMode === 'vertex' && sel.includes(vi);
+      const sphere = new THREE.Mesh(
+        new THREE.SphereGeometry(
+          hot ? 0.14 : meshMode === 'vertex' ? 0.11 : 0.055, 14, 12),
+        new THREE.MeshStandardMaterial({
+          color: hot ? 0xf59e0b : 0xffffff, roughness: 0.4,
+          depthTest: meshMode !== 'vertex',
+        }),
+      );
+      if (meshMode === 'vertex') sphere.renderOrder = 9;
+      sphere.position.set(v.x, v.z, -v.y);
+      sphere.userData.elementId = el.id;
+      sphere.userData.meshVertex = vi;
+      sphere.userData.saGripRadius =
+        hot ? 0.14 : meshMode === 'vertex' ? 0.11 : 0.055;
+      model.add(sphere);
+    });
+    tagOverlay(before);
   }
 }
 

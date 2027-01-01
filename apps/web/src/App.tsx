@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import init, { SanadSession } from './wasm/sanad_wasm.js';
-import { SANAD_WASM_BASE64 } from './wasm/sanad_wasm_base64';
 import { stringsFor, type Lang } from './i18n';
 import { LOCALES, isLang, isRtl } from './locales';
 import { shellStrings } from './shell/i18n-shell';
@@ -63,6 +62,9 @@ import {
   type CompFace, type CompFaceInfo,
 } from './shell/componentPushPull';
 import { pushError } from './shell/errorStore';
+import { applyStateDelta } from './shell/coreDelta';
+import { PlanSpatialIndex } from './shell/spatialIndex';
+import { loadWasmBytes } from './shell/wasmLoader';
 import {
   OPENING_SHAPES, normaliseDrawn, openingArea, openingHeight, openingOutline,
   openingShapeLabel, openingWidth, presetShape, resizeShape,
@@ -272,12 +274,6 @@ function anchorPoints(kind: ElementKind): Point[] {
   return [];
 }
 
-function wasmBytes(): Uint8Array {
-  const binary = atob(SANAD_WASM_BASE64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
 function segmentProjection(p: Point, a: Point, b: Point): { t: number; point: Point; d: number } {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
@@ -349,6 +345,8 @@ export default function App(): JSX.Element {
   const s = shellStrings(lang);
   const rtl = isRtl(lang);
   const [response, setResponse] = useState<CoreResponse | null>(null);
+  // SA-102: last applied core response (delta base revision + merge).
+  const responseRef = useRef<CoreResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>('select'); // SA-055 Select is the default tool
   const [stairShape, setStairShape] = useState<StairShape>('straight');
@@ -713,7 +711,7 @@ export default function App(): JSX.Element {
     let cancelled = false;
     (async () => {
       try {
-        await init({ module_or_path: wasmBytes() });
+        await init({ module_or_path: await loadWasmBytes() });
         if (cancelled) return;
         const session = new SanadSession();
         sessionRef.current = session;
@@ -744,6 +742,7 @@ export default function App(): JSX.Element {
             setHint(stringsFor(isLang(window.localStorage.getItem(LANG_KEY)) ? window.localStorage.getItem(LANG_KEY) as Lang : 'en').hintCorruptSave);
           }
         }
+        responseRef.current = initial;
         setResponse(initial);
       } catch (e) {
         if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
@@ -796,7 +795,23 @@ export default function App(): JSX.Element {
         return null;
       }
     }
-    const next: CoreResponse = JSON.parse(session.handle(JSON.stringify(request)));
+    // SA-102: ask for a delta against the revision we last applied;
+    // the core falls back to full state on any stale base, and
+    // project_json is fetched explicitly for autosave/export.
+    const prev = responseRef.current;
+    const wire = (request && typeof request === 'object')
+      ? { ...(request as Record<string, unknown>),
+          response_mode: 'delta',
+          base_revision: prev?.revision ?? null }
+      : request;
+    const raw: CoreResponse = JSON.parse(session.handle(JSON.stringify(wire)));
+    const next: CoreResponse = raw.state_delta && prev?.state
+      ? { ...raw, state: applyStateDelta(prev.state, raw.state_delta),
+          // Null until autosave/export fetch a fresh copy
+          // (freshProjectJson) — never persist a stale snapshot.
+          project_json: raw.project_json ?? null }
+      : raw;
+    responseRef.current = next;
     setResponse(next);
     return next;
   }, []);
@@ -836,6 +851,13 @@ export default function App(): JSX.Element {
     [dispatch],
   );
 
+  // SA-102: canonical project JSON on demand (delta responses omit
+  // it). Synchronous core round-trip; used by save/export/autosave.
+  const freshProjectJson = useCallback((): string | null => {
+    const res = dispatch({ contract_version: 1, op: 'project_json' });
+    return res?.project_json ?? null;
+  }, [dispatch]);
+
   useEffect(() => {
     if (!response) return;
     if (!response.state.initialized) {
@@ -844,9 +866,12 @@ export default function App(): JSX.Element {
       setSavedLocally(false);
       return;
     }
-    if (!response.project_json) return;
-    const json = response.project_json;
     const timer = window.setTimeout(() => {
+      // SA-102: delta responses omit project_json; fetch it now
+      // (debounced, off the command path) before persisting.
+      const json = response.state_delta && !response.project_json
+        ? freshProjectJson() : response.project_json;
+      if (!json) return;
       try {
         window.localStorage.setItem(STORAGE_KEY,
           JSON.stringify(embedFlowGraph(JSON.parse(json))));
@@ -859,7 +884,7 @@ export default function App(): JSX.Element {
     }, 400);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [response]);
+  }, [response, freshProjectJson]);
 
   const liveState = response?.state;
   // SA-075: views render the preview snapshot while time-travelling.
@@ -1110,6 +1135,17 @@ export default function App(): JSX.Element {
     () => (state?.elements ?? []).filter((e) => e.kind.kind === 'wall'),
     [state],
   );
+  // SA-102: plan picking spatial index, rebuilt only when the model
+  // state identity changes (delta merge preserves unchanged arrays).
+  const planIndex = useMemo(
+    () => (state ? new PlanSpatialIndex(state.elements, state) : null),
+    [state],
+  );
+  const pickCandidates = useCallback((p: Point, radiusM: number): ElementState[] => {
+    if (!state) return [];
+    if (!planIndex) return state.elements;
+    return planIndex.candidates(p, radiusM).map((i) => state.elements[i]);
+  }, [state, planIndex]);
   const selected = state?.elements.find((e) => e.id === selectedId) ?? null;
   // SA-044: double-click (2D/3D/browser) opens inline rename.
   const startRename = useCallback((id: string, x: number, y: number) => {
@@ -2541,29 +2577,31 @@ export default function App(): JSX.Element {
   }, [pendingDiscipline, state, activeLevelId, baseLevelId, defaults, execute, t]);
 
   const saveNow = useCallback(() => {
-    if (!response?.project_json) return;
+    const json = freshProjectJson();
+    if (!json) return;
     try {
       window.localStorage.setItem(STORAGE_KEY,
-        JSON.stringify(embedFlowGraph(JSON.parse(response.project_json))));
+        JSON.stringify(embedFlowGraph(JSON.parse(json))));
       setSavedLocally(true);
       setHint(s.savedNow);
     } catch {
       setHint(t.hintSaveFailed);
     }
-  }, [response, s, t]);
+  }, [freshProjectJson, s, t]);
 
   // SA-057: native .sanad project file (header/version/checksum).
   const exportFile = useCallback(async () => {
-    if (!response?.project_json || !state) return;
+    const json = freshProjectJson();
+    if (!json || !state) return;
     const text = await encodeSanad('project',
-      embedFlowGraph(JSON.parse(response.project_json)));
+      embedFlowGraph(JSON.parse(json)));
     // SA-059: native save dialog inside the Tauri desktop shell.
     if (isDesktop()) {
       await desktopSaveSanad(`${state.name || 'sanad-project'}.sanad`, text);
       return;
     }
     downloadSanad('project', state.name || 'sanad-project', text);
-  }, [response, state]);
+  }, [freshProjectJson, state]);
 
   // SA-022: IFC4 Reference View export via the core contract op.
   const exportIfc = useCallback(() => {
@@ -4272,14 +4310,22 @@ export default function App(): JSX.Element {
   }, [visibility, showAllLevels, activeLevelId, state, controls]);
 
   function nearestWall(p: Point): { wall: ElementState; offset: number; d: number } | null {
-    let best: { wall: ElementState; offset: number; d: number } | null = null;
-    for (const w of walls) {
-      if (w.kind.kind !== 'wall') continue;
-      const proj = segmentProjection(p, w.kind.start, w.kind.end);
-      const offset = proj.t * dist(w.kind.start, w.kind.end);
-      if (!best || proj.d < best.d) best = { wall: w, offset, d: proj.d };
+    // SA-102: expanding-ring search over the spatial index; exact
+    // once the best distance is within the searched radius.
+    for (const radius of [2, 8, 32, 128, Infinity]) {
+      let best: { wall: ElementState; offset: number; d: number } | null = null;
+      const pool = radius === Infinity ? walls
+        : pickCandidates(p, radius).filter((e) => e.kind.kind === 'wall');
+      for (const w of pool) {
+        if (w.kind.kind !== 'wall') continue;
+        const proj = segmentProjection(p, w.kind.start, w.kind.end);
+        const offset = proj.t * dist(w.kind.start, w.kind.end);
+        if (!best || proj.d < best.d) best = { wall: w, offset, d: proj.d };
+      }
+      if (best && best.d <= radius) return best;
+      if (radius === Infinity) return best;
     }
-    return best;
+    return null;
   }
 
 
@@ -4352,7 +4398,11 @@ export default function App(): JSX.Element {
         { x: maxX, y: maxY }, { x: minX, y: maxY }];
       return corners.some((c, i) => crosses(c, corners[(i + 1) % 4]));
     };
-    return (state?.elements ?? []).filter(elementVisible)
+    const pool = state && planIndex
+      ? planIndex.candidatesInBounds({ minX, minY, maxX, maxY })
+        .map((i) => state.elements[i])
+      : (state?.elements ?? []);
+    return pool.filter(elementVisible)
       .filter((el) => el.kind.kind !== 'generic')
       .filter((el) => {
         const pts = elementPoints(el);
@@ -4372,7 +4422,7 @@ export default function App(): JSX.Element {
   function hitTest(p: Point, exclude?: Set<string>): ElementState | null {
     if (!state) return null;
     const tol = Math.max(0.15, 10 / view.scale);
-    const els = state.elements.filter(elementVisible)
+    const els = pickCandidates(p, tol).filter(elementVisible)
       .filter((el) => !exclude?.has(el.id));
     for (const el of els) {
       const k = el.kind;
@@ -4472,7 +4522,7 @@ export default function App(): JSX.Element {
       const d = dist(raw, point);
       if (d <= tol && (!best || d < best.d)) best = { ref, point, d };
     };
-    for (const el of (state?.elements ?? []).filter(elementVisible)) {
+    for (const el of pickCandidates(raw, tol).filter(elementVisible)) {
       const k = el.kind;
       if (k.kind === 'wall' || k.kind === 'beam' || k.kind === 'stair' || k.kind === 'ramp') {
         consider({ ref: 'element_start', element_id: el.id }, k.start);
@@ -4543,7 +4593,7 @@ export default function App(): JSX.Element {
       comp?: CompFace; label?: string; param?: string };
     const inside: Hit[] = [];
     const nearEdge: Hit[] = [];
-    for (const el of state.elements.filter(elementVisible)) {
+    for (const el of pickCandidates(raw, tol).filter(elementVisible)) {
       if (el.kind.kind === 'mesh') {
         const mk = el.kind;
         mk.faces.forEach((face, fi) => {

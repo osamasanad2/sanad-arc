@@ -145,6 +145,18 @@ struct Request {
     target_level: Option<Uuid>,
     #[serde(default)]
     y_up: Option<bool>,
+    /// SA-102 additive response negotiation: "delta" asks for a
+    /// state_delta against `base_revision` (the last revision this
+    /// client applied); anything else / a stale base gets the full
+    /// state, so older clients are unaffected.
+    #[serde(default)]
+    response_mode: Option<String>,
+    #[serde(default)]
+    base_revision: Option<u64>,
+    /// SA-102: in delta mode project_json is omitted unless asked
+    /// (autosave/export request it explicitly, off the command path).
+    #[serde(default)]
+    include_project_json: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -746,17 +758,109 @@ impl From<CommandDto> for Command {
                 mesh_type: mesh_type.map(TypeId::new),
                 name_prefix,
             },
-            CommandDto::ScaleElements { ids, pivot, factor, scale_z, new_type_ids } => Command::ScaleElements { ids: ids.into_iter().map(ElementId::new).collect(), pivot, factor, scale_z, new_type_ids: new_type_ids.into_iter().map(TypeId::new).collect() },
-            CommandDto::StretchElements { ids, min, max, delta } => Command::StretchElements { ids: ids.into_iter().map(ElementId::new).collect(), min, max, delta },
-            CommandDto::LengthenElement { id, near, delta } => Command::LengthenElement { id: ElementId::new(id), near, delta },
-            CommandDto::SplitElement { id, new_id, at } => Command::SplitElement { id: ElementId::new(id), new_id: ElementId::new(new_id), at },
-            CommandDto::JoinElements { first_id, second_id } => Command::JoinElements { first_id: ElementId::new(first_id), second_id: ElementId::new(second_id) },
-            CommandDto::CornerEdit { first_id, second_id, new_ids, fillet, size } => Command::CornerEdit { first_id: ElementId::new(first_id), second_id: ElementId::new(second_id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), fillet, size },
-            CommandDto::CornerProfile { id, vertex, fillet, size } => Command::CornerProfile { id: ElementId::new(id), vertex, fillet, size },
-            CommandDto::ExplodeElement { id, new_ids, mesh_type } => Command::ExplodeElement { id: ElementId::new(id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), mesh_type: mesh_type.map(TypeId::new) },
-            CommandDto::ArrayCopies { source_id, new_ids, mode } => Command::ArrayCopies { source_id: ElementId::new(source_id), new_ids: new_ids.into_iter().map(ElementId::new).collect(), mode },
-            CommandDto::OffsetProfile { source_id, new_id, distance } => Command::OffsetProfile { source_id: ElementId::new(source_id), new_id: ElementId::new(new_id), distance },
-            CommandDto::TrimExtendMode { id, boundary_start, boundary_end, mode } => Command::TrimExtendMode { id: ElementId::new(id), boundary_start, boundary_end, mode },
+            CommandDto::ScaleElements {
+                ids,
+                pivot,
+                factor,
+                scale_z,
+                new_type_ids,
+            } => Command::ScaleElements {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                pivot,
+                factor,
+                scale_z,
+                new_type_ids: new_type_ids.into_iter().map(TypeId::new).collect(),
+            },
+            CommandDto::StretchElements {
+                ids,
+                min,
+                max,
+                delta,
+            } => Command::StretchElements {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                min,
+                max,
+                delta,
+            },
+            CommandDto::LengthenElement { id, near, delta } => Command::LengthenElement {
+                id: ElementId::new(id),
+                near,
+                delta,
+            },
+            CommandDto::SplitElement { id, new_id, at } => Command::SplitElement {
+                id: ElementId::new(id),
+                new_id: ElementId::new(new_id),
+                at,
+            },
+            CommandDto::JoinElements {
+                first_id,
+                second_id,
+            } => Command::JoinElements {
+                first_id: ElementId::new(first_id),
+                second_id: ElementId::new(second_id),
+            },
+            CommandDto::CornerEdit {
+                first_id,
+                second_id,
+                new_ids,
+                fillet,
+                size,
+            } => Command::CornerEdit {
+                first_id: ElementId::new(first_id),
+                second_id: ElementId::new(second_id),
+                new_ids: new_ids.into_iter().map(ElementId::new).collect(),
+                fillet,
+                size,
+            },
+            CommandDto::CornerProfile {
+                id,
+                vertex,
+                fillet,
+                size,
+            } => Command::CornerProfile {
+                id: ElementId::new(id),
+                vertex,
+                fillet,
+                size,
+            },
+            CommandDto::ExplodeElement {
+                id,
+                new_ids,
+                mesh_type,
+            } => Command::ExplodeElement {
+                id: ElementId::new(id),
+                new_ids: new_ids.into_iter().map(ElementId::new).collect(),
+                mesh_type: mesh_type.map(TypeId::new),
+            },
+            CommandDto::ArrayCopies {
+                source_id,
+                new_ids,
+                mode,
+            } => Command::ArrayCopies {
+                source_id: ElementId::new(source_id),
+                new_ids: new_ids.into_iter().map(ElementId::new).collect(),
+                mode,
+            },
+            CommandDto::OffsetProfile {
+                source_id,
+                new_id,
+                distance,
+            } => Command::OffsetProfile {
+                source_id: ElementId::new(source_id),
+                new_id: ElementId::new(new_id),
+                distance,
+            },
+            CommandDto::TrimExtendMode {
+                id,
+                boundary_start,
+                boundary_end,
+                mode,
+            } => Command::TrimExtendMode {
+                id: ElementId::new(id),
+                boundary_start,
+                boundary_end,
+                mode,
+            },
         }
     }
 }
@@ -862,13 +966,23 @@ struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     revision: u64,
-    state: StateDto,
+    /// Full render state. SA-102: omitted only on a delta response
+    /// (then `state_delta` carries the change against base_revision).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<StateDto>,
+    /// SA-102 delta payload (see StateDeltaDto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_delta: Option<serde_json::Value>,
     /// Additive within contract v1 (SA-017): deterministic core takeoff.
-    takeoff: Vec<QuantityLine>,
+    /// SA-102: omitted on delta responses (totals still sent; the web
+    /// UI renders totals, lines remain available on full responses).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    takeoff: Option<Vec<QuantityLine>>,
     takeoff_totals: Vec<QuantityTotal>,
     /// Additive within contract v1 (SA-018): canonical serialized Project
     /// for local save / `.sanad.json` export; `None` before initialization.
     /// Round-trips through `load_state`, which re-validates in the core.
+    #[serde(skip_serializing_if = "Option::is_none")]
     project_json: Option<String>,
     /// Additive within contract v1 (SA-022): IFC4 STEP text, present
     /// only on a successful `export_ifc` op.
@@ -981,6 +1095,16 @@ pub struct SessionCore {
     last_sbc1101: Option<Vec<Sbc1101StairReport>>,
     /// SA-096: fingerprint of the last sevc_json actually sent.
     last_sevc_sent: std::cell::RefCell<Option<String>>,
+    /// SA-102: last full state JSON sent to this client + its
+    /// revision; the baseline a delta response diffs against.
+    last_sent_state: std::cell::RefCell<Option<(u64, serde_json::Value)>>,
+    /// SA-102: per-request response negotiation, set in handle().
+    response_wants_delta: std::cell::Cell<bool>,
+    response_base_revision: std::cell::Cell<Option<u64>>,
+    response_include_project_json: std::cell::Cell<bool>,
+    /// SA-102: takeoff cache keyed by revision (read-only queries at
+    /// an unchanged revision reuse lines+totals instead of recomputing).
+    takeoff_cache: std::cell::RefCell<Option<(u64, Vec<QuantityLine>, Vec<QuantityTotal>)>>,
 }
 
 impl Default for SessionCore {
@@ -1013,6 +1137,11 @@ impl SessionCore {
             last_aisc: None,
             last_sbc1101: None,
             last_sevc_sent: std::cell::RefCell::new(None),
+            last_sent_state: std::cell::RefCell::new(None),
+            response_wants_delta: std::cell::Cell::new(false),
+            response_base_revision: std::cell::Cell::new(None),
+            response_include_project_json: std::cell::Cell::new(true),
+            takeoff_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -1030,7 +1159,21 @@ impl SessionCore {
                 )),
             );
         }
+        self.response_wants_delta
+            .set(request.response_mode.as_deref() == Some("delta"));
+        self.response_base_revision.set(request.base_revision);
+        self.response_include_project_json.set(
+            request
+                .include_project_json
+                .unwrap_or(!self.response_wants_delta.get()),
+        );
         match request.op.as_str() {
+            // SA-102: explicit canonical project JSON (autosave /
+            // export), so delta command responses need not carry it.
+            "project_json" => {
+                self.response_include_project_json.set(true);
+                self.respond("ok", None)
+            }
             "execute" => match request.command {
                 Some(dto) => {
                     let before = self.history.project().clone();
@@ -1500,8 +1643,54 @@ impl SessionCore {
         let project = self.history.project();
         // SA-096: one takeoff computation per response (totals group
         // the same lines instead of recomputing the whole takeoff).
-        let takeoff = project_takeoff(project);
-        let totals = takeoff_totals_from(&takeoff);
+        // SA-102: cache by revision — read-only queries (clash, sheet,
+        // code reports, selection-time state polls) at an unchanged
+        // revision reuse it; every project mutation bumps revision.
+        // Delta-eligible only if the client's base is our last sent
+        // state; decided before building DTOs so catalogs (static,
+        // already on the client) can be skipped entirely.
+        let delta_eligible = self.response_wants_delta.get()
+            && self.last_sent_state.borrow().as_ref().map(|(rev, _)| *rev)
+                == self.response_base_revision.get()
+            && self.response_base_revision.get().is_some();
+        let (takeoff, totals) = {
+            let mut cache = self.takeoff_cache.borrow_mut();
+            match cache.as_ref() {
+                Some((rev, lines, totals)) if *rev == self.revision => {
+                    // Delta responses omit takeoff lines; don't clone.
+                    (
+                        if delta_eligible {
+                            Vec::new()
+                        } else {
+                            lines.clone()
+                        },
+                        totals.clone(),
+                    )
+                }
+                _ => {
+                    let lines = project_takeoff(project);
+                    let totals = takeoff_totals_from(&lines);
+                    *cache = Some((self.revision, lines.clone(), totals.clone()));
+                    (lines, totals)
+                }
+            }
+        };
+        // SA-102 delta negotiation: only when the client's base is
+        // exactly the last state we sent it; otherwise full state
+        // (self-healing after load/reset/missed response).
+        let full_state = state_dto_with_catalogs(project, !delta_eligible);
+        let full_state_json = serde_json::to_value(&full_state).unwrap_or(serde_json::Value::Null);
+        let mut state_out = Some(full_state);
+        let mut state_delta = None;
+        if delta_eligible {
+            let baseline = self.last_sent_state.borrow();
+            if let Some((_, base_json)) = baseline.as_ref() {
+                state_delta = Some(state_delta_json(base_json, &full_state_json));
+                state_out = None;
+            }
+        }
+        let is_delta = state_delta.is_some();
+        *self.last_sent_state.borrow_mut() = Some((self.revision, full_state_json));
         // SA-096: send the serialized SEVC repository only when it
         // changed since the last response.
         let sevc_fingerprint = {
@@ -1533,11 +1722,11 @@ impl SessionCore {
             status,
             message,
             revision: self.revision,
-            state: state_dto(project),
-            takeoff,
+            state: state_out,
+            state_delta,
+            takeoff: if is_delta { None } else { Some(takeoff) },
             takeoff_totals: totals,
-            project_json: project
-                .is_initialized()
+            project_json: (project.is_initialized() && self.response_include_project_json.get())
                 .then(|| serde_json::to_string(project).unwrap_or_default()),
             ifc,
             sevc: SevcDto {
@@ -1616,55 +1805,169 @@ impl SessionCore {
     }
 }
 
+/// SA-102: diff two serialized StateDto values into a delta the web
+/// client applies onto its previous state. Keyed collections send
+/// upserts + removed ids (+ order only when it changed); static
+/// catalogs are never re-sent (they ride the first full state);
+/// warnings replace wholesale only when changed. Pure JSON diff —
+/// no engineering values are computed here.
+fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    const KEYED: &[(&str, &str)] = &[
+        ("elements", "id"),
+        ("levels", "id"),
+        ("grids", "id"),
+        ("materials", "id"),
+        ("types", "id"),
+        ("dimensions", "id"),
+        ("room_tags", "id"),
+        ("wall_footprints", "element_id"),
+        ("rooms", "element_id"),
+        ("stairs", "element_id"),
+        ("roofs", "element_id"),
+        ("ramps", "element_id"),
+        ("ceilings", "element_id"),
+        ("components", "element_id"),
+        ("meshes", "element_id"),
+        ("disciplines", "element_id"),
+    ];
+    let mut delta = Map::new();
+    for field in ["initialized", "id", "name"] {
+        if base.get(field) != next.get(field) {
+            delta.insert(
+                field.into(),
+                next.get(field).cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    for (field, key) in KEYED {
+        let empty: Vec<Value> = Vec::new();
+        let before = base.get(field).and_then(Value::as_array).unwrap_or(&empty);
+        let after = next.get(field).and_then(Value::as_array).unwrap_or(&empty);
+        if before == after {
+            continue;
+        }
+        let id_of = |v: &Value| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let before_by_id: std::collections::HashMap<String, &Value> =
+            before.iter().map(|v| (id_of(v), v)).collect();
+        let after_ids: std::collections::HashSet<String> = after.iter().map(|v| id_of(v)).collect();
+        let upserts: Vec<Value> = after
+            .iter()
+            .filter(|v| {
+                before_by_id
+                    .get(&id_of(v))
+                    .map(|b| *b != *v)
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        let removed: Vec<Value> = before
+            .iter()
+            .map(|v| id_of(v))
+            .filter(|id| !after_ids.contains(id))
+            .map(Value::String)
+            .collect();
+        // Order the client would get by applying removals+upserts
+        // (replace in place, append new); send explicit order only
+        // when that differs from the true order (undo/load reorder).
+        let mut applied: Vec<String> = before
+            .iter()
+            .map(|v| id_of(v))
+            .filter(|id| after_ids.contains(id))
+            .collect();
+        for v in &upserts {
+            let id = id_of(v);
+            if !applied.contains(&id) {
+                applied.push(id);
+            }
+        }
+        let true_order: Vec<String> = after.iter().map(|v| id_of(v)).collect();
+        let mut entry = Map::new();
+        if !upserts.is_empty() {
+            entry.insert("upserts".into(), Value::Array(upserts));
+        }
+        if !removed.is_empty() {
+            entry.insert("removed".into(), Value::Array(removed));
+        }
+        if applied != true_order {
+            entry.insert(
+                "order".into(),
+                Value::Array(true_order.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !entry.is_empty() {
+            delta.insert(field.to_string(), Value::Object(entry));
+        }
+    }
+    if base.get("warnings") != next.get("warnings") {
+        delta.insert(
+            "warnings".into(),
+            json!({ "replace": next.get("warnings").cloned().unwrap_or(Value::Null) }),
+        );
+    }
+    Value::Object(delta)
+}
 
 /// Build the render DTO for any project value (live model or an
 /// SA-075 preview snapshot) — one code path, no UI reconstruction.
 fn state_dto(project: &Project) -> StateDto {
+    state_dto_with_catalogs(project, true)
+}
+
+fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
     StateDto {
-            initialized: project.is_initialized(),
-            id: project.is_initialized().then(|| project.id().to_string()),
-            name: project.name().to_string(),
-            elements: project
-                .elements()
-                .iter()
-                .map(|e| ElementDto {
-                    id: e.id().value().to_string(),
-                    name: e.name().to_string(),
-                    kind: e.kind().clone(),
-                    parameters: e.parameters().clone(),
-                })
-                .collect(),
-            levels: project.levels().to_vec(),
-            grids: project.grids().to_vec(),
-            materials: project.materials().to_vec(),
-            types: project.types().to_vec(),
-            dimensions: project
-                .dimensions()
-                .iter()
-                .map(|d: &AlignedDimension| DimensionDto {
-                    id: d.id.value().to_string(),
-                    a: d.a,
-                    b: d.b,
-                    offset: d.offset.value(),
-                    level: d.level.map(|l| l.value().to_string()),
-                    value: project.dimension_value(d.id),
-                    a_point: project.resolve_ref_point(&d.a),
-                    b_point: project.resolve_ref_point(&d.b),
-                })
-                .collect(),
-            wall_footprints: wall_footprints(project),
-            rooms: project.rooms_computed(),
-            stairs: project.stairs_computed(),
-            roofs: project.roofs_computed(),
-            ramps: project.ramps_computed(),
-            ceilings: project.ceilings_computed(),
-            component_catalog: component_catalog(),
-            components: project.components_computed(),
-            meshes: project.meshes_computed(),
-            discipline_catalog: discipline_catalog(),
-            disciplines: project.disciplines_computed(),
-            warnings: project.engineering_warnings(),
-            room_tags: project.room_tags().to_vec(),
+        initialized: project.is_initialized(),
+        id: project.is_initialized().then(|| project.id().to_string()),
+        name: project.name().to_string(),
+        elements: project
+            .elements()
+            .iter()
+            .map(|e| ElementDto {
+                id: e.id().value().to_string(),
+                name: e.name().to_string(),
+                kind: e.kind().clone(),
+                parameters: e.parameters().clone(),
+            })
+            .collect(),
+        levels: project.levels().to_vec(),
+        grids: project.grids().to_vec(),
+        materials: project.materials().to_vec(),
+        types: project.types().to_vec(),
+        dimensions: project
+            .dimensions()
+            .iter()
+            .map(|d: &AlignedDimension| DimensionDto {
+                id: d.id.value().to_string(),
+                a: d.a,
+                b: d.b,
+                offset: d.offset.value(),
+                level: d.level.map(|l| l.value().to_string()),
+                value: project.dimension_value(d.id),
+                a_point: project.resolve_ref_point(&d.a),
+                b_point: project.resolve_ref_point(&d.b),
+            })
+            .collect(),
+        wall_footprints: wall_footprints(project),
+        rooms: project.rooms_computed(),
+        stairs: project.stairs_computed(),
+        roofs: project.roofs_computed(),
+        ramps: project.ramps_computed(),
+        ceilings: project.ceilings_computed(),
+        component_catalog: if catalogs {
+            component_catalog()
+        } else {
+            Vec::new()
+        },
+        components: project.components_computed(),
+        meshes: project.meshes_computed(),
+        discipline_catalog: if catalogs {
+            discipline_catalog()
+        } else {
+            Vec::new()
+        },
+        disciplines: project.disciplines_computed(),
+        warnings: project.engineering_warnings(),
+        room_tags: project.room_tags().to_vec(),
     }
 }
 
@@ -2245,24 +2548,50 @@ mod tests {
                 r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
             )))
         };
-        exec(&mut s, format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#));
-        exec(&mut s, format!(r#"{{"type":"AddElement","id":"22222222-2222-4222-8222-222222222222","project_id":"{pid}","name":"Wall A"}}"#));
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Tower"}}"#),
+        );
+        exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddElement","id":"22222222-2222-4222-8222-222222222222","project_id":"{pid}","name":"Wall A"}}"#
+            ),
+        );
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"sanad","message":"v1","timestamp_ms":1000}"#));
         let v1 = r["sevc"]["head"].as_str().unwrap().to_string();
-        exec(&mut s, format!(r#"{{"type":"AddElement","id":"33333333-3333-4333-8333-333333333333","project_id":"{pid}","name":"Column C1"}}"#));
+        exec(
+            &mut s,
+            format!(
+                r#"{{"type":"AddElement","id":"33333333-3333-4333-8333-333333333333","project_id":"{pid}","name":"Column C1"}}"#
+            ),
+        );
         // One pending (uncommitted) command before previewing.
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_commit","author":"omar","message":"v2","timestamp_ms":2000}"#));
         let v2 = r["sevc"]["head"].as_str().unwrap().to_string();
-        exec(&mut s, format!(r#"{{"type":"RenameElement","id":"22222222-2222-4222-8222-222222222222","name":"Wall A2"}}"#));
-        let revision_before = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#))["revision"].clone();
+        exec(
+            &mut s,
+            format!(
+                r#"{{"type":"RenameElement","id":"22222222-2222-4222-8222-222222222222","name":"Wall A2"}}"#
+            ),
+        );
+        let revision_before =
+            parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#))["revision"].clone();
         // Preview v1: snapshot has 1 element, live state keeps 2,
         // head/pending/revision untouched.
         let r = parse(&s.handle(&format!(
-            r#"{{"contract_version":1,"op":"sevc_preview","target":"{v1}"}}"#)));
+            r#"{{"contract_version":1,"op":"sevc_preview","target":"{v1}"}}"#
+        )));
         assert_eq!(r["status"], "ok", "{r}");
         assert_eq!(r["sevc_preview"]["rev"], v1);
         assert_eq!(r["sevc_preview"]["is_head"], false);
-        assert_eq!(r["sevc_preview"]["state"]["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            r["sevc_preview"]["state"]["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
         assert_eq!(r["sevc"]["head"], v2);
         assert_eq!(r["sevc"]["pending_commands"], 1);
@@ -2273,7 +2602,8 @@ mod tests {
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
         assert!(r.get("sevc_preview").is_none());
         // Invalid preview rev errors, live state intact.
-        let r = parse(&s.handle(r#"{"contract_version":1,"op":"sevc_preview","target":"deadbeef"}"#));
+        let r =
+            parse(&s.handle(r#"{"contract_version":1,"op":"sevc_preview","target":"deadbeef"}"#));
         assert_eq!(r["status"], "invalid");
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 2);
         // Compare v1 vs head with planning prices supplied.
@@ -2571,10 +2901,163 @@ mod tests {
             r#"{"contract_version":1,"op":"sbc1101_report","sbc_stories":4,"sbc_basements":0}"#,
         ));
         assert_eq!(r["status"], "invalid", "{r}");
-        assert!(r["message"].as_str().unwrap().starts_with("sbc1101.out_of_scope"));
+        assert!(r["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("sbc1101.out_of_scope"));
 
         // One-shot payloads do not leak
         let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
         assert!(r.get("aisc").is_none() && r.get("sbc1101").is_none());
+    }
+
+    #[test]
+    fn sa102_delta_response_and_project_json_op() {
+        let mut s = SessionCore::new();
+        let pid = "11111111-1111-4111-8111-111111111111";
+        let l0 = "22222222-2222-4222-8222-222222222222";
+        let l1 = "33333333-3333-4333-8333-333333333333";
+        let wt = "44444444-4444-4444-8444-444444444444";
+        let wall = "66666666-6666-4666-8666-666666666666";
+        for command in [
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Delta"}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l0}","name":"L0","elevation":0}}"#),
+            format!(r#"{{"type":"CreateLevel","id":"{l1}","name":"L1","elevation":3}}"#),
+            format!(
+                r#"{{"type":"CreateType","id":"{wt}","name":"Wall 200","kind":{{"family":"wall","thickness":0.2,"material_id":null}}}}"#
+            ),
+            format!(
+                r#"{{"type":"AddBimElement","id":"{wall}","name":"W","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":0,"y":0}},"end":{{"x":5,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#
+            ),
+        ] {
+            let r = parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )));
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+        let prime = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        let base = prime["revision"].as_u64().unwrap();
+        assert!(prime.get("state").is_some() && prime.get("project_json").is_some());
+        // Delta update: no full state / takeoff lines / project_json,
+        // exactly the changed wall upserted, totals still present.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"execute","response_mode":"delta","base_revision":{base},"command":{{"type":"UpdateElement","id":"{wall}","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":0,"y":0}},"end":{{"x":6,"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}}}"#
+        )));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert!(r.get("state").is_none(), "{r}");
+        assert!(r.get("takeoff").is_none() && r.get("project_json").is_none());
+        assert!(!r["takeoff_totals"].as_array().unwrap().is_empty());
+        let upserts = r["state_delta"]["elements"]["upserts"].as_array().unwrap();
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["id"], wall);
+        assert_eq!(upserts[0]["kind"]["end"]["x"], 6.0);
+        // Static catalogs never re-sent in a delta.
+        assert!(r["state_delta"].get("component_catalog").is_none());
+        // Stale base self-heals to a full state response.
+        let r = parse(&s.handle(&format!(
+            r#"{{"contract_version":1,"op":"state","response_mode":"delta","base_revision":{base}}}"#
+        )));
+        assert!(
+            r.get("state").is_some() && r.get("state_delta").is_none(),
+            "{r}"
+        );
+        // Explicit project_json op returns the canonical snapshot.
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"project_json","response_mode":"delta","base_revision":999}"#,
+        ));
+        assert!(r["project_json"].as_str().unwrap().contains("Delta"), "{r}");
+    }
+
+    /// SA-102 benchmark (ignored): 400-wall command latency + response
+    /// bytes, full vs delta. Run:
+    /// cargo test --release -p sanad-wasm sa102_400_wall -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sa102_400_wall_response_bench() {
+        let mut s = SessionCore::new();
+        let pid = Uuid::from_u128(1);
+        let l0 = Uuid::from_u128(10);
+        let l1 = Uuid::from_u128(11);
+        let wt = Uuid::from_u128(20);
+        let exec = |s: &mut SessionCore, command: String| {
+            let r = parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute","command":{command}}}"#
+            )));
+            assert_eq!(r["status"], "ok", "{r}");
+            r
+        };
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateProject","id":"{pid}","name":"Bench"}}"#),
+        );
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateLevel","id":"{l0}","name":"L0","elevation":0}}"#),
+        );
+        exec(
+            &mut s,
+            format!(r#"{{"type":"CreateLevel","id":"{l1}","name":"L1","elevation":3.2}}"#),
+        );
+        exec(
+            &mut s,
+            format!(
+                r#"{{"type":"CreateType","id":"{wt}","name":"Wall 200","kind":{{"family":"wall","thickness":0.2,"material_id":null}}}}"#
+            ),
+        );
+        // Connected 20x10 room grid = 400 walls (audit fixture shape).
+        let mut commands: Vec<String> = Vec::new();
+        let mut n = 100u128;
+        for row in 0..10 {
+            for col in 0..20 {
+                let (x, y) = (col as f64 * 4.0, row as f64 * 4.0);
+                commands.push(format!(
+                    r#"{{"type":"AddBimElement","id":"{}","name":"W{n}","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":{x},"y":{y}}},"end":{{"x":{},"y":{y}}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#,
+                    Uuid::from_u128(n), x + 4.0
+                ));
+                n += 1;
+                commands.push(format!(
+                    r#"{{"type":"AddBimElement","id":"{}","name":"W{n}","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":{x},"y":{y}}},"end":{{"x":{x},"y":{}}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}"#,
+                    Uuid::from_u128(n), y + 4.0
+                ));
+                n += 1;
+            }
+        }
+        assert_eq!(commands.len(), 400);
+        for chunk in commands.chunks(50) {
+            let r = parse(&s.handle(&format!(
+                r#"{{"contract_version":1,"op":"execute_batch","commands":[{}]}}"#,
+                chunk.join(",")
+            )));
+            assert_eq!(r["status"], "ok", "{r}");
+        }
+        let wall0 = Uuid::from_u128(100);
+        for mode in ["full", "delta"] {
+            // Prime the delta baseline with a full state response.
+            let prime = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+            let mut revision = prime["revision"].as_u64().unwrap();
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            let mut bytes = 0usize;
+            for i in 0..reps {
+                let end_x = if i % 2 == 0 { 4.05 } else { 4.0 };
+                let extra = if mode == "delta" {
+                    format!(r#","response_mode":"delta","base_revision":{revision}"#)
+                } else {
+                    String::new()
+                };
+                let raw = s.handle(&format!(
+                    r#"{{"contract_version":1,"op":"execute"{extra},"command":{{"type":"UpdateElement","id":"{wall0}","kind":{{"kind":"wall","type_id":"{wt}","start":{{"x":0,"y":0}},"end":{{"x":{end_x},"y":0}},"base_level":"{l0}","top_level":"{l1}","unconnected_height":null}}}}}}"#
+                ));
+                bytes += raw.len();
+                let r = parse(&raw);
+                assert_eq!(r["status"], "ok", "{r}");
+                revision = r["revision"].as_u64().unwrap();
+            }
+            println!(
+                "SA-102 {mode}: 400 walls, {reps} UpdateElement commands, {:.2} ms/cmd, {} bytes/cmd",
+                t0.elapsed().as_secs_f64() * 1000.0 / reps as f64,
+                bytes / reps
+            );
+        }
     }
 }
