@@ -23,7 +23,14 @@
 //! - Materials: `IfcMaterial` (+ user-supplied density as
 //!   `IfcMaterialProperties`); wall/slab types get an
 //!   `IfcMaterialLayerSetUsage`, column/beam types a direct
-//!   `IfcRelAssociatesMaterial`.
+//!   `IfcRelAssociatesMaterial`. SA-103 compound wall/floor/roof/
+//!   ceiling types emit one `IfcMaterialLayer` per assembly layer
+//!   (material, thickness, function as the layer Category) in an
+//!   `IfcMaterialLayerSet` + usage (walls `.AXIS2.`, horizontal
+//!   assemblies `.AXIS3.`), associated with the type. Curtain wall
+//!   types/elements export as `IfcCurtainWallType`/`IfcCurtainWall`
+//!   with grid spacings in a `SanadCurtainWall` property set —
+//!   panels/mullions are not separate elements (stated in the pset).
 //! - `Qto_*BaseQuantities` element quantities computed from the same
 //!   geometry as `sanad_core::quantities` (gross at intersections,
 //!   openings deducted from host wall net area/volume), and instance /
@@ -679,13 +686,60 @@ impl Writer {
         // Types (+ material association, type parameter psets).
         let mut type_entities: BTreeMap<String, usize> = BTreeMap::new();
         for element_type in project.types() {
-            let pset = self.property_set(
+            let mut pset_ids = Vec::new();
+            if let Some(pset) = self.property_set(
                 element_type.id.value(),
                 "pset:type-parameters",
                 "SanadParameters",
                 &element_type.parameters,
-            );
-            let psets = pset.map_or("$".into(), |id| refs(&[id]));
+            ) {
+                pset_ids.push(pset);
+            }
+            // SA-103 curtain grid spacings (descriptive; the panel /
+            // mullion subdivision is not exported as elements).
+            if let Some(grid) = element_type.kind.curtain() {
+                let mut curtain_params = Parameters::new();
+                curtain_params.insert(
+                    "MullionSpacing".into(),
+                    ParameterValue::Length(grid.mullion_spacing),
+                );
+                curtain_params.insert(
+                    "TransomSpacing".into(),
+                    ParameterValue::Length(grid.transom_spacing),
+                );
+                if let Some(panel_id) = grid.panel_material_id {
+                    if let Some(panel) = project
+                        .materials()
+                        .iter()
+                        .find(|m| m.id == panel_id)
+                    {
+                        curtain_params.insert(
+                            "PanelMaterial".into(),
+                            ParameterValue::Text(panel.name.clone()),
+                        );
+                    }
+                }
+                curtain_params.insert(
+                    "RepresentationNote".into(),
+                    ParameterValue::Text(
+                        "Grid spacings only: panels and mullions are not separate elements."
+                            .into(),
+                    ),
+                );
+                if let Some(pset) = self.property_set(
+                    element_type.id.value(),
+                    "pset:curtain-wall",
+                    "SanadCurtainWall",
+                    &curtain_params,
+                ) {
+                    pset_ids.push(pset);
+                }
+            }
+            let psets = if pset_ids.is_empty() {
+                "$".into()
+            } else {
+                refs(&pset_ids)
+            };
             let head = format!(
                 "{},#{},{},$,{},{}",
                 self.gid(element_type.id.value()),
@@ -695,7 +749,13 @@ impl Writer {
                 psets
             );
             let entity = match &element_type.kind {
-                TypeKind::Wall { .. } => self.add("IFCWALLTYPE", format!("{head},$,$,.STANDARD.")),
+                TypeKind::Wall { curtain, .. } => {
+                    if curtain.is_some() {
+                        self.add("IFCCURTAINWALLTYPE", format!("{head},$,$,.NOTDEFINED."))
+                    } else {
+                        self.add("IFCWALLTYPE", format!("{head},$,$,.STANDARD."))
+                    }
+                }
                 TypeKind::Floor { .. } => self.add("IFCSLABTYPE", format!("{head},$,$,.FLOOR.")),
                 TypeKind::Column { .. } => {
                     self.add("IFCCOLUMNTYPE", format!("{head},$,$,.COLUMN."))
@@ -755,9 +815,66 @@ impl Writer {
             };
             type_entities.insert(element_type.id.value().to_string(), entity);
 
-            if let Some(material_id) = element_type.kind.material_id() {
-                if let Some(&material) = material_entities.get(&material_id.value().to_string()) {
-                    let relating = match &element_type.kind {
+            // SA-103 material association. Compound assemblies emit
+            // the full layer set; legacy single-material wall/floor/
+            // roof/ceiling types keep the one-layer usage; other
+            // types (and a curtain panel material with no type
+            // material) associate the material directly. Layers are
+            // ordered exterior/top first: walls stack along +AXIS2
+            // from -total/2 (centred on the wall axis), horizontal
+            // assemblies stack down -AXIS3 from the top face.
+            let layers = element_type.kind.layers();
+            let usage_axis = |total: f64| match &element_type.kind {
+                TypeKind::Wall { .. } => (".AXIS2.", ".POSITIVE.", -total / 2.0),
+                _ => (".AXIS3.", ".NEGATIVE.", 0.0),
+            };
+            let relating = if !layers.is_empty() {
+                let total: f64 = layers.iter().map(|l| l.thickness.value()).sum();
+                let mut layer_entities = Vec::new();
+                for layer in layers {
+                    let material_ref = layer
+                        .material_id
+                        .and_then(|id| material_entities.get(&id.value().to_string()))
+                        .map_or("$".to_string(), |entity| format!("#{entity}"));
+                    let layer_name = layer
+                        .material_id
+                        .and_then(|id| project.materials().iter().find(|m| m.id == id))
+                        .map_or_else(
+                            || layer.function.key().to_string(),
+                            |material| material.name.clone(),
+                        );
+                    layer_entities.push(self.add(
+                        "IFCMATERIALLAYER",
+                        format!(
+                            "{material_ref},{},.F.,{},$,{},$",
+                            step_real(layer.thickness.value()),
+                            step_string(&layer_name),
+                            step_string(layer.function.ifc_category())
+                        ),
+                    ));
+                }
+                let set = self.add(
+                    "IFCMATERIALLAYERSET",
+                    format!(
+                        "{},{},$",
+                        refs(&layer_entities),
+                        step_string(&element_type.name)
+                    ),
+                );
+                let (axis, sense, offset) = usage_axis(total);
+                Some(self.add(
+                    "IFCMATERIALLAYERSETUSAGE",
+                    format!("#{set},{axis},{sense},{},$", step_real(offset)),
+                ))
+            } else if let Some(material_id) = element_type.kind.material_id().or_else(|| {
+                element_type
+                    .kind
+                    .curtain()
+                    .and_then(|grid| grid.panel_material_id)
+            }) {
+                material_entities
+                    .get(&material_id.value().to_string())
+                    .map(|&material| match &element_type.kind {
                         TypeKind::Wall { thickness, .. }
                         | TypeKind::Floor { thickness, .. }
                         | TypeKind::Roof { thickness, .. }
@@ -772,29 +889,34 @@ impl Writer {
                             );
                             let set = self.add(
                                 "IFCMATERIALLAYERSET",
-                                format!("{},{},$", refs(&[layer]), step_string(&element_type.name)),
+                                format!(
+                                    "{},{},$",
+                                    refs(&[layer]),
+                                    step_string(&element_type.name)
+                                ),
                             );
+                            let (axis, sense, offset) = usage_axis(thickness.value());
                             self.add(
                                 "IFCMATERIALLAYERSETUSAGE",
-                                format!(
-                                    "#{set},.AXIS2.,.POSITIVE.,{},$",
-                                    step_real(-thickness.value() / 2.0)
-                                ),
+                                format!("#{set},{axis},{sense},{},$", step_real(offset)),
                             )
                         }
                         _ => material,
-                    };
-                    self.add(
-                        "IFCRELASSOCIATESMATERIAL",
-                        format!(
-                            "{},#{},$,$,{},#{}",
-                            self.gid(derived(element_type.id.value(), "rel:material")),
-                            self.owner,
-                            refs(&[entity]),
-                            relating
-                        ),
-                    );
-                }
+                    })
+            } else {
+                None
+            };
+            if let Some(relating) = relating {
+                self.add(
+                    "IFCRELASSOCIATESMATERIAL",
+                    format!(
+                        "{},#{},$,$,{},#{}",
+                        self.gid(derived(element_type.id.value(), "rel:material")),
+                        self.owner,
+                        refs(&[entity]),
+                        relating
+                    ),
+                );
             }
         }
 
@@ -950,10 +1072,25 @@ impl Writer {
                 let profile = self.rect_profile(length, thickness, (length / 2.0, 0.0));
                 let pos = self.identity_solid_position((0.0, 0.0, 0.0));
                 let shape = self.body_shape(profile, pos, height);
-                let entity = self.add(
-                    "IFCWALL",
-                    format!("{head},#{placement},#{shape},$,.STANDARD."),
-                );
+                // SA-103: curtain types export the element as
+                // IfcCurtainWall (same prismatic body; panels and
+                // mullions are not separate elements, see the type's
+                // SanadCurtainWall pset).
+                let is_curtain = project
+                    .type_by_id(*type_id)
+                    .map(|t| t.kind.curtain().is_some())
+                    .unwrap_or(false);
+                let entity = if is_curtain {
+                    self.add(
+                        "IFCCURTAINWALL",
+                        format!("{head},#{placement},#{shape},$,.NOTDEFINED."),
+                    )
+                } else {
+                    self.add(
+                        "IFCWALL",
+                        format!("{head},#{placement},#{shape},$,.STANDARD."),
+                    )
+                };
                 walls.insert(
                     id.to_string(),
                     WallInfo {
@@ -2117,6 +2254,8 @@ mod tests {
                 TypeKind::Wall {
                     thickness: len(0.2),
                     material_id: Some(MaterialId::new(uuid(20))),
+                    layers: Vec::new(),
+                    curtain: None,
                 },
             ),
             (
@@ -2125,6 +2264,7 @@ mod tests {
                 TypeKind::Floor {
                     thickness: len(0.15),
                     material_id: Some(MaterialId::new(uuid(20))),
+                    layers: Vec::new(),
                 },
             ),
             (
@@ -2557,6 +2697,7 @@ mod tests {
                 TypeKind::Roof {
                     thickness: len(0.2),
                     material_id: None,
+                    layers: Vec::new(),
                 },
             ),
             (
@@ -2574,6 +2715,7 @@ mod tests {
                 TypeKind::Ceiling {
                     thickness: len(0.05),
                     material_id: None,
+                    layers: Vec::new(),
                 },
             ),
         ] {

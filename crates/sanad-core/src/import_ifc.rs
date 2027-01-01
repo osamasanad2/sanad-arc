@@ -2,9 +2,18 @@
 //! same boundary as the SA-022 exporter in `sanad-ifc`).
 //!
 //! Mapped to editable BIM: IfcBuildingStorey -> Level, IfcWall ->
-//! Wall, IfcSlab -> Floor, IfcColumn -> Column, IfcBeam -> Beam,
+//! Wall, IfcSlab -> Floor (`.ROOF.` slabs and IfcRoof -> Roof,
+//! ceiling IfcCovering -> Ceiling), IfcCurtainWall -> Wall with a
+//! curtain grid, IfcColumn -> Column, IfcBeam -> Beam,
 //! IfcDoor/IfcWindow -> hosted openings (via IfcRelFillsElement /
-//! IfcRelVoidsElement), IfcSpace -> Room. Every other
+//! IfcRelVoidsElement), IfcSpace -> Room. SA-103:
+//! `IfcMaterialLayerSet`(+Usage) associated with a wall/slab/roof/
+//! ceiling type or element becomes compound assembly layers
+//! (materials found/created by name, function from the layer
+//! Category, type thickness = layer sum); a lone uncategorised
+//! layer stays the legacy single-material type. Curtain grid
+//! spacings come from property sets when present, else an assumed
+//! 1.5 m / 1.5 m grid labelled in the element parameters. Every other
 //! geometry-bearing product (proxy, furnishing, stair, roof, MEP
 //! segments, ...) imports as an editable Mesh with its IFC type in
 //! parameters. Products without readable geometry and unsupported
@@ -21,8 +30,9 @@
 use std::collections::BTreeMap;
 
 use crate::bim::{
-    BoundaryLocation, ElementKind, ElementType, Level, LevelId, MaterialId, OpeningPoint,
-    OpeningShape, ParameterValue, Parameters, TypeId, TypeKind,
+    AssemblyLayer, BoundaryLocation, CurtainGrid, ElementKind, ElementType, LayerFunction, Level,
+    LevelId, MaterialId, OpeningPoint, OpeningShape, ParameterValue, Parameters, RoofShape,
+    TypeId, TypeKind,
 };
 use crate::import::{
     ang, import_id, len, pt, source_params, ImportOptions, ImportPlan, ImportedElement,
@@ -398,6 +408,9 @@ struct IfcImporter {
     containment: BTreeMap<usize, usize>,
     type_of: BTreeMap<usize, usize>,
     material_of: BTreeMap<usize, (Option<MaterialId>, f64)>,
+    /// SA-103: type/element entity -> compound assembly layers from
+    /// an associated IfcMaterialLayerSet(+Usage).
+    layers_of: BTreeMap<usize, Vec<AssemblyLayer>>,
     quantities: BTreeMap<usize, BTreeMap<String, f64>>,
     /// SA-096: element/type entity -> (pset name, property, value).
     property_sets: BTreeMap<usize, Vec<(String, String, ParameterValue)>>,
@@ -430,6 +443,7 @@ pub fn parse_ifc(
         containment: BTreeMap::new(),
         type_of: BTreeMap::new(),
         material_of: BTreeMap::new(),
+        layers_of: BTreeMap::new(),
         quantities: BTreeMap::new(),
         property_sets: BTreeMap::new(),
         type_cache: BTreeMap::new(),
@@ -520,6 +534,7 @@ impl IfcImporter {
         for id in &ids {
             if self.entities[id].kind == "IFCWALL"
                 || self.entities[id].kind == "IFCWALLSTANDARDCASE"
+                || self.entities[id].kind == "IFCCURTAINWALL"
             {
                 if let Some(geom) = self.import_wall(*id) {
                     wall_geometry.insert(*id, geom);
@@ -529,8 +544,13 @@ impl IfcImporter {
         for id in &ids {
             let kind = self.entities[id].kind.clone();
             match kind.as_str() {
-                "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCDOOR" | "IFCWINDOW" => {}
+                "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCCURTAINWALL" | "IFCDOOR"
+                | "IFCWINDOW" => {}
                 "IFCSLAB" => self.import_slab(*id),
+                "IFCROOF" => self.import_horizontal(*id, Horizontal::Roof),
+                "IFCCOVERING" if self.is_ceiling_covering(*id) => {
+                    self.import_horizontal(*id, Horizontal::Ceiling)
+                }
                 "IFCCOLUMN" => self.import_column(*id),
                 "IFCBEAM" => self.import_beam(*id),
                 "IFCSPACE" => self.import_space(*id),
@@ -552,7 +572,7 @@ impl IfcImporter {
             }
         }
         self.builder.report.guidance.push(
-            "IFC import: walls/slabs/columns/beams/doors/windows/openings/spaces are editable BIM; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
+            "IFC import: walls (incl. curtain walls)/slabs/roofs/ceilings/columns/beams/doors/windows/openings/spaces are editable BIM, with compound material layer sets preserved as assembly layers; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
                 .into(),
         );
     }
@@ -695,8 +715,12 @@ impl IfcImporter {
                         entity.args.get(5).and_then(|v| v.as_ref()),
                     ) {
                         let resolved = self.resolve_material(material_ref);
+                        let layers = self.resolve_layers(material_ref);
                         for element in related.refs() {
                             self.material_of.insert(element, resolved);
+                            if !layers.is_empty() {
+                                self.layers_of.insert(element, layers.clone());
+                            }
                         }
                     }
                 }
@@ -771,6 +795,68 @@ impl IfcImporter {
             }
             _ => (None, 0.0),
         }
+    }
+
+    /// SA-103 compound layers for a material select: an
+    /// IfcMaterialLayerSet (directly or via IfcMaterialLayerSetUsage)
+    /// becomes assembly layers in file order (exterior/top first as
+    /// authored; usage direction/offset do not reorder). A single
+    /// layer with no Category is the legacy single-material form and
+    /// yields no compound layers. Materials are found/created by
+    /// name via the plan builder.
+    fn resolve_layers(&mut self, reference: usize) -> Vec<AssemblyLayer> {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return Vec::new();
+        };
+        let set = match entity.kind.as_str() {
+            "IFCMATERIALLAYERSETUSAGE" => match entity.args.first().and_then(|v| v.as_ref()) {
+                Some(set) => match self.entities.get(&set).cloned() {
+                    Some(set_entity) if set_entity.kind == "IFCMATERIALLAYERSET" => set_entity,
+                    _ => return Vec::new(),
+                },
+                None => return Vec::new(),
+            },
+            "IFCMATERIALLAYERSET" => entity,
+            _ => return Vec::new(),
+        };
+        let mut layers = Vec::new();
+        let mut any_category = false;
+        if let Some(list) = set.args.first() {
+            for layer_ref in list.refs() {
+                let Some(layer) = self.entities.get(&layer_ref).cloned() else {
+                    continue;
+                };
+                if layer.kind != "IFCMATERIALLAYER" {
+                    continue;
+                }
+                let thickness =
+                    layer.args.get(1).and_then(|v| v.as_num()).unwrap_or(0.0) * self.scale;
+                if !(thickness > 0.0) || !thickness.is_finite() {
+                    continue;
+                }
+                // IfcMaterialLayer: Material, LayerThickness,
+                // IsVentilated, Name, Description, Category, Priority.
+                let category = layer.args.get(5).and_then(|v| v.as_str());
+                if category.is_some_and(|c| !c.trim().is_empty()) {
+                    any_category = true;
+                }
+                let name = layer.args.get(3).and_then(|v| v.as_str());
+                let material_id = layer
+                    .args
+                    .first()
+                    .and_then(|v| v.as_ref())
+                    .and_then(|r| self.resolve_material(r).0);
+                layers.push(AssemblyLayer {
+                    material_id,
+                    thickness: len(thickness),
+                    function: layer_function(category, name),
+                });
+            }
+        }
+        if layers.len() < 2 && !any_category {
+            return Vec::new();
+        }
+        layers
     }
 
     fn collect_quantities(&mut self) {
@@ -996,6 +1082,122 @@ impl IfcImporter {
             }
         }
         (None, 0.0)
+    }
+
+    /// SA-103 compound layers for an element: its own material
+    /// association wins, else its type's.
+    fn layers_for(&self, entity_id: usize) -> Vec<AssemblyLayer> {
+        if let Some(found) = self.layers_of.get(&entity_id) {
+            return found.clone();
+        }
+        if let Some(type_id) = self.type_of.get(&entity_id) {
+            if let Some(found) = self.layers_of.get(type_id) {
+                return found.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// PredefinedType enum of an element/type entity (arg 8 in both
+    /// IfcBuildingElement and IfcTypeProduct layouts used here).
+    fn predefined_of(&self, entity_id: usize) -> Option<String> {
+        match self.entities.get(&entity_id)?.args.get(8) {
+            Some(Value::Enum(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_ceiling_covering(&self, entity_id: usize) -> bool {
+        if self.predefined_of(entity_id).as_deref() == Some("CEILING") {
+            return true;
+        }
+        self.type_of
+            .get(&entity_id)
+            .and_then(|type_id| self.predefined_of(*type_id))
+            .as_deref()
+            == Some("CEILING")
+    }
+
+    /// SA-103 curtain grid for a wall element, when the element is
+    /// an IfcCurtainWall or its type is an IfcCurtainWallType.
+    /// Spacings/panel material come from property sets
+    /// (SanadCurtainWall on export); missing spacings default to
+    /// 1.5 m and the returned source label says so honestly.
+    fn curtain_for(
+        &mut self,
+        entity_id: usize,
+        fallback_panel: Option<MaterialId>,
+    ) -> Option<(CurtainGrid, &'static str)> {
+        let is_curtain = self
+            .entities
+            .get(&entity_id)
+            .is_some_and(|e| e.kind == "IFCCURTAINWALL")
+            || self
+                .type_of
+                .get(&entity_id)
+                .and_then(|type_id| self.entities.get(type_id))
+                .is_some_and(|e| e.kind == "IFCCURTAINWALLTYPE");
+        if !is_curtain {
+            return None;
+        }
+        let mut props: Vec<(String, String, ParameterValue)> = Vec::new();
+        if let Some(type_id) = self.type_of.get(&entity_id) {
+            if let Some(found) = self.property_sets.get(type_id) {
+                props.extend(found.iter().cloned());
+            }
+        }
+        if let Some(found) = self.property_sets.get(&entity_id) {
+            props.extend(found.iter().cloned());
+        }
+        let spacing = |names: &[&str]| -> Option<f64> {
+            props.iter().find_map(|(_, name, value)| {
+                let key: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                if !names.contains(&key.as_str()) {
+                    return None;
+                }
+                let metres = match value {
+                    ParameterValue::Length(q) => q.value(),
+                    ParameterValue::Number(n) => *n,
+                    _ => return None,
+                };
+                (0.05..=20.0).contains(&metres).then_some(metres)
+            })
+        };
+        let mullion = spacing(&["mullionspacing", "mulliongridspacing", "verticalspacing"]);
+        let transom = spacing(&["transomspacing", "transomgridspacing", "horizontalspacing"]);
+        let panel_name = props.iter().find_map(|(_, name, value)| {
+            let key: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            match (key.as_str(), value) {
+                ("panelmaterial", ParameterValue::Text(text)) if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            }
+        });
+        let panel_material_id = panel_name
+            .map(|name| self.builder.material(&name, None))
+            .or(fallback_panel);
+        let source = match (mullion, transom) {
+            (Some(_), Some(_)) => "property_set",
+            (None, None) => "default_assumed_1.5m",
+            _ => "property_set_partial_default_assumed_1.5m",
+        };
+        Some((
+            CurtainGrid {
+                mullion_spacing: len(mullion.unwrap_or(1.5)),
+                transom_spacing: len(transom.unwrap_or(1.5)),
+                panel_material_id,
+            },
+            source,
+        ))
     }
 
     fn cached_type(&mut self, key: String, name: String, kind: TypeKind) -> TypeId {
@@ -1769,6 +1971,14 @@ impl IfcImporter {
             })
             .or_else(|| solid.profile_dims.map(|d| d.1))
             .unwrap_or(thickness_bbox);
+        // SA-103: compound type thickness is the layer sum (kernel
+        // validation), whatever the geometry/quantity width says.
+        let layers = self.layers_for(id);
+        let thickness = if layers.is_empty() {
+            thickness
+        } else {
+            layers.iter().map(|l| l.thickness.value()).sum()
+        };
         let height = self
             .quantity(id, &["Height"])
             .filter(|v| *v > 0.0)
@@ -1802,14 +2012,37 @@ impl IfcImporter {
             id,
             &format!("Imported Wall {}mm", (thickness * 1000.0).round()),
         );
+        let curtain = self.curtain_for(id, material);
+        let curtain_key = curtain.as_ref().map_or_else(String::new, |(grid, _)| {
+            format!(
+                ":curtain:{:.4}:{:.4}:{}",
+                grid.mullion_spacing.value(),
+                grid.transom_spacing.value(),
+                grid.panel_material_id
+                    .map(|panel| panel.value().to_string())
+                    .unwrap_or_default()
+            )
+        });
         let type_id = self.cached_type(
-            format!("wall:{type_name}:{thickness:.4}"),
+            format!(
+                "wall:{type_name}:{thickness:.4}:{}{curtain_key}",
+                layers_signature(&layers)
+            ),
             type_name,
             TypeKind::Wall {
                 thickness: len(thickness),
                 material_id: material,
+                layers,
+                curtain: curtain.as_ref().map(|(grid, _)| grid.clone()),
             },
         );
+        let mut parameters = self.params(id, &entity);
+        if let Some((_, source)) = &curtain {
+            parameters.insert(
+                "sanad_curtain_grid_source".into(),
+                ParameterValue::Text((*source).into()),
+            );
+        }
         let element_id = ElementId::new(import_id(&self.namespace, &format!("element:{id}")));
         self.builder.elements.push(ImportedElement {
             id: element_id,
@@ -1826,7 +2059,7 @@ impl IfcImporter {
                     None
                 },
             },
-            parameters: self.params(id, &entity),
+            parameters,
         });
         Some(WallGeom {
             element_id,
@@ -1838,62 +2071,177 @@ impl IfcImporter {
     }
 
     fn import_slab(&mut self, id: usize) {
+        // A .ROOF. slab is a roof assembly, not a floor.
+        let family = if self.predefined_of(id).as_deref() == Some("ROOF") {
+            Horizontal::Roof
+        } else {
+            Horizontal::Floor
+        };
+        self.import_horizontal(id, family);
+    }
+
+    /// SA-103 shared floor/roof/ceiling import: footprint boundary,
+    /// compound layers from the material association (type
+    /// thickness = layer sum). Roofs import flat over the footprint
+    /// (pitched shape/pitch are not recovered; labelled in
+    /// parameters when the source predefined type was pitched).
+    fn import_horizontal(&mut self, id: usize, family: Horizontal) {
         let entity = self.entities[&id].clone();
         let name = self.name_of(id, &entity);
+        let label = match family {
+            Horizontal::Floor => "slab",
+            Horizontal::Roof => "roof",
+            Horizontal::Ceiling => "ceiling",
+        };
         let solids = self.geometry(&entity);
         let Some(solid) = solids.first() else {
-            self.unmapped(&entity, name, "slab has no readable Body geometry");
+            self.unmapped(
+                &entity,
+                name,
+                &format!("{label} has no readable Body geometry"),
+            );
             return;
         };
         let footprint = footprint_of(solid);
         if footprint.len() < 3 {
-            self.unmapped(&entity, name, "slab footprint could not be derived");
+            self.unmapped(
+                &entity,
+                name,
+                &format!("{label} footprint could not be derived"),
+            );
             return;
         }
         let (_, _, _, height_bbox) = extents(&solid.vertices, [1.0, 0.0, 0.0]);
         let (material, layer_thickness) = self.material_for(id);
-        let thickness = self
-            .quantity(id, &["Depth", "Thickness"])
-            .filter(|v| *v > 0.0)
-            .or_else(|| {
-                if layer_thickness > 0.0 {
-                    Some(layer_thickness)
+        let layers = self.layers_for(id);
+        let thickness = if !layers.is_empty() {
+            layers.iter().map(|l| l.thickness.value()).sum()
+        } else {
+            self.quantity(id, &["Depth", "Thickness"])
+                .filter(|v| *v > 0.0)
+                .or_else(|| {
+                    if layer_thickness > 0.0 {
+                        Some(layer_thickness)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(if solid.depth > 0.0 {
+                    solid.depth
                 } else {
-                    None
-                }
-            })
-            .unwrap_or(if solid.depth > 0.0 {
-                solid.depth
-            } else {
-                height_bbox
-            });
+                    height_bbox
+                })
+        };
+        let thickness = thickness.max(0.01);
         let top_z = solid
             .vertices
             .iter()
             .map(|v| v[2])
             .fold(f64::NEG_INFINITY, f64::max);
-        let level = self.level_for(id, top_z - thickness, None);
-        let type_name = self.type_name(
-            id,
-            &format!("Imported Slab {}mm", (thickness * 1000.0).round()),
-        );
-        let type_id = self.cached_type(
-            format!("floor:{type_name}:{thickness:.4}"),
-            type_name,
-            TypeKind::Floor {
-                thickness: len(thickness.max(0.01)),
-                material_id: material,
-            },
-        );
+        let base_z = solid
+            .vertices
+            .iter()
+            .map(|v| v[2])
+            .fold(f64::INFINITY, f64::min);
+        let boundary: Vec<_> = footprint.iter().map(|p| pt(p[0], p[1])).collect();
+        let mut parameters = self.params(id, &entity);
+        let element_kind = match family {
+            Horizontal::Floor => {
+                let level = self.level_for(id, top_z - thickness, None);
+                let type_name = self.type_name(
+                    id,
+                    &format!("Imported Slab {}mm", (thickness * 1000.0).round()),
+                );
+                let type_id = self.cached_type(
+                    format!(
+                        "floor:{type_name}:{thickness:.4}:{}",
+                        layers_signature(&layers)
+                    ),
+                    type_name.clone(),
+                    TypeKind::Floor {
+                        thickness: len(thickness),
+                        material_id: material,
+                        layers,
+                    },
+                );
+                ElementKind::Floor {
+                    type_id,
+                    level,
+                    boundary,
+                }
+            }
+            Horizontal::Roof => {
+                let level = self.level_for(id, base_z, None);
+                let offset = base_z - self.level_elevation(level);
+                if let Some(predefined) = self.predefined_of(id) {
+                    if !matches!(predefined.as_str(), "FLAT_ROOF" | "NOTDEFINED" | "ROOF") {
+                        parameters.insert(
+                            "sanad_roof_shape_source".into(),
+                            ParameterValue::Text(format!(
+                                "imported_flat_from_{}",
+                                predefined.to_lowercase()
+                            )),
+                        );
+                    }
+                }
+                let type_name = self.type_name(
+                    id,
+                    &format!("Imported Roof {}mm", (thickness * 1000.0).round()),
+                );
+                let type_id = self.cached_type(
+                    format!(
+                        "roof:{type_name}:{thickness:.4}:{}",
+                        layers_signature(&layers)
+                    ),
+                    type_name.clone(),
+                    TypeKind::Roof {
+                        thickness: len(thickness),
+                        material_id: material,
+                        layers,
+                    },
+                );
+                ElementKind::Roof {
+                    type_id,
+                    level,
+                    boundary,
+                    shape: RoofShape::Flat,
+                    pitch: ang(0.0),
+                    elevation_offset: len(offset),
+                }
+            }
+            Horizontal::Ceiling => {
+                // Ceiling top sits at level + offset (hanging below).
+                let level = self.level_for(id, top_z, None);
+                let offset = top_z - self.level_elevation(level);
+                let type_name = self.type_name(
+                    id,
+                    &format!("Imported Ceiling {}mm", (thickness * 1000.0).round()),
+                );
+                let type_id = self.cached_type(
+                    format!(
+                        "ceiling:{type_name}:{thickness:.4}:{}",
+                        layers_signature(&layers)
+                    ),
+                    type_name.clone(),
+                    TypeKind::Ceiling {
+                        thickness: len(thickness),
+                        material_id: material,
+                        layers,
+                    },
+                );
+                ElementKind::Ceiling {
+                    type_id,
+                    level,
+                    boundary,
+                    elevation_offset: len(offset),
+                }
+            }
+        };
         self.builder.elements.push(ImportedElement {
             id: ElementId::new(import_id(&self.namespace, &format!("element:{id}"))),
             name,
-            kind: ElementKind::Floor {
-                type_id,
-                level,
-                boundary: footprint.iter().map(|p| pt(p[0], p[1])).collect(),
-            },
-            parameters: self.params(id, &entity),
+            kind: element_kind,
+            parameters,
         });
     }
 
@@ -2563,6 +2911,63 @@ fn rotate2(point: [f64; 2], rotation: f64, center: [f64; 2]) -> [f64; 2] {
         center[0] + point[0] * cos - point[1] * sin,
         center[1] + point[0] * sin + point[1] * cos,
     ]
+}
+
+/// SA-103 reverse of `LayerFunction::ifc_category`, tolerant of the
+/// spellings other exporters use. Category wins; the layer Name is
+/// only consulted when the category is missing/unrecognised and the
+/// name itself is a known function word. Unknown -> Structure.
+fn layer_function(category: Option<&str>, name: Option<&str>) -> LayerFunction {
+    let map = |text: &str| -> Option<LayerFunction> {
+        let key: String = text
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        Some(match key.as_str() {
+            "loadbearing" | "structure" | "structural" => LayerFunction::Structure,
+            "substrate" => LayerFunction::Substrate,
+            "insulation" | "thermalair" | "thermal" | "airgap" | "air" => {
+                LayerFunction::ThermalAir
+            }
+            "membrane" => LayerFunction::Membrane,
+            "finish" | "finish1" | "finish2" => LayerFunction::Finish,
+            "core" | "coreboundary" => LayerFunction::CoreBoundary,
+            _ => return None,
+        })
+    };
+    category
+        .and_then(map)
+        .or_else(|| name.and_then(map))
+        .unwrap_or_default()
+}
+
+/// Cache-key signature so same-named types with different compound
+/// layers (or curtain grids) do not collapse into one imported type.
+fn layers_signature(layers: &[AssemblyLayer]) -> String {
+    layers
+        .iter()
+        .map(|layer| {
+            format!(
+                "{}:{:.6}:{}",
+                layer
+                    .material_id
+                    .map(|id| id.value().to_string())
+                    .unwrap_or_default(),
+                layer.thickness.value(),
+                layer.function.key()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// Horizontal assembly families sharing the slab import path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Horizontal {
+    Floor,
+    Roof,
+    Ceiling,
 }
 
 fn title_case(kind: &str) -> String {

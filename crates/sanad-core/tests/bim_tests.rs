@@ -92,6 +92,8 @@ fn setup() -> CommandHistory {
             TypeKind::Wall {
                 thickness: q(0.2),
                 material_id: Some(MaterialId::new(uuid(MATERIAL))),
+                layers: Vec::new(),
+                curtain: None,
             },
         ),
         (
@@ -100,6 +102,7 @@ fn setup() -> CommandHistory {
             TypeKind::Floor {
                 thickness: q(0.15),
                 material_id: None,
+                layers: Vec::new(),
             },
         ),
         (
@@ -290,6 +293,8 @@ fn zero_or_negative_thickness_and_density_rejected() {
             kind: TypeKind::Wall {
                 thickness: q(0.0),
                 material_id: None,
+                layers: Vec::new(),
+                curtain: None,
             },
             parameters: Parameters::new(),
         },
@@ -664,6 +669,8 @@ fn parameter_override_instance_wins_and_clear_restores_type() {
             kind: TypeKind::Wall {
                 thickness: q(0.2),
                 material_id: None,
+                layers: Vec::new(),
+                curtain: None,
             },
             parameters: type_params,
         },

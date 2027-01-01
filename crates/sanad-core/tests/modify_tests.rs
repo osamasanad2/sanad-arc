@@ -114,6 +114,8 @@ fn setup() -> CommandHistory {
         TypeKind::Wall {
             thickness: q(0.2),
             material_id: None,
+            layers: Vec::new(),
+            curtain: None,
         },
     );
     add_type(
@@ -133,6 +135,7 @@ fn setup() -> CommandHistory {
         TypeKind::Floor {
             thickness: q(0.2),
             material_id: None,
+            layers: Vec::new(),
         },
     );
     add_type(

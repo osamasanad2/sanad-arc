@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
-import type { AnalysisOverlay, OpeningShape } from './model';
+import type {
+  AnalysisOverlay, AssemblyLayer, CurtainGrid, LayerFunction, OpeningShape,
+} from './model';
 import { openingHeight, openingOutline, openingWidth } from './opening';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { uLen } from './units';
@@ -71,12 +73,17 @@ type ElementKind =
 type ElementState = { id: string; name: string; kind: ElementKind;
   parameters?: Record<string, unknown> };
 type TypeKind =
-  | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
+  // SA-103 compound layers + curtain grid (mirrors model.ts).
+  | { family: 'wall'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[]; curtain?: CurtainGrid | null }
+  | { family: 'floor'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[] }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
   | { family: 'door'; width: number; height: number; material_id: string | null }
   | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
   | { family: 'stair'; width: number; material_id: string | null }
-  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
+  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[] }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
   | { family: 'component'; component: string; width: number; depth: number;
       height: number; material_id: string | null }
@@ -2266,6 +2273,36 @@ function material(kind: string, selected: boolean): THREE.MeshStandardMaterial {
   return mat;
 }
 
+// SA-103: per-layer material from the layer's core material
+// (appearance colour/opacity), falling back to a function colour
+// when the layer has no material. Tagged for applySelection.
+const LAYER_FUNCTION_COLORS: Record<LayerFunction, number> = {
+  structure: 0x9aa0a6, substrate: 0xd6cdbb, thermal_air: 0xf2c14e,
+  membrane: 0x475569, finish: 0xece7db, core_boundary: 0x64748b,
+};
+function assemblyMaterial(
+  state: View3DState, materialId: string | null,
+  fallback: number, translucent = false,
+): THREE.MeshStandardMaterial {
+  const mat = materialId
+    ? (state.materials ?? []).find((m) => m.id === materialId) : undefined;
+  const opacity = mat?.appearance?.opacity
+    ?? (translucent ? 0.45 : 1);
+  const std = new THREE.MeshStandardMaterial({
+    color: mat ? new THREE.Color(materialColor(mat)) : fallback,
+    roughness: mat?.appearance?.roughness ?? (translucent ? 0.08 : 0.9),
+    metalness: mat?.appearance?.metalness ?? (translucent ? 0.15 : 0),
+    transparent: opacity < 1,
+    opacity,
+  });
+  if (translucent) std.side = THREE.DoubleSide;
+  std.userData.saSelEmissiveIntensity = 0.42;
+  return std;
+}
+const layerMaterial = (state: View3DState, layer: AssemblyLayer) =>
+  assemblyMaterial(state, layer.material_id,
+    LAYER_FUNCTION_COLORS[layer.function]);
+
 function box(
   parent: THREE.Object3D,
   elementId: string,
@@ -2277,10 +2314,15 @@ function box(
   x: number,
   y: number,
   z: number,
+  // SA-103: explicit material (assembly layer / curtain panel)
+  // bypasses the element's type-material appearance.
+  explicitMaterial?: THREE.MeshStandardMaterial,
 ): void {
   if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz),
-    appearanceMaterial(elementId, Math.max(sx, sz), sy, selected) ?? material(kind, selected));
+    explicitMaterial
+    ?? appearanceMaterial(elementId, Math.max(sx, sz), sy, selected)
+    ?? material(kind, selected));
   mesh.position.set(x, y, z);
   mesh.castShadow = kind !== 'window' && kind !== 'glassWall' && kind !== 'curtain';
   mesh.receiveShadow = true;
@@ -2339,6 +2381,38 @@ function buildModel(
     };
   };
 
+  // SA-103: stacked layer slabs for compound floor / flat roof /
+  // ceiling. Layers are authored top-first, so the first layer's
+  // top face sits at topY and each next layer hangs below it.
+  const slabStack = (
+    elementId: string, boundary: Point[], topY: number,
+    layers: AssemblyLayer[], fallbackKind: string, total: number,
+  ) => {
+    const shape = new THREE.Shape();
+    boundary.forEach((pt, i) =>
+      (i === 0 ? shape.moveTo(pt.x, pt.y) : shape.lineTo(pt.x, pt.y)));
+    shape.closePath();
+    const slices = layers.length
+      ? layers.map((layer) => ({ depth: layer.thickness,
+          mat: layerMaterial(state, layer) }))
+      : [{ depth: total, mat: material(fallbackKind, false) }];
+    let cumulative = 0;
+    for (const slice of slices) {
+      cumulative += slice.depth;
+      const geometry = new THREE.ExtrudeGeometry(shape, {
+        depth: slice.depth, bevelEnabled: false,
+      });
+      const mesh = new THREE.Mesh(geometry, slice.mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.y = topY - cumulative;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.elementId = elementId;
+      mesh.userData.saOutline = true;
+      model.add(mesh);
+    }
+  };
+
   for (const el of state.elements) {
     const k = el.kind;
     const selected = selectedSet.has(el.id);
@@ -2348,7 +2422,12 @@ function buildModel(
       // SA-034: appearance from the type's material (catalog walls).
       const matName = (state.materials ?? []).find(
         (m) => type && 'material_id' in type.kind && m.id === type.kind.material_id)?.name ?? '';
-      const wallKind = /curtain/i.test(matName) ? 'curtain'
+      // SA-103 compound layers / curtain grid from the type.
+      const layers = type?.kind.family === 'wall'
+        ? (type.kind.layers ?? []) : [];
+      const curtain = type?.kind.family === 'wall'
+        ? (type.kind.curtain ?? null) : null;
+      const wallKind = curtain || /curtain/i.test(matName) ? 'curtain'
         : /glass/i.test(matName) ? 'glassWall'
         : /brick/i.test(matName) ? 'brick'
         : /block/i.test(matName) ? 'block'
@@ -2372,6 +2451,38 @@ function buildModel(
       group.position.set(k.start.x, baseY, -k.start.y);
       group.rotation.y = Math.atan2(k.end.y - k.start.y, k.end.x - k.start.x);
       model.add(group);
+      // SA-103 wall piece builder: compound walls split every piece
+      // (side / sill / lintel / tail) into layer prisms across the
+      // thickness, exterior layer first on the local +z face, so
+      // hosted openings stay cut through every layer. Curtain walls
+      // render one translucent panel piece in the panel material.
+      // Honest limit: layer prisms follow the wall axis (alongMin..
+      // alongMax), so mitered join corners are square for compound
+      // walls instead of following the core footprint polygon.
+      const wallPiece = (
+        pieceId: string, pieceSelected: boolean,
+        sx: number, sy: number, cx: number, cy: number,
+      ) => {
+        if (curtain) {
+          box(group, pieceId, 'curtain', pieceSelected, sx, sy, thickness,
+            cx, cy, 0,
+            assemblyMaterial(state, curtain.panel_material_id,
+              MATERIAL_SPECS.curtain.color, true));
+          return;
+        }
+        if (!layers.length) {
+          box(group, pieceId, wallKind, pieceSelected, sx, sy, thickness,
+            cx, cy, 0);
+          return;
+        }
+        let zEdge = thickness / 2;
+        for (const layer of layers) {
+          box(group, pieceId, wallKind, pieceSelected, sx, sy,
+            layer.thickness, cx, cy, zEdge - layer.thickness / 2,
+            layerMaterial(state, layer));
+          zEdge -= layer.thickness;
+        }
+      };
 
       // Decompose around hosted openings (core guarantees fit/no overlap).
       const openings = state.elements
@@ -2400,7 +2511,10 @@ function buildModel(
       // real holes cut through its thickness (shape outlines as holes;
       // arch/circle faceted), not a decal on a solid box.
       const hasCustom = openings.some((o) => o.kind === 'wall_opening');
-      if (!openings.length && footprint && footprint.length >= 3 && height > 0) {
+      // SA-103: compound/curtain walls use the piece decomposition
+      // below (layer prisms / glazed panels), not the footprint solid.
+      if (!openings.length && !layers.length && wallKind !== 'curtain'
+          && footprint && footprint.length >= 3 && height > 0) {
         const shape = new THREE.Shape();
         footprint.forEach((pt, i) => {
           if (i === 0) shape.moveTo(pt.x, pt.y); else shape.lineTo(pt.x, pt.y);
@@ -2441,17 +2555,38 @@ function buildModel(
           hole.closePath();
           wallShape.holes.push(hole);
         }
-        const geo = new THREE.ExtrudeGeometry(wallShape, {
-          depth: thickness, bevelEnabled: false,
-        });
-        const mesh = new THREE.Mesh(geo,
-          appearanceMaterial(el.id, length, height, selected)
-            ?? material(wallKind, selected));
-        mesh.position.z = -thickness / 2;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        mesh.userData.elementId = el.id;
-        group.add(mesh);
+        // SA-103: one extrusion per assembly layer with the same
+        // opening holes, stacked across the thickness (exterior
+        // layer on +z); curtain = one translucent panel extrusion.
+        const slices = curtain
+          ? [{ depth: thickness, z: -thickness / 2,
+              mat: assemblyMaterial(state, curtain.panel_material_id,
+                MATERIAL_SPECS.curtain.color, true) }]
+          : layers.length
+            ? layers.reduce<{ depth: number; z: number;
+                mat: THREE.MeshStandardMaterial }[]>((acc, layer) => {
+                const z = acc.length
+                  ? acc[acc.length - 1].z - layer.thickness
+                  : thickness / 2 - layer.thickness;
+                acc.push({ depth: layer.thickness, z,
+                  mat: layerMaterial(state, layer) });
+                return acc;
+              }, [])
+            : [{ depth: thickness, z: -thickness / 2,
+                mat: appearanceMaterial(el.id, length, height, selected)
+                  ?? material(wallKind, selected) }];
+        for (const slice of slices) {
+          const geo = new THREE.ExtrudeGeometry(wallShape, {
+            depth: slice.depth, bevelEnabled: false,
+          });
+          const mesh = new THREE.Mesh(geo, slice.mat);
+          mesh.position.z = slice.z;
+          mesh.castShadow = !curtain;
+          mesh.receiveShadow = true;
+          mesh.userData.elementId = el.id;
+          mesh.userData.saOutline = true;
+          group.add(mesh);
+        }
       }
 
       let cursor = alongMin;
@@ -2459,15 +2594,15 @@ function buildModel(
         const cx = opening.offset + opening.width / 2;
         if (!hasCustom) {
           const side = opening.offset - cursor;
-          box(group, el.id, wallKind, selected, side, height, thickness,
-            cursor + side / 2, height / 2, 0);
+          wallPiece(el.id, selected, side, height,
+            cursor + side / 2, height / 2);
           // Sill piece below, lintel above; glazed/door leaf inset in between.
-          box(group, opening.id, wallKind, selectedSet.has(opening.id),
-            opening.width, opening.sill, thickness, cx, opening.sill / 2, 0);
+          wallPiece(opening.id, selectedSet.has(opening.id),
+            opening.width, opening.sill, cx, opening.sill / 2);
           const lintelBase = opening.sill + opening.oHeight;
-          box(group, opening.id, wallKind, selectedSet.has(opening.id),
-            opening.width, height - lintelBase, thickness,
-            cx, lintelBase + (height - lintelBase) / 2, 0);
+          wallPiece(opening.id, selectedSet.has(opening.id),
+            opening.width, height - lintelBase,
+            cx, lintelBase + (height - lintelBase) / 2);
         }
         if (opening.kind === 'wall_opening' && opening.shape) {
           // Outline edges on both faces + invisible pick surface inside
@@ -2564,47 +2699,50 @@ function buildModel(
       }
       if (!hasCustom) {
         const tail = alongMax - cursor;
-        box(group, el.id, wallKind, selected, tail, height, thickness,
-          cursor + tail / 2, height / 2, 0);
+        wallPiece(el.id, selected, tail, height,
+          cursor + tail / 2, height / 2);
       }
       if (wallKind === 'curtain') {
-        // SA-055 editable mullion/transom grid (type parameters,
-        // defaults 1.5 / 1.2 m); mullions skip door openings so a
-        // door can sit in the curtain wall.
+        // SA-103: mullion/transom spacings come from the type's
+        // curtain grid (SA-055 type parameters remain the fallback
+        // for legacy curtain-material walls). Mullions skip door
+        // openings so a door can sit in the curtain wall; end bars
+        // close the grid at the wall end / top.
         const param = (key: string, dflt: number) => {
           const v = (type?.parameters as Record<string, { value?: unknown }> | undefined)?.[key]?.value;
           return typeof v === 'number' && v > 0.1 ? v : dflt;
         };
-        const mullion = param('mullion_spacing', 1.5);
-        const transom = param('transom_spacing', 1.2);
-        for (let x = 0; x <= length + 0.01; x += mullion) {
-          const mx = Math.min(x, length);
+        const mullion = curtain?.mullion_spacing
+          ?? param('mullion_spacing', 1.5);
+        const transom = curtain?.transom_spacing
+          ?? param('transom_spacing', 1.2);
+        const mullionXs: number[] = [];
+        for (let x = 0; x <= length + 0.01 && mullionXs.length < 400;
+            x += mullion) mullionXs.push(Math.min(x, length));
+        if (length - mullionXs[mullionXs.length - 1] > 0.05)
+          mullionXs.push(length);
+        for (const mx of mullionXs) {
           if (openings.some((o) => o.kind === 'door' && mx > o.offset + 0.03 && mx < o.offset + o.width - 0.03)) continue;
           box(group, el.id, 'frame', selected, 0.06, height, thickness + 0.03,
             mx, height / 2, 0);
         }
-        for (let y = 0; y <= height + 0.01; y += transom)
+        const transomYs: number[] = [];
+        for (let y = 0; y <= height + 0.01 && transomYs.length < 200;
+            y += transom) transomYs.push(Math.min(y, height));
+        if (height - transomYs[transomYs.length - 1] > 0.05)
+          transomYs.push(height);
+        for (const ty of transomYs)
           box(group, el.id, 'frame', selected, length, 0.06, thickness + 0.03,
-            length / 2, Math.min(y, height), 0);
+            length / 2, ty, 0);
       }
     } else if (k.kind === 'floor') {
       const type = typeById(k.type_id);
       const thickness = type && 'thickness' in type.kind ? type.kind.thickness : 0.15;
       if (k.boundary.length < 3) continue;
-      const shape = new THREE.Shape();
-      k.boundary.forEach((p, i) => (i === 0 ? shape.moveTo(p.x, p.y) : shape.lineTo(p.x, p.y)));
-      shape.closePath();
-      const geometry = new THREE.ExtrudeGeometry(shape, {
-        depth: thickness,
-        bevelEnabled: false,
-      });
-      const mesh = new THREE.Mesh(geometry, material('floor', selected));
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.position.y = elevation(k.level) - thickness;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.userData.elementId = el.id;
-      model.add(mesh);
+      // SA-103 stacked layers, finish on top at the level.
+      slabStack(el.id, k.boundary, elevation(k.level),
+        type?.kind.family === 'floor' ? (type.kind.layers ?? []) : [],
+        'floor', thickness);
     } else if (k.kind === 'column') {
       const type = typeById(k.type_id);
       const width = type && 'width' in type.kind ? type.kind.width : 0.3;
@@ -2722,19 +2860,13 @@ function buildModel(
       if (k.boundary.length < 3) continue;
       const baseY = elevation(k.level) + k.elevation_offset;
       if (k.kind === 'ceiling' || k.shape === 'flat') {
-        const shape = new THREE.Shape();
-        k.boundary.forEach((p, i) => (i === 0 ? shape.moveTo(p.x, p.y) : shape.lineTo(p.x, p.y)));
-        shape.closePath();
-        const geometry = new THREE.ExtrudeGeometry(shape, {
-          depth: thickness, bevelEnabled: false,
-        });
-        const mesh = new THREE.Mesh(geometry, material(k.kind, selected));
-        mesh.rotation.x = -Math.PI / 2;
-        mesh.position.y = k.kind === 'ceiling' ? baseY - thickness : baseY;
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        mesh.userData.elementId = el.id;
-        model.add(mesh);
+        // SA-103 stacked layers, top layer first: ceiling top at
+        // baseY, flat-roof top at baseY + thickness.
+        slabStack(el.id, k.boundary,
+          k.kind === 'ceiling' ? baseY : baseY + thickness,
+          (type?.kind.family === 'roof' || type?.kind.family === 'ceiling')
+            ? (type.kind.layers ?? []) : [],
+          k.kind, thickness);
       } else {
         // Gable/hip prism over the footprint bounding box; ridge
         // height from the core, hip ridge shortened by half the
@@ -2766,7 +2898,14 @@ function buildModel(
         geometry.setAttribute('position',
           new THREE.Float32BufferAttribute(tris.flat(), 3));
         geometry.computeVertexNormals();
-        const mat = material('roof', selected);
+        // SA-103 honest limit: a pitched roof is one sloped surface,
+        // so layers cannot stack visibly — the outer (first) layer
+        // material colours the prism; quantities still split by layer.
+        const roofLayers = type?.kind.family === 'roof'
+          ? (type.kind.layers ?? []) : [];
+        const mat = roofLayers.length
+          ? layerMaterial(state, roofLayers[0])
+          : material('roof', selected);
         mat.side = THREE.DoubleSide;
         mat.flatShading = true;
         const mesh = new THREE.Mesh(geometry, mat);

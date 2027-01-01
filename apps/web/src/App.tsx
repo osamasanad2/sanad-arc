@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import init, { SanadSession } from './wasm/sanad_wasm.js';
-import { stringsFor, type Lang } from './i18n';
+import { stringsFor, type Lang, type Strings } from './i18n';
 import { LOCALES, isLang, isRtl } from './locales';
 import { shellStrings } from './shell/i18n-shell';
 import Ribbon from './shell/Ribbon';
@@ -92,7 +92,8 @@ import {
   type ElementState, type Family, type GridState, type LevelState, type Point,
   type ComponentCatalogEntry, type DisciplineCatalogEntry, type MeshSelection, type MeshSubMode,
   type ProjectState, type RefPointState, type Tool, type ViewDef, type AnalysisOverlay,
-  type StairShape, type SevcPreview,
+  type StairShape, type SevcPreview, type AssemblyLayer, type CurtainGrid,
+  type LayerFunction, type MaterialState, type TypeKind, type TypeState,
 } from './model';
 
 // SA-019 Revit-class shell over the SA-017/018 editors: one unified
@@ -323,6 +324,294 @@ const SKETCH_MODE_LABELS: Record<SketchMode, { en: string; ar: string; glyph: st
   polyline: { en: 'Polyline', ar: 'خط متعدد', glyph: '⌁' },
   pickWalls: { en: 'Pick Walls', ar: 'اختر جدران', glyph: '▦' },
 };
+// ---- SA-103 compound assemblies (layers + curtain grid) ----
+// The core owns validation: layer thicknesses must sum to the type
+// thickness or UpdateTypeKind is rejected into the bottom error
+// list. Every editor commit therefore sends thickness = layer sum.
+type AssemblyFamily = 'wall' | 'floor' | 'roof' | 'ceiling';
+type AssemblyKind = Extract<TypeKind, { family: AssemblyFamily }>;
+const isAssemblyKind = (kind: TypeKind): kind is AssemblyKind =>
+  kind.family === 'wall' || kind.family === 'floor'
+  || kind.family === 'roof' || kind.family === 'ceiling';
+const LAYER_FUNCTIONS: LayerFunction[] = [
+  'structure', 'substrate', 'thermal_air', 'membrane', 'finish',
+  'core_boundary',
+];
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
+const layerSum = (layers: AssemblyLayer[]): number =>
+  round6(layers.reduce((sum, l) => sum + l.thickness, 0));
+/** Kind with new layers; total thickness auto-synced to the sum
+ * (empty layers keep the current total = single-material type). */
+const withLayers = (kind: AssemblyKind, layers: AssemblyLayer[]): AssemblyKind =>
+  layers.length
+    ? { ...kind, layers, thickness: layerSum(layers) }
+    : { ...kind, layers: [] };
+/** Resize an assembly to a new total (thickness field / wall grip):
+ * the structure layer absorbs the delta so finishes keep their
+ * thickness; falls back to proportional scaling. */
+function resizeLayers(layers: AssemblyLayer[], total: number): AssemblyLayer[] {
+  if (!layers.length || total <= 0) return layers;
+  const delta = total - layerSum(layers);
+  if (Math.abs(delta) < 1e-9) return layers;
+  let idx = layers.findIndex((l) => l.function === 'structure');
+  if (idx < 0) idx = layers.reduce((best, l, i) =>
+    (l.thickness > layers[best].thickness ? i : best), 0);
+  if (layers[idx].thickness + delta > 0.001) {
+    const next = layers.map((l, i) => (i === idx
+      ? { ...l, thickness: round6(l.thickness + delta) } : l));
+    const residual = round6(total - layerSum(next));
+    if (residual) next[idx] = { ...next[idx],
+      thickness: round6(next[idx].thickness + residual) };
+    return next;
+  }
+  const factor = total / layerSum(layers);
+  const next = layers.map((l) => ({ ...l,
+    thickness: Math.max(0.001, round6(l.thickness * factor)) }));
+  const residual = round6(total - layerSum(next));
+  const last = next.length - 1;
+  if (residual && next[last].thickness + residual > 0)
+    next[last] = { ...next[last],
+      thickness: round6(next[last].thickness + residual) };
+  return next;
+}
+/** Existing material by name pattern, else the type material, else
+ * the first material (SA-103 preset rule; never invents materials
+ * in the editor). */
+function materialByPatterns(
+  materials: MaterialState[], patterns: RegExp[], fallbackId: string | null,
+): string | null {
+  for (const pattern of patterns) {
+    const hit = materials.find((m) => pattern.test(m.name));
+    if (hit) return hit.id;
+  }
+  return fallbackId ?? materials[0]?.id ?? null;
+}
+const LAYER_MATERIAL_PATTERNS: Record<LayerFunction, RegExp[]> = {
+  structure: [/reinforced concrete/i, /concrete/i, /block|brick|masonry/i],
+  substrate: [/gypsum|board/i, /substrate|screed/i],
+  thermal_air: [/insulat/i, /sandwich/i, /thermal|foam|eps|xps|rockwool|mineral/i],
+  membrane: [/membrane|waterproof|bitumen|felt/i],
+  finish: [/plaster|render|stucco/i, /gypsum/i, /tile|paint|finish/i],
+  core_boundary: [/concrete/i, /block|brick/i],
+};
+/** SA-103 assembly presets, exterior/top layer first. */
+function presetLayers(
+  family: AssemblyFamily, materials: MaterialState[], fallbackId: string | null,
+): AssemblyLayer[] {
+  const spec: [LayerFunction, number][] = family === 'wall'
+    ? [['finish', 20], ['structure', 200], ['thermal_air', 50], ['finish', 15]]
+    : family === 'floor'
+      ? [['finish', 20], ['structure', 150]]
+      : family === 'roof'
+        ? [['membrane', 10], ['thermal_air', 80], ['structure', 150]]
+        : [['finish', 15], ['substrate', 30]];
+  return spec.map(([fn, mm]) => ({
+    material_id: materialByPatterns(
+      materials, LAYER_MATERIAL_PATTERNS[fn], fallbackId),
+    thickness: mm / 1000,
+    function: fn,
+  }));
+}
+const curtainPanelMaterial = (
+  materials: MaterialState[], fallbackId: string | null,
+): string | null => materialByPatterns(
+  materials, [/curtain|glazing/i, /glass/i], fallbackId);
+
+/** SA-103 assembly editor: rendered under Properties when the
+ * selected element's type is wall/floor/roof/ceiling. Phone-usable
+ * stacked rows; every edit is one UpdateTypeKind command and core
+ * rejections land in the existing bottom error list. */
+function AssemblyEditor({ type, kind, materials, labels, onExecute }: {
+  type: TypeState;
+  kind: AssemblyKind;
+  materials: MaterialState[];
+  labels: Strings['assembly'];
+  onExecute: (command: unknown) => unknown;
+}): JSX.Element {
+  const layers = kind.layers ?? [];
+  const curtain = kind.family === 'wall' ? (kind.curtain ?? null) : null;
+  const commit = (next: AssemblyKind) =>
+    onExecute({ type: 'UpdateTypeKind', id: type.id, kind: next });
+  const commitLayers = (next: AssemblyLayer[]) => commit(withLayers(kind, next));
+  const patchLayer = (i: number, patch: Partial<AssemblyLayer>) =>
+    commitLayers(layers.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+  const moveLayer = (i: number, dir: -1 | 1) => {
+    const j = i + dir;
+    if (j < 0 || j >= layers.length) return;
+    const next = [...layers];
+    [next[i], next[j]] = [next[j], next[i]];
+    commitLayers(next);
+  };
+  const commitCurtain = (next: CurtainGrid | null) => {
+    if (kind.family === 'wall') commit({ ...kind, curtain: next });
+  };
+  const presetLabel = kind.family === 'wall' ? labels.presetExteriorWall
+    : kind.family === 'floor' ? labels.presetFloorSlab
+    : kind.family === 'roof' ? labels.presetRoof : labels.presetCeiling;
+  const inputCls = 'min-h-[40px] min-w-0 rounded-lg border border-slate-300 '
+    + 'bg-white px-2 py-1.5 text-[13px] text-slate-800';
+  const iconBtnCls = 'flex h-10 w-9 shrink-0 items-center justify-center '
+    + 'rounded-lg border border-slate-300 bg-white text-[15px] text-slate-700 '
+    + 'disabled:cursor-not-allowed disabled:opacity-35';
+  const mmInput = (
+    label: string, metres: number, commitMm: (mm: number) => void,
+  ) => (
+    <label className="flex shrink-0 items-center gap-1">
+      <span className="sr-only">{label}</span>
+      <input type="number" min={1} step={1} dir="ltr" aria-label={label}
+        key={`${label}-${Math.round(metres * 1000)}`}
+        defaultValue={Math.round(metres * 1000)}
+        onBlur={(e) => {
+          const mm = Number(e.target.value);
+          if (Number.isFinite(mm) && mm > 0
+              && Math.abs(mm - metres * 1000) > 0.5) {
+            commitMm(mm);
+            // Accepted edits remount with the new value; a core
+            // rejection (bottom error list) reverts the field.
+            e.target.value = String(Math.round(metres * 1000));
+          } else e.target.value = String(Math.round(metres * 1000));
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+        }}
+        className={`${inputCls} w-[4.75rem] text-center`} />
+      <span className="text-[11px] text-slate-500">mm</span>
+    </label>
+  );
+  const materialSelect = (
+    label: string, value: string | null,
+    onChange: (id: string | null) => void,
+  ) => (
+    <select value={value ?? ''} aria-label={label} title={label}
+      onChange={(e) => onChange(e.target.value === '' ? null : e.target.value)}
+      className={`${inputCls} flex-1`}>
+      <option value="">{labels.noMaterial}</option>
+      {materials.map((m) => (
+        <option key={m.id} value={m.id}>{m.name}</option>
+      ))}
+    </select>
+  );
+  return (
+    <section data-testid="assembly-editor" aria-label={labels.title}
+      className="mx-3 mb-3 mt-1 rounded-2xl px-3.5 py-3"
+      style={{ border: '1px solid var(--sa-border)',
+        background: 'var(--sa-surface-2)' }}>
+      <h3 className="mb-1 flex items-center gap-2 text-[11px] font-bold uppercase tracking-widest text-slate-400">
+        <span className="inline-block h-3.5 w-1 rounded"
+          style={{ background: 'var(--sa-accent)' }} />
+        <span className="min-w-0 flex-1 truncate">{labels.title} · {type.name}</span>
+        <span className="shrink-0 rounded-full bg-slate-200 px-2 py-0.5 font-mono text-[11px] normal-case tracking-normal text-slate-700" dir="ltr">
+          {labels.total} {Math.round((layers.length
+            ? layerSum(layers) : kind.thickness) * 1000)} mm
+        </span>
+      </h3>
+      <p className="mb-2 text-[11px] leading-relaxed text-slate-400">{labels.hint}</p>
+      <button type="button"
+        onClick={() => commitLayers(
+          presetLayers(kind.family, materials, kind.material_id))}
+        className="mb-2 min-h-[40px] w-full rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-[13px] font-semibold text-sky-800">
+        {presetLabel}
+      </button>
+      {layers.length === 0 && (
+        <p className="mb-2 text-[12.5px] text-slate-500">{labels.single}</p>
+      )}
+      <div className="flex flex-col gap-2">
+        {layers.map((layer, i) => {
+          const mat = materials.find((m) => m.id === layer.material_id);
+          return (
+            <div key={i} className="rounded-xl border border-slate-200 bg-white/70 p-2">
+              <div className="flex items-center gap-1.5">
+                <span aria-hidden="true" className="h-6 w-6 shrink-0 rounded-md border border-slate-300"
+                  style={{ background: mat ? materialColor(mat) : '#cbd5e1' }} />
+                <select value={layer.function} aria-label={labels.function}
+                  title={labels.function}
+                  onChange={(e) => patchLayer(i,
+                    { function: e.target.value as LayerFunction })}
+                  className={`${inputCls} flex-1 font-semibold`}>
+                  {LAYER_FUNCTIONS.map((fn) => (
+                    <option key={fn} value={fn}>{labels.functions[fn]}</option>
+                  ))}
+                </select>
+                <button type="button" aria-label={labels.moveUp} title={labels.moveUp}
+                  disabled={i === 0} onClick={() => moveLayer(i, -1)}
+                  className={iconBtnCls}>↑</button>
+                <button type="button" aria-label={labels.moveDown} title={labels.moveDown}
+                  disabled={i === layers.length - 1} onClick={() => moveLayer(i, 1)}
+                  className={iconBtnCls}>↓</button>
+                <button type="button" aria-label={labels.removeLayer}
+                  title={labels.removeLayer}
+                  onClick={() => commitLayers(layers.filter((_, j) => j !== i))}
+                  className={`${iconBtnCls} text-red-600`}>✕</button>
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                {materialSelect(labels.material, layer.material_id,
+                  (id) => patchLayer(i, { material_id: id }))}
+                {mmInput(labels.thicknessMm, layer.thickness,
+                  (mm) => patchLayer(i, { thickness: mm / 1000 }))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <button type="button"
+        onClick={() => commitLayers(layers.length
+          ? [...layers, {
+              material_id: kind.material_id ?? materials[0]?.id ?? null,
+              thickness: 0.02, function: 'finish' as LayerFunction,
+            }]
+          : [{
+              material_id: kind.material_id ?? materials[0]?.id ?? null,
+              thickness: kind.thickness, function: 'structure' as LayerFunction,
+            }])}
+        className="mt-2 min-h-[40px] w-full rounded-lg bg-sky-600 px-3 py-2 text-[13px] font-semibold text-white">
+        + {labels.addLayer}
+      </button>
+      {kind.family === 'wall' && (
+        <div className="mt-3 border-t border-slate-200 pt-2.5">
+          <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-[13px] font-semibold text-slate-800">
+            <input type="checkbox" checked={curtain !== null}
+              className="h-5 w-5 shrink-0"
+              onChange={(e) => commitCurtain(e.target.checked
+                ? { mullion_spacing: 1.5, transom_spacing: 1.2,
+                    panel_material_id: curtainPanelMaterial(
+                      materials, kind.material_id) }
+                : null)} />
+            {labels.curtain}
+          </label>
+          <p className="text-[11px] text-slate-400">{labels.curtainHint}</p>
+          {curtain && (
+            <div className="mt-2 flex flex-col gap-2">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <span className="text-[12px] text-slate-600">
+                  {labels.mullionSpacingMm.replace(' (mm)', '')}
+                </span>
+                {mmInput(labels.mullionSpacingMm, curtain.mullion_spacing,
+                  (mm) => commitCurtain(
+                    { ...curtain, mullion_spacing: mm / 1000 }))}
+                <span className="text-[12px] text-slate-600">
+                  {labels.transomSpacingMm.replace(' (mm)', '')}
+                </span>
+                {mmInput(labels.transomSpacingMm, curtain.transom_spacing,
+                  (mm) => commitCurtain(
+                    { ...curtain, transom_spacing: mm / 1000 }))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="shrink-0 text-[12px] text-slate-600">
+                  {labels.panelMaterial}
+                </span>
+                {materialSelect(labels.panelMaterial,
+                  curtain.panel_material_id,
+                  (id) => commitCurtain(
+                    { ...curtain, panel_material_id: id }))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export default function App(): JSX.Element {
   const sessionRef = useRef<SanadSession | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -1029,7 +1318,48 @@ export default function App(): JSX.Element {
         if (!types.some((ty) => ty.name === preset.name))
           execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
             kind: { family: 'wall', thickness: preset.thickness,
-              material_id: matId.get(preset.material) ?? null } });
+              material_id: matId.get(preset.material) ?? null,
+              // SA-103: the catalog Curtain Wall is a real curtain
+              // grid type, not just a glazing material.
+              ...(preset.key === 'curtain' ? { curtain: {
+                mullion_spacing: 1.5, transom_spacing: 1.2,
+                panel_material_id: matId.get(preset.material) ?? null,
+              } } : {}) } });
+      }
+      // SA-103: default compound exterior wall (finish / structure /
+      // thermal / finish = 285 mm) with its own named materials so
+      // plan bands and 3D layer slabs read clearly from day one.
+      if (!types.some((ty) => ty.name === 'Exterior Compound Wall')) {
+        const layerMats: [string, string, number, string][] = [
+          ['Exterior Plaster', 'finish', 1600, '#e8dcc8'],
+          ['Reinforced Concrete', 'concrete', 2500, '#9aa0a6'],
+          ['Thermal Insulation', 'insulation', 40, '#f2c14e'],
+          ['Gypsum Board', 'gypsum', 900, '#ece7db'],
+        ];
+        for (const [name, category, density, color] of layerMats) {
+          if (!matId.has(name)) {
+            const id = crypto.randomUUID();
+            execute({ type: 'CreateMaterial', id, name, category,
+              density_kg_m3: density,
+              appearance: { color, roughness: 0.9, metalness: 0,
+                opacity: 1, texture_key: null, texture_repeat_m: null } });
+            matId.set(name, id);
+          }
+        }
+        const layers: AssemblyLayer[] = [
+          { material_id: matId.get('Exterior Plaster') ?? null,
+            thickness: 0.02, function: 'finish' },
+          { material_id: matId.get('Reinforced Concrete') ?? null,
+            thickness: 0.2, function: 'structure' },
+          { material_id: matId.get('Thermal Insulation') ?? null,
+            thickness: 0.05, function: 'thermal_air' },
+          { material_id: matId.get('Gypsum Board') ?? null,
+            thickness: 0.015, function: 'finish' },
+        ];
+        execute({ type: 'CreateType', id: crypto.randomUUID(),
+          name: 'Exterior Compound Wall',
+          kind: { family: 'wall', thickness: layerSum(layers),
+            material_id: matId.get('Reinforced Concrete') ?? null, layers } });
       }
       for (const preset of DOOR_PRESETS)
         if (!types.some((ty) => ty.name === preset.name))
@@ -5701,10 +6031,14 @@ export default function App(): JSX.Element {
       suppressClickRef.current = true;
       const type = typeById(finished.typeId);
       if (type?.kind.family === 'wall') {
+        // SA-103: keep layers/curtain — the grip resizes the total
+        // and the structure layer absorbs the delta.
         execute({
           type: 'UpdateTypeKind', id: finished.typeId,
-          kind: { family: 'wall', thickness: finished.thickness,
-            material_id: type.kind.material_id },
+          kind: { ...type.kind, thickness: finished.thickness,
+            ...(type.kind.layers?.length
+              ? { layers: resizeLayers(type.kind.layers, finished.thickness) }
+              : {}) },
         });
       }
     }
@@ -5777,6 +6111,18 @@ export default function App(): JSX.Element {
     const k = selected.kind;
     const rows: [string, string][] = [[t.props.kind, t.kinds[k.kind]]];
     if ('type_id' in k) rows.push([t.props.type, typeById(k.type_id)?.name ?? k.type_id]);
+    // SA-103 assembly summary row (layers / curtain grid).
+    if ('type_id' in k) {
+      const tk = typeById(k.type_id)?.kind;
+      if (tk && isAssemblyKind(tk)) {
+        if (tk.family === 'wall' && tk.curtain)
+          rows.push([t.assembly.curtain,
+            `${Math.round(tk.curtain.mullion_spacing * 1000)} × ${Math.round(tk.curtain.transom_spacing * 1000)} mm`]);
+        else if (tk.layers?.length)
+          rows.push([t.assembly.title,
+            `${tk.layers.length} · ${Math.round(layerSum(tk.layers) * 1000)} mm`]);
+      }
+    }
     if (k.kind === 'wall' || k.kind === 'beam') {
       rows.push([t.props.length, uLen(dist(k.start, k.end))]);
     }
@@ -6114,6 +6460,61 @@ export default function App(): JSX.Element {
     </div>
   );
 
+  // SA-103: assembly editor under Properties for wall/floor/roof/
+  // ceiling types. The Properties thickness field edits the total
+  // only, so resize the layers with it (structure absorbs) instead
+  // of letting the core reject a sum mismatch; all other commands
+  // pass through untouched and core rejections still surface.
+  const selectedAssemblyType = selected && 'type_id' in selected.kind
+    ? typeById(selected.kind.type_id) : undefined;
+  const selectedAssemblyKind = selectedAssemblyType
+    && isAssemblyKind(selectedAssemblyType.kind)
+    ? selectedAssemblyType.kind : null;
+  const executeFromProperties = (command: unknown) => {
+    const cmd = command as { type?: string; kind?: TypeKind };
+    if (cmd?.type === 'UpdateTypeKind' && cmd.kind
+        && isAssemblyKind(cmd.kind) && (cmd.kind.layers?.length ?? 0) > 0
+        && Math.abs(layerSum(cmd.kind.layers!) - cmd.kind.thickness) > 1e-6) {
+      return execute({ ...cmd, kind: { ...cmd.kind,
+        layers: resizeLayers(cmd.kind.layers!, cmd.kind.thickness) } });
+    }
+    return execute(command);
+  };
+  const propertiesPalette = (
+    <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
+      selected={selected} infoRows={selectedInfo} error={error}
+      onExecute={executeFromProperties}
+      onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
+      onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
+      onRenameProject={(name) => execute({ type: 'RenameProject', name })}
+      onAddMaterial={() => setMaterialsOpen(true)}
+      onEditOpeningShape={(id) => {
+        const el = state?.elements.find((e) => e.id === id);
+        const ok = el?.kind;
+        if (ok?.kind === 'wall_opening') {
+          // SA-084: editing reopens the same Sketch tab on the wall face.
+          setOpeningSketchWall(ok.host_wall);
+          setOpeningSketchEdit(id);
+          startSketch('opening');
+          setSketchChains([{ closed: true, pts: openingOutline(ok.shape)
+            .map((pt) => ({ x: ok.offset_along_wall + pt.u,
+              y: ok.sill_height + pt.v })) }]);
+        }
+      }}
+      liveDims={liveDims} onLiveDim={commitLiveDim}
+      activeViewName={activeView ? viewName(activeView) : s.none}
+      scaleLabel={scalePreset.label} />
+  );
+  const propertiesContent = selectedAssemblyType && selectedAssemblyKind ? (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto max-[1100px]:w-72 max-[1100px]:max-w-[85vw] max-[1100px]:flex-none [&>aside]:w-full [&>aside]:shrink-0 [&>aside]:overflow-visible"
+      style={{ background: 'var(--sa-surface)' }}>
+      {propertiesPalette}
+      <AssemblyEditor type={selectedAssemblyType} kind={selectedAssemblyKind}
+        materials={state?.materials ?? []} labels={t.assembly}
+        onExecute={(command) => execute(command)} />
+    </div>
+  ) : propertiesPalette;
+
   const panelContent: Record<PanelId, ReactNode> = {
     browser: (
       <ProjectBrowser s={s} t={t} state={state ?? null} selectedId={selectedId}
@@ -6128,31 +6529,7 @@ export default function App(): JSX.Element {
         onOpen3d={() => { open3d(); setBrowserOpen(false); }}
         activeLevelId={activeLevelId} viewMode={viewMode} hideTitle={!narrow} />
     ),
-    properties: (
-      <PropertiesPalette s={s} t={t} rtl={rtl} state={state ?? null} response={response}
-        selected={selected} infoRows={selectedInfo} error={error}
-        onExecute={(command) => execute(command)}
-        onRenameElement={(id, name) => execute({ type: 'RenameElement', id, name })}
-        onChangeType={(id, typeId) => execute({ type: 'ChangeType', id, type_id: typeId })}
-        onRenameProject={(name) => execute({ type: 'RenameProject', name })}
-        onAddMaterial={() => setMaterialsOpen(true)}
-        onEditOpeningShape={(id) => {
-          const el = state?.elements.find((e) => e.id === id);
-          const ok = el?.kind;
-          if (ok?.kind === 'wall_opening') {
-            // SA-084: editing reopens the same Sketch tab on the wall face.
-            setOpeningSketchWall(ok.host_wall);
-            setOpeningSketchEdit(id);
-            startSketch('opening');
-            setSketchChains([{ closed: true, pts: openingOutline(ok.shape)
-              .map((pt) => ({ x: ok.offset_along_wall + pt.u,
-                y: ok.sill_height + pt.v })) }]);
-          }
-        }}
-        liveDims={liveDims} onLiveDim={commitLiveDim}
-        activeViewName={activeView ? viewName(activeView) : s.none}
-        scaleLabel={scalePreset.label} />
-    ),
+    properties: propertiesContent,
     modify: modifyContent,
   };
   const panelTitle = (id: PanelId): string => (id === 'browser' ? s.browser
@@ -6489,9 +6866,17 @@ export default function App(): JSX.Element {
         <div aria-hidden="true" data-testid="contextual-reserve"
           className="shrink-0" style={{ height: sketchChromeLock.contextualH }} />
       )}
+      {/* SA-103: reserve the contextual bar height when nothing is
+          selected, so selecting an element never shifts the canvas
+          under the cursor (click-up would miss and deselect). */}
+      {hasProject && !selected && !sketchCtx && (
+        <div aria-hidden="true" data-testid="contextual-reserve-idle"
+          className="h-[37px] shrink-0 border-b"
+          style={{ borderColor: 'var(--sa-border)' }} />
+      )}
       {hasProject && selected && (
         <div ref={contextualBarRef}
-          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2 py-1"
+          className="flex h-[37px] shrink-0 items-center gap-1 overflow-x-auto overflow-y-hidden border-b px-2 py-1"
           role="toolbar" aria-label={selected.name}
           style={{ background: 'var(--sa-accent-soft)', borderColor: 'var(--sa-border)',
             color: 'var(--sa-text)' }}>
@@ -7136,7 +7521,71 @@ export default function App(): JSX.Element {
                 // then select the new type for drawing.
                 const key = v.slice('preset:'.length);
                 const newTypeId = crypto.randomUUID();
-                if (toolFamily === 'wall') {
+                if (toolFamily === 'wall' && key === 'compound-exterior') {
+                  // SA-103 compound preset: named layer materials
+                  // created on demand, then the layered type.
+                  const mats = [...(state?.materials ?? [])];
+                  const ensureMat = (name: string, category: string,
+                    density: number, color: string): string => {
+                    const hit = mats.find((m) => m.name === name);
+                    if (hit) return hit.id;
+                    const id = crypto.randomUUID();
+                    execute({ type: 'CreateMaterial', id, name, category,
+                      density_kg_m3: density,
+                      appearance: { color, roughness: 0.9, metalness: 0,
+                        opacity: 1, texture_key: null,
+                        texture_repeat_m: null } });
+                    mats.push({ id, name, category, density_kg_m3: density });
+                    return id;
+                  };
+                  const layers: AssemblyLayer[] = [
+                    { material_id: ensureMat('Exterior Plaster', 'finish', 1600, '#e8dcc8'),
+                      thickness: 0.02, function: 'finish' },
+                    { material_id: ensureMat('Reinforced Concrete', 'concrete', 2500, '#9aa0a6'),
+                      thickness: 0.2, function: 'structure' },
+                    { material_id: ensureMat('Thermal Insulation', 'insulation', 40, '#f2c14e'),
+                      thickness: 0.05, function: 'thermal_air' },
+                    { material_id: ensureMat('Gypsum Board', 'gypsum', 900, '#ece7db'),
+                      thickness: 0.015, function: 'finish' },
+                  ];
+                  execute({ type: 'CreateType', id: newTypeId,
+                    name: 'Exterior Compound Wall',
+                    kind: { family: 'wall', thickness: layerSum(layers),
+                      material_id: layers[1].material_id, layers } });
+                } else if (toolFamily === 'wall' && key === 'curtain-grid') {
+                  // SA-103: create the curtain type, or upgrade an
+                  // existing plain Curtain Wall type with the grid.
+                  const existing = familyTypes.find(
+                    (ty) => ty.name === 'Curtain Wall'
+                      && ty.kind.family === 'wall');
+                  const panelId = curtainPanelMaterial(
+                    state?.materials ?? [], null);
+                  if (existing && existing.kind.family === 'wall') {
+                    if (!existing.kind.curtain)
+                      execute({ type: 'UpdateTypeKind', id: existing.id,
+                        kind: { ...existing.kind, curtain: {
+                          mullion_spacing: 1.5, transom_spacing: 1.2,
+                          panel_material_id: panelId
+                            ?? existing.kind.material_id } } });
+                    setTypeChoice((c) => ({ ...c, wall: existing.id }));
+                    return;
+                  }
+                  let materialId = panelId;
+                  if (!materialId) {
+                    materialId = crypto.randomUUID();
+                    execute({ type: 'CreateMaterial', id: materialId,
+                      name: 'Curtain Wall Glazing', category: 'glass',
+                      density_kg_m3: 1200,
+                      appearance: materialAppearance('Curtain Wall Glazing') });
+                  }
+                  execute({ type: 'CreateType', id: newTypeId,
+                    name: 'Curtain Wall',
+                    kind: { family: 'wall', thickness: 0.05,
+                      material_id: materialId,
+                      curtain: { mullion_spacing: 1.5,
+                        transom_spacing: 1.2,
+                        panel_material_id: materialId } } });
+                } else if (toolFamily === 'wall') {
                   const preset = WALL_PRESETS.find((x) => x.key === key)!;
                   let materialId = state?.materials.find(
                     (m) => m.name === preset.material)?.id ?? null;
@@ -7149,7 +7598,10 @@ export default function App(): JSX.Element {
                   }
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
                     kind: { family: 'wall', thickness: preset.thickness,
-                      material_id: materialId } });
+                      material_id: materialId,
+                      ...(preset.key === 'curtain' ? { curtain: {
+                        mullion_spacing: 1.5, transom_spacing: 1.2,
+                        panel_material_id: materialId } } : {}) } });
                 } else if (toolFamily === 'door') {
                   const preset = DOOR_PRESETS.find((x) => x.key === key)!;
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
@@ -7168,12 +7620,28 @@ export default function App(): JSX.Element {
                 <optgroup label={toolFamily === 'wall' ? 'Wall types' : 'Catalog'}>
                   {(toolFamily === 'wall' ? WALL_PRESETS
                     : toolFamily === 'door' ? DOOR_PRESETS : WINDOW_PRESETS)
-                    .filter((preset) => !familyTypes.some((ty) => ty.name === preset.name))
+                    .filter((preset) => preset.key !== 'curtain'
+                      && !familyTypes.some((ty) => ty.name === preset.name))
                     .map((preset) => (
                       <option key={preset.key} value={`preset:${preset.key}`}>
                         + {preset.name}
                       </option>
                     ))}
+                  {/* SA-103 compound + curtain wall type choices */}
+                  {toolFamily === 'wall'
+                    && !familyTypes.some((ty) =>
+                      ty.name === 'Exterior Compound Wall') && (
+                    <option value="preset:compound-exterior">
+                      + Exterior Compound Wall
+                    </option>
+                  )}
+                  {toolFamily === 'wall'
+                    && !familyTypes.some((ty) => ty.name === 'Curtain Wall'
+                      && ty.kind.family === 'wall' && ty.kind.curtain) && (
+                    <option value="preset:curtain-grid">
+                      + Curtain Wall
+                    </option>
+                  )}
                 </optgroup>
               )}
             </select>
@@ -8033,9 +8501,100 @@ export default function App(): JSX.Element {
                         && !(drag && drag.id === el.id)
                         ? (state!.wall_footprints ?? []).find((f) => f.element_id === el.id)
                         : undefined;
+                      // SA-103: compound walls draw parallel layer
+                      // bands (exterior layer on the left of the wall
+                      // direction); curtain walls draw a glazed band
+                      // with mullion ticks at the grid spacing. The
+                      // core footprint stays as the join outline.
+                      const wallKind = k.kind === 'wall'
+                        ? typeById(k.type_id)?.kind : undefined;
+                      const layers = wallKind?.family === 'wall'
+                        ? (wallKind.layers ?? []) : [];
+                      const curtain = wallKind?.family === 'wall'
+                        ? (wallKind.curtain ?? null) : null;
+                      const wallLen = dist(k.start, k.end) || 1;
+                      const ux = (k.end.x - k.start.x) / wallLen;
+                      const uy = (k.end.y - k.start.y) / wallLen;
+                      const nx = -uy; const ny = ux;
+                      const band = (offA: number, offB: number) => [
+                        { x: k.start.x + nx * offA, y: k.start.y + ny * offA },
+                        { x: k.end.x + nx * offA, y: k.end.y + ny * offA },
+                        { x: k.end.x + nx * offB, y: k.end.y + ny * offB },
+                        { x: k.start.x + nx * offB, y: k.start.y + ny * offB },
+                      ].map((pt) => toScreen(pt))
+                        .map((pt) => `${pt.x},${pt.y}`).join(' ');
+                      const fnColor: Record<LayerFunction, string> = {
+                        structure: '#9aa0a6', substrate: '#d6cdbb',
+                        thermal_air: '#f2c14e', membrane: '#475569',
+                        finish: '#ece7db', core_boundary: '#64748b',
+                      };
+                      const gripScale = gripDrag?.wallId === el.id
+                        && layers.length
+                        ? gripDrag.thickness / layerSum(layers) : 1;
+                      let layerOffset = (layers.length
+                        ? layerSum(layers) : wallThickness(el)) / 2;
+                      const panelMat = curtain?.panel_material_id
+                        ? (state!.materials ?? []).find(
+                            (m) => m.id === curtain.panel_material_id)
+                        : undefined;
                       return (
-                        <g key={itemKey}>
-                          {footprint ? (
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                          {curtain ? (
+                            <>
+                              <polygon
+                                points={band(wallThickness(el) / 2,
+                                  -wallThickness(el) / 2)}
+                                fill={panelMat ? materialColor(panelMat) : '#7fc4d8'}
+                                fillOpacity={0.45}
+                                stroke={isSel ? '#dc2626' : '#0369a1'}
+                                strokeWidth={1.2} strokeLinejoin="round" />
+                              <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                                stroke="#0284c7" strokeWidth={1.4} />
+                              {Array.from({
+                                length: Math.min(200, Math.floor(
+                                  wallLen / curtain.mullion_spacing) + 1),
+                              }, (_, i) => {
+                                const along = Math.min(wallLen,
+                                  i * curtain.mullion_spacing);
+                                const halfTick = Math.max(
+                                  wallThickness(el) / 2, 7 / view.scale);
+                                const cx = k.start.x + ux * along;
+                                const cy = k.start.y + uy * along;
+                                const p1 = toScreen({ x: cx + nx * halfTick,
+                                  y: cy + ny * halfTick });
+                                const p2 = toScreen({ x: cx - nx * halfTick,
+                                  y: cy - ny * halfTick });
+                                return <line key={i} x1={p1.x} y1={p1.y}
+                                  x2={p2.x} y2={p2.y} stroke="#334155"
+                                  strokeWidth={2} />;
+                              })}
+                            </>
+                          ) : layers.length ? (
+                            <>
+                              {layers.map((layer, i) => {
+                                const t = layer.thickness * gripScale;
+                                const pts = band(layerOffset, layerOffset - t);
+                                layerOffset -= t;
+                                const mat = (state!.materials ?? []).find(
+                                  (m) => m.id === layer.material_id);
+                                return (
+                                  <polygon key={i} points={pts}
+                                    fill={mat ? materialColor(mat)
+                                      : fnColor[layer.function]}
+                                    stroke="#475569" strokeWidth={0.6}
+                                    strokeLinejoin="round" />
+                                );
+                              })}
+                              {isSel && (
+                                <polygon
+                                  points={band(wallThickness(el) / 2,
+                                    -wallThickness(el) / 2)}
+                                  fill="#dc2626" fillOpacity={0.18}
+                                  stroke="#dc2626" strokeWidth={1.6}
+                                  strokeLinejoin="round" />
+                              )}
+                            </>
+                          ) : footprint ? (
                             <polygon
                               points={footprint.polygon.map((pt) => toScreen(pt))
                                 .map((pt) => `${pt.x},${pt.y}`).join(' ')}
@@ -8050,6 +8609,14 @@ export default function App(): JSX.Element {
                               strokeWidth={k.kind === 'room_separator' ? 1.6 : thicknessPx}
                               strokeLinecap="square" strokeOpacity={ghost ? 0.55 : 1}
                               strokeDasharray={k.kind === 'room_separator' ? '7 4' : undefined} />
+                          )}
+                          {(curtain || layers.length > 0) && footprint && (
+                            <polygon
+                              points={footprint.polygon.map((pt) => toScreen(pt))
+                                .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                              fill="none"
+                              stroke={isSel ? '#dc2626' : '#0f172a'}
+                              strokeWidth={1} strokeLinejoin="round" />
                           )}
                           {k.kind !== 'room_separator' && (
                             <text x={mid.x} y={mid.y - thicknessPx / 2 - 4} textAnchor="middle" fontSize={11} fill="#475569">

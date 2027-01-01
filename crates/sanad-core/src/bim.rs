@@ -211,16 +211,85 @@ impl RailingStyle {
     }
 }
 
+
+/// SA-103 compound assembly layer function (Revit-like, descriptive
+/// only — no code clause or thermal/structural claim is attached).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerFunction {
+    #[default]
+    Structure,
+    Substrate,
+    ThermalAir,
+    Membrane,
+    Finish,
+    CoreBoundary,
+}
+impl LayerFunction {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Structure => "structure",
+            Self::Substrate => "substrate",
+            Self::ThermalAir => "thermal_air",
+            Self::Membrane => "membrane",
+            Self::Finish => "finish",
+            Self::CoreBoundary => "core_boundary",
+        }
+    }
+    /// IFC4 IfcMaterialLayer category name (descriptive mapping only).
+    pub fn ifc_category(&self) -> &'static str {
+        match self {
+            Self::Structure => "LoadBearing",
+            Self::Substrate => "Substrate",
+            Self::ThermalAir => "Insulation",
+            Self::Membrane => "Membrane",
+            Self::Finish => "Finish",
+            Self::CoreBoundary => "Core",
+        }
+    }
+}
+
+/// SA-103 one layer of a compound wall/floor/roof/ceiling assembly.
+/// Layers are ordered exterior/top first as authored in the UI.
+/// `thickness` on the type remains the total (validated = layer sum)
+/// so joins/openings/hosting geometry is unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyLayer {
+    pub material_id: Option<MaterialId>,
+    pub thickness: Quantity<Length>,
+    #[serde(default)]
+    pub function: LayerFunction,
+}
+
+/// SA-103 curtain-wall grid basics on a wall type: vertical mullions
+/// and horizontal transoms over glazed panels. Descriptive geometry
+/// only; no structural/wind calculation is implied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurtainGrid {
+    pub mullion_spacing: Quantity<Length>,
+    pub transom_spacing: Quantity<Length>,
+    #[serde(default)]
+    pub panel_material_id: Option<MaterialId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum TypeKind {
     Wall {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
+        /// SA-103 compound layers (empty = single-material legacy).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<AssemblyLayer>,
+        /// SA-103 curtain-wall grid (None = solid wall).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curtain: Option<CurtainGrid>,
     },
     Floor {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<AssemblyLayer>,
     },
     Column {
         width: Quantity<Length>,
@@ -274,6 +343,8 @@ pub enum TypeKind {
     Roof {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<AssemblyLayer>,
     },
     Ramp {
         width: Quantity<Length>,
@@ -283,6 +354,8 @@ pub enum TypeKind {
     Ceiling {
         thickness: Quantity<Length>,
         material_id: Option<MaterialId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<AssemblyLayer>,
     },
     /// SA-034 Sanad Component type: catalog key + parametric size.
     Component {
@@ -530,6 +603,40 @@ impl TypeKind {
             TypeKind::Component { .. } => "component",
             TypeKind::Mesh { .. } => "mesh",
             TypeKind::Discipline { .. } => "discipline",
+        }
+    }
+
+    /// SA-103 compound layers for wall/floor/roof/ceiling types.
+    pub fn layers(&self) -> &[AssemblyLayer] {
+        match self {
+            TypeKind::Wall { layers, .. }
+            | TypeKind::Floor { layers, .. }
+            | TypeKind::Roof { layers, .. }
+            | TypeKind::Ceiling { layers, .. } => layers,
+            _ => &[],
+        }
+    }
+    pub fn curtain(&self) -> Option<&CurtainGrid> {
+        match self {
+            TypeKind::Wall { curtain, .. } => curtain.as_ref(),
+            _ => None,
+        }
+    }
+    /// Total assembly thickness: layer sum when compound, else the
+    /// stored thickness (validated equal for compound types).
+    pub fn assembly_thickness(&self) -> Option<f64> {
+        match self {
+            TypeKind::Wall { thickness, layers, .. }
+            | TypeKind::Floor { thickness, layers, .. }
+            | TypeKind::Roof { thickness, layers, .. }
+            | TypeKind::Ceiling { thickness, layers, .. } => Some(
+                if layers.is_empty() {
+                    thickness.value()
+                } else {
+                    layers.iter().map(|l| l.thickness.value()).sum()
+                },
+            ),
+            _ => None,
         }
     }
 
@@ -1076,6 +1183,25 @@ fn err(prefix: &str, detail: impl std::fmt::Display) -> String {
 fn check_name(prefix: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(err(prefix, "name must not be empty or whitespace"));
+    }
+    Ok(())
+}
+
+/// SA-103: compound layers must be positive and sum to the type
+/// total thickness (geometry/hosting use the total unchanged).
+fn check_layers(layers: &[AssemblyLayer], total: f64) -> Result<(), String> {
+    if layers.is_empty() { return Ok(()); }
+    if layers.len() > 32 {
+        return Err(err("type.layers_invalid", "assembly has more than 32 layers"));
+    }
+    let mut sum = 0.0;
+    for layer in layers {
+        check_positive("type.layer_thickness_invalid", "layer thickness", layer.thickness)?;
+        sum += layer.thickness.value();
+    }
+    if (sum - total).abs() > 1e-6 {
+        return Err(err("type.layers_sum_mismatch",
+            format!("layer thicknesses sum to {sum:.6} m but type thickness is {total:.6} m")));
     }
     Ok(())
 }
@@ -1684,11 +1810,19 @@ impl Project {
             check_name("type.name_empty", &element_type.name)?;
             check_parameters("type.parameters_invalid", &element_type.parameters)?;
             match &element_type.kind {
-                TypeKind::Wall { thickness, .. }
-                | TypeKind::Floor { thickness, .. }
-                | TypeKind::Roof { thickness, .. }
-                | TypeKind::Ceiling { thickness, .. } => {
+                TypeKind::Wall { thickness, layers, curtain, .. } => {
                     check_positive("type.thickness_invalid", "thickness", *thickness)?;
+                    check_layers(layers, thickness.value())?;
+                    if let Some(c) = curtain {
+                        check_positive("type.curtain_spacing_invalid", "mullion_spacing", c.mullion_spacing)?;
+                        check_positive("type.curtain_spacing_invalid", "transom_spacing", c.transom_spacing)?;
+                    }
+                }
+                TypeKind::Floor { thickness, layers, .. }
+                | TypeKind::Roof { thickness, layers, .. }
+                | TypeKind::Ceiling { thickness, layers, .. } => {
+                    check_positive("type.thickness_invalid", "thickness", *thickness)?;
+                    check_layers(layers, thickness.value())?;
                 }
                 TypeKind::Mesh { .. } => {}
                 TypeKind::Stair {

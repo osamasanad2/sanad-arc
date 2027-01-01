@@ -2,6 +2,14 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-103 — Compound assemblies + curtain wall basics (BIM depth)
+
+- Kernel: `TypeKind::Wall/Floor/Roof/Ceiling` gain `layers: Vec<AssemblyLayer>` {material, thickness, function structure/substrate/thermal_air/membrane/finish/core_boundary} (serde default, legacy saves unchanged); wall `curtain: Option<CurtainGrid>` {mullion/transom spacing, panel material}. Validation: positive, ≤32, sum == type total (`type.layers_sum_mismatch`); total stays geometry/hosting input so joins/openings/rooms unchanged.
+- Quantities: per-layer Volume lines (net area × layer thickness, openings/joins deduct every layer, add-back distributed ∝ thickness; sums = legacy total); curtain = panel Area + panels/mullions/transoms Count lines, no Volume. Limit: QuantityLine has no label — counts distinguished by order, totals sum them.
+- IFC4: `IFCMATERIALLAYERSET(+USAGE)` per compound type (category from function), curtain `IFCCURTAINWALL(TYPE)` + `SanadCurtainWall` pset; import layer sets (element or type assoc) → layers/materials/functions, curtain pset/default-labelled 1.5m grid; IFCROOF/.CEILING. covering now editable Roof/Ceiling. Panels/mullions not separate elements.
+- Web EN/AR: Assembly layers editor in Properties (presets Exterior wall/Floor/Roof/Ceiling, add/remove/reorder, material/function/thickness, total auto-sync, curtain toggle+spacings), +Exterior Compound Wall/+Curtain Wall type choices, seeded compound type+materials; plan layer bands + curtain ticks; 3D layer prisms with openings cut through, stacked floor/flat-roof/ceiling slabs, curtain panels+bars. Limits: pitched roof outer-layer colour only; compound 3D corners square; exterior = left of wall direction.
+- Checks: cargo workspace **294 passed**; WASM regenerated 5,665,196 B; tsc/build clean; headless Chromium laptop+phone compound draw/select/editor pass, no page errors. Record: `docs/development/tasks/SA-103.md`. Next queued SA-104 constraints/dependency graph + live sections/sheets. Owner visual confirmation pending.
+
 ## SA-102 — Performance architecture (audit roadmap step 2)
 
 - **WASM delta responses**: additive `response_mode:"delta"` + `base_revision`; core diffs render DTO vs last sent state, returns `state_delta` only (catalogs/takeoff lines/`project_json` omitted, totals kept), stale base self-heals to full; new `project_json` op for autosave/export; takeoff cached by revision. 400-wall UpdateElement: **764,955 → 2,465 B/cmd** (~310x), 56.5 → 42.7 ms/cmd native release same run.
