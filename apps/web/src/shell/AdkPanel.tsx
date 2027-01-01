@@ -271,8 +271,8 @@ export default function AdkPanel({ lang, dispatch, onClose }: {
             ))}
             <p className="mt-3 text-xs opacity-70">
               {ar
-                ? 'ينطبق على القطاعات المدمجة وغير النحيفة والمثبتة جانبياً فقط (لا يشمل انبعاج الألواح النحيفة E7 ولا LTB غير المثبت). ليس اعتماداً هندسياً.'
-                : 'Applies to compact, non-slender, laterally braced steel members only (no Section E7 local buckling or unbraced LTB in v1). Not engineering approval.'}
+                ? 'ينطبق على القطاعات المدمجة وغير النحيفة والمثبتة جانبياً فقط (لا يشمل انبعاج الألواح النحيفة E7 ولا LTB غير المثبت). عناصر المشروع تُحسب كمقطع مستطيل مصمت b×d وتعرض القدرات فقط دون أحمال مطبقة. ليس اعتماداً هندسياً.'
+                : 'Applies to compact, non-slender, laterally braced steel members only (no Section E7 local buckling or unbraced LTB in v1). Project members use a solid rectangular b×d section and show capacities only, with no applied demands. Not engineering approval.'}
             </p>
           </div>
         )}
