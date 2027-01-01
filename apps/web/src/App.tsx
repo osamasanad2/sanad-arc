@@ -2967,8 +2967,13 @@ export default function App(): JSX.Element {
   // Every tool dispatches real core commands (one undo step each);
   // pick modes arm on the strip button and complete on canvas clicks.
   const ar = lang === 'ar';
+  const isCorePinned = (id: string): boolean => {
+    const el = (state?.elements ?? []).find((e) => e.id === id);
+    const v = el?.parameters?.['sanad.pinned'] as { value?: unknown } | undefined;
+    return v?.value === true;
+  };
   const guardPinned = (ids: string[]): boolean => {
-    const pinned = ids.filter((id) => controls.assignments[id]?.locked);
+    const pinned = ids.filter((id) => isCorePinned(id) || controls.assignments[id]?.locked);
     if (!pinned.length) return false;
     setHint(ar
       ? `${pinned.length} عنصر مثبّت — فك التثبيت أولًا (أداة التثبيت).`
@@ -3018,7 +3023,8 @@ export default function App(): JSX.Element {
     if (!ids.length) { setHint(s.needSelection); return; }
     if (guardPinned(ids)) return;
     const res = execute({ type: 'ScaleElements', ids, pivot: selectionCentroid(),
-      factor: modifyOpts.scaleFactor, scale_z: modifyOpts.scaleZ });
+      factor: modifyOpts.scaleFactor, scale_z: modifyOpts.scaleZ,
+      new_type_ids: ids.map(() => crypto.randomUUID()) });
     if (res?.status === 'ok')
       setHint(ar ? `تم التحجيم ×${modifyOpts.scaleFactor} ✓`
         : `Scaled ×${modifyOpts.scaleFactor} ✓`);
@@ -3047,16 +3053,22 @@ export default function App(): JSX.Element {
   const togglePin = () => {
     const ids = selectionIdsNow();
     if (!ids.length) { setHint(s.needSelection); return; }
-    const allPinned = ids.every((id) => controls.assignments[id]?.locked);
-    const assignments = { ...controls.assignments };
-    for (const id of ids) assignments[id] = { ...assignments[id], locked: !allPinned };
-    const next = { ...controls, assignments };
-    setControls(next);
-    window.localStorage.setItem(CONTROLS_KEY, JSON.stringify(next));
+    const allPinned = ids.every((id) => isCorePinned(id) || controls.assignments[id]?.locked);
+    // SA-100: Pin lives in the core (sanad.pinned parameter), so it
+    // persists in the project and refuses edits on every client.
+    const res = execute({ type: 'SetPinned', ids, pinned: !allPinned });
+    if (res?.status !== 'ok') return;
+    if (allPinned) {
+      const assignments = { ...controls.assignments };
+      for (const id of ids) assignments[id] = { ...assignments[id], locked: false };
+      const next = { ...controls, assignments };
+      setControls(next);
+      window.localStorage.setItem(CONTROLS_KEY, JSON.stringify(next));
+    }
     setHint(allPinned
       ? (ar ? `فُك تثبيت ${ids.length} عنصر ✓` : `Unpinned ${ids.length} element(s) ✓`)
-      : (ar ? `ثُبّت ${ids.length} عنصر — لن يُنقل أو يُحذف أو يُعدَّل ✓`
-        : `Pinned ${ids.length} element(s) — move/delete/modify will refuse ✓`));
+      : (ar ? `ثُبّت ${ids.length} عنصر في النواة — لن يُنقل أو يُحذف أو يُعدَّل ✓`
+        : `Pinned ${ids.length} element(s) in the core — move/delete/modify will refuse ✓`));
   };
   const createSimilar = () => {
     const el = selectedElements()[0];
@@ -4180,14 +4192,32 @@ export default function App(): JSX.Element {
         setPendingComponent((pc) => pc
           ? { ...pc, rotationDeg: (pc.rotationDeg + 15) % 360 } : pc);
       } else if (!mod && /^[a-z]$/i.test(e.key) && state?.initialized) {
+        // SA-100: longest-match sequences so cmp/mass/sphere/loft/
+        // sweep work (slice(-2) made them dead). An exact match that
+        // is also a prefix of a longer sequence (ma vs mass) waits
+        // briefly for the next key, then fires on timeout.
         const now = Date.now();
-        const seq = keySeqRef.current;
-        seq.buf = now - seq.at < 700 ? (seq.buf + e.key.toLowerCase()).slice(-2) : e.key.toLowerCase();
+        const seq = keySeqRef.current as { buf: string; at: number; timer?: number };
+        if (seq.timer) { window.clearTimeout(seq.timer); seq.timer = undefined; }
+        seq.buf = now - seq.at < 900 ? seq.buf + e.key.toLowerCase() : e.key.toLowerCase();
         seq.at = now;
-        if (seq.buf === 'de') { deleteSelected(); seq.buf = ''; }
-        else if (SHORTCUT_TOOLS[seq.buf]) { activateTool(SHORTCUT_TOOLS[seq.buf]); seq.buf = ''; }
-        else if (SHORTCUT_MODIFY[seq.buf]) {
-          runModifyToolRef.current(SHORTCUT_MODIFY[seq.buf]); seq.buf = '';
+        const allKeys = [...Object.keys(SHORTCUT_TOOLS), ...Object.keys(SHORTCUT_MODIFY), 'de'];
+        const fire = (buf: string): boolean => {
+          if (buf === 'de') { deleteSelected(); return true; }
+          if (SHORTCUT_TOOLS[buf]) { activateTool(SHORTCUT_TOOLS[buf]); return true; }
+          if (SHORTCUT_MODIFY[buf]) { runModifyToolRef.current(SHORTCUT_MODIFY[buf]); return true; }
+          return false;
+        };
+        const isPrefix = allKeys.some((k) => k.length > seq.buf.length && k.startsWith(seq.buf));
+        if (isPrefix) {
+          const pending = seq.buf;
+          seq.timer = window.setTimeout(() => {
+            if (keySeqRef.current.buf === pending && fire(pending)) keySeqRef.current.buf = '';
+          }, 650);
+        } else if (fire(seq.buf)) {
+          seq.buf = '';
+        } else if (!allKeys.some((k) => k.startsWith(seq.buf))) {
+          seq.buf = '';
         }
       }
     };
