@@ -661,7 +661,15 @@ export default function App(): JSX.Element {
   // SA-092 sub-object vertex/edge drag (Rhino-style grips).
   const subDragRef = useRef<{ elementId: string;
     mode: 'vertex' | 'edge'; indices: number[];
-    start: Point; moved: boolean } | null>(null);
+    start: Point; moved: boolean;
+    delta: { x: number; y: number; z: number } } | null>(null);
+  // SA-099: live sub-object drag preview (plan reshapes while dragging,
+  // core commit = one EditMesh on release) + typed delta / axis lock.
+  const [subDragPreview, setSubDragPreview] = useState<{
+    elementId: string; mode: 'vertex' | 'edge'; indices: number[];
+    delta: { x: number; y: number; z: number } } | null>(null);
+  const [subDelta, setSubDelta] = useState({ x: '0', y: '0', z: '0' });
+  const [subAxis, setSubAxis] = useState<'free' | 'x' | 'y'>('free');
   const [pushPull, setPushPull] = useState<{
     elementId: string; face: number; normal: Pt3;
     polygon: Point[]; startPlan: Point; startScreenY: number;
@@ -3574,6 +3582,80 @@ export default function App(): JSX.Element {
       : 'Select a wall face — click a wall to sketch the opening on its face');
   }, [viewMode, openViews, defaults, openPlan, openSitePlan, startSketch, selected, blockSketchEdit, lang]);
   activateToolRef.current = activateTool;
+  // SA-099: Vertex/Edge/Face ALWAYS activate (owner: «الفرتكس والود
+  // مش مفعالات») — with no mesh selected the mode arms and the next
+  // canvas click picks the element; never a silent no-op button.
+  const subObjectPrompt = (m: 'vertex' | 'edge' | 'face',
+    el: ElementState | null): string => {
+    const ar2 = lang === 'ar';
+    const name = m === 'vertex' ? (ar2 ? 'النقطة' : 'Vertex')
+      : m === 'edge' ? (ar2 ? 'الحافة' : 'Edge') : (ar2 ? 'الوجه' : 'Face');
+    if (el?.kind.kind === 'mesh') return ar2
+      ? `${name} مفعّلة على «${el.name}» — اسحب مقبضًا ${m === 'face' ? 'لدفع/سحب الوجه' : 'للتشكيل'} (Shift للإضافة، Esc للخروج)`
+      : `${name} active on “${el.name}” — drag a grip to ${m === 'face' ? 'push/pull the face' : 'reshape'} (Shift adds, Esc exits)`;
+    return ar2
+      ? `${name} مفعّلة — انقر كتلة/مش لاختياره ثم اسحب المقابض (Esc للخروج)`
+      : `${name} active — click a mass/mesh to pick it, then drag its grips (Esc exits)`;
+  };
+  const activateSubObject = (m: 'vertex' | 'edge' | 'face') => {
+    if (sketchCtxRef.current) { blockSketchEdit(); return; }
+    if (meshMode === m) {
+      setMeshMode('object'); setMeshSelection(null); setSubDragPreview(null);
+      setHint(lang === 'ar' ? 'خرجت من تحرير النقطة/الحافة/الوجه'
+        : 'Exited vertex/edge/face editing');
+      return;
+    }
+    setMeshMode(m);
+    if (meshSelection && (meshSelection.mode !== m
+        || meshSelection.elementId !== selectedId)) setMeshSelection(null);
+    setConvertOffer(null);
+    activateTool('select');
+    setHint(subObjectPrompt(m, selected));
+  };
+  const refuseSubObject = (el: ElementState | null) => {
+    const ar2 = lang === 'ar';
+    const msg = !el
+      ? (ar2 ? 'لا عنصر هنا — انقر كتلة/مش لاختياره، أو Esc للخروج من تحرير النقطة/الحافة.'
+        : 'Nothing here — click a mass/mesh to pick it, or Esc to exit vertex/edge editing.')
+      : el.kind.kind === 'component'
+        ? (ar2 ? `«${el.name}» مكون بارامتري — النقطة/الحافة تحتاج مشًا. حوّله إلى مش قابل للتحرير أو اختر كتلة.`
+          : `“${el.name}” is a parametric component — vertex/edge editing needs a mesh. Convert it to an editable mesh or pick a mass.`)
+        : (ar2 ? `«${el.name}» ليس كتلة/مشًا — تحرير النقطة/الحافة يعمل على الكتل والمشات. اختر كتلة أو Esc.`
+          : `“${el.name}” is not a mass/mesh — vertex/edge editing works on masses and meshes. Pick a mass or press Esc.`);
+    pushError('warning', msg, ar2 ? 'تحرير نقطة/حافة' : 'Vertex/edge edit', el?.id);
+    setHint(msg);
+    if (el?.kind.kind === 'component')
+      setConvertOffer({ elementId: el.id, message: msg });
+  };
+  const applySubDelta = () => {
+    const ar2 = lang === 'ar';
+    if (!meshSelection || (meshSelection.mode !== 'vertex'
+        && meshSelection.mode !== 'edge') || !meshSelection.indices.length) {
+      const msg = ar2 ? 'اختر نقطة أو حافة أولًا ثم طبّق الإزاحة.'
+        : 'Pick a vertex or edge first, then apply the delta.';
+      pushError('warning', msg, ar2 ? 'تحرير نقطة/حافة' : 'Vertex/edge edit');
+      setHint(msg); return;
+    }
+    const delta = { x: Number(subDelta.x) || 0, y: Number(subDelta.y) || 0,
+      z: Number(subDelta.z) || 0 };
+    if (!delta.x && !delta.y && !delta.z) {
+      setHint(ar2 ? 'الإزاحة صفر — لم يتغير شيء.' : 'Zero delta — nothing changed.');
+      return;
+    }
+    const res = execute({ type: 'EditMesh', id: meshSelection.elementId,
+      operation: { operation: 'transform_sub_object',
+        selection: { mode: meshSelection.mode, indices: meshSelection.indices },
+        transform: { transform: 'translate', delta } } });
+    if (res?.status === 'ok') {
+      setHint(ar2 ? 'تم التشكيل بالإزاحة المكتوبة ✓ (تراجع واحد يلغيها)'
+        : 'Reshaped by typed delta ✓ (one Undo reverts it)');
+    } else {
+      const msg = res?.message ?? 'Edit rejected by the core.';
+      pushError('error', msg, ar2 ? 'تحرير نقطة/حافة' : 'Vertex/edge edit',
+        meshSelection.elementId);
+      setHint(msg);
+    }
+  };
   const dispatchAction = useCallback((action: string) => {
     setFileMenuOpen(false);
     // SA-088: while sketching only view/navigation/read-only actions
@@ -3893,7 +3975,8 @@ export default function App(): JSX.Element {
       setFaceHover(null); activateTool('select'); return;
     }
     if (meshMode !== 'object') {
-      setMeshMode('object'); setMeshSelection(null);
+      setMeshMode('object'); setMeshSelection(null); setSubDragPreview(null);
+      subDragRef.current = null;
       setHint(lang === 'ar' ? 'خرجت من تحرير النقطة/الحافة/الوجه' : 'Exited vertex/edge/face editing');
       return;
     }
@@ -3925,7 +4008,7 @@ export default function App(): JSX.Element {
     setHint(lang === 'ar' ? 'أُلغي الأمر — أداة التحديد' : 'Command cancelled — Select tool');
   }, [modifyPick, floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
     mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull,
-    sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch]);
+    sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch, meshMode]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -4453,7 +4536,7 @@ export default function App(): JSX.Element {
     }
     if (sketchCtxRef.current) { sketchClick(snap(raw, e.shiftKey), raw); return; }
     // SA-089 double-tap (phone) = double-click edit sketch.
-    if ((tool === 'select' || tool === 'move') && e.detail < 2) {
+    if ((tool === 'select' || tool === 'move') && e.detail < 2 && meshMode === 'object') {
       const hit0 = hitTest(raw);
       const now = Date.now();
       if (hit0 && lastTapRef.current?.id === hit0.id
@@ -4463,40 +4546,13 @@ export default function App(): JSX.Element {
       }
       lastTapRef.current = hit0 ? { id: hit0.id, at: now } : null;
     }
-    if (tool === 'select' && meshMode !== 'object' && selected?.kind.kind === 'mesh') {
-      // SA-033 sub-object pick in plan: nearest vertex / canonical edge /
-      // containing face of the selected mesh; Shift adds to selection.
-      const mk = selected.kind;
-      const tol = Math.max(0.3, 14 / view.scale);
-      let index = -1;
-      if (meshMode === 'vertex') {
-        let best = tol;
-        mk.vertices.forEach((v, i) => {
-          const d = dist(raw, { x: v.x, y: v.y });
-          if (d <= best) { best = d; index = i; }
-        });
-      } else if (meshMode === 'edge') {
-        const edges = (state.meshes ?? []).find((m) => m.element_id === selected.id)?.edges ?? [];
-        let best = tol;
-        edges.forEach(([a, b], i) => {
-          const d = segmentProjection(raw,
-            { x: mk.vertices[a].x, y: mk.vertices[a].y },
-            { x: mk.vertices[b].x, y: mk.vertices[b].y }).d;
-          if (d <= best) { best = d; index = i; }
-        });
-      } else {
-        index = mk.faces.findIndex((f) => pointInPolygon(raw,
-          f.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }))));
-      }
-      if (index >= 0) {
-        setMeshSelection((prev) => {
-          const base = e.shiftKey && prev?.elementId === selected.id && prev.mode === meshMode
-            ? prev.indices : [];
-          return { elementId: selected.id, mode: meshMode,
-            indices: base.includes(index) ? base : [...base, index] };
-        });
-        return;
-      }
+    if (tool === 'select' && meshMode !== 'object') {
+      // Pointer-down already picked/dragged/refused (SA-099); a
+      // click-only event must not fall through to plain selection.
+      if (selected?.kind.kind === 'mesh')
+        setHint(subObjectPrompt(meshMode, selected));
+      else refuseSubObject(hitTest(raw));
+      return;
     }
     // SA-078 armed Modify pick consumes the click first.
     if (modifyPick && handleModifyPick(raw, e.shiftKey)) return;
@@ -5080,61 +5136,86 @@ export default function App(): JSX.Element {
       setHint(null);
       return;
     }
-    // SA-092: grab a vertex/edge grip of the selected mass/mesh and
-    // drag it (Rhino-style); commit one EditMesh on release.
-    if (tool === 'select' && (meshMode === 'vertex' || meshMode === 'edge')
-        && selected?.kind.kind === 'mesh') {
+    // SA-099: Vertex/Edge/Face own the click while active. With a
+    // mesh selected, grab its grip and drag (live preview, one
+    // EditMesh on release). With nothing/other selected, the click
+    // picks the element first — a mass/mesh arms its grips at once,
+    // anything else is refused into the bottom error list with a
+    // convert offer for components. Never silent.
+    if (tool === 'select' && meshMode !== 'object') {
       const { px, py } = eventPoint(e);
       const raw = toPlan(px, py);
-      const mk = selected.kind;
-      const tol = Math.max(0.2, 14 / view.scale);
-      if (meshMode === 'vertex') {
-        let best = -1; let bd = tol;
-        mk.vertices.forEach((v, i) => {
-          const d = dist(raw, { x: v.x, y: v.y });
-          if (d <= bd) { bd = d; best = i; }
-        });
-        if (best >= 0) {
-          const indices = e.shiftKey && meshSelection?.elementId === selected.id
-            ? [...new Set([...meshSelection.indices, best])] : [best];
-          setMeshSelection({ elementId: selected.id, mode: 'vertex', indices });
-          subDragRef.current = { elementId: selected.id, mode: 'vertex',
-            indices, start: raw, moved: false };
-          return;
-        }
-      } else {
-        const edges = (state.meshes ?? [])
-          .find((m) => m.element_id === selected.id)?.edges ?? [];
-        let best = -1; let bd = tol;
-        edges.forEach(([a, b], i) => {
-          const d = segmentProjection(raw,
-            { x: mk.vertices[a].x, y: mk.vertices[a].y },
-            { x: mk.vertices[b].x, y: mk.vertices[b].y }).d;
-          if (d <= bd) { bd = d; best = i; }
-        });
-        if (best >= 0) {
-          const indices = e.shiftKey && meshSelection?.elementId === selected.id
-            ? [...new Set([...meshSelection.indices, best])] : [best];
-          setMeshSelection({ elementId: selected.id, mode: 'edge', indices });
-          subDragRef.current = { elementId: selected.id, mode: 'edge',
-            indices, start: raw, moved: false };
-          return;
-        }
-      }
-    }
-    // SA-092 face mode: click face arms dedicated Push/Pull on it.
-    if (tool === 'select' && meshMode === 'face'
-        && selected?.kind.kind === 'mesh') {
-      const { px, py } = eventPoint(e);
-      const hit = pickPushPullFace(toPlan(px, py));
-      if (hit && !hit.comp && hit.elementId === selected.id) {
-        activateTool('pushPull');
-        setMeshSelection({ elementId: hit.elementId, mode: 'face',
-          indices: [hit.face] });
-        setFaceHover({ elementId: hit.elementId, face: hit.face,
-          polygon: hit.polygon, label: 'Face' });
+      suppressClickRef.current = true;
+      if (meshMode === 'face') {
+        const hit = pickPushPullFace(raw);
+        if (hit) {
+          setSelection([hit.elementId]);
+          activateTool('pushPull');
+          if (!hit.comp) {
+            setMeshMode('face');
+            setMeshSelection({ elementId: hit.elementId, mode: 'face',
+              indices: [hit.face] });
+          } else { setMeshMode('object'); setMeshSelection(null); }
+          setFaceHover({ elementId: hit.elementId, face: hit.face,
+            polygon: hit.polygon, comp: hit.comp, param: hit.param,
+            label: hit.label ?? 'Face' });
+          setHint(lang === 'ar'
+            ? 'اختر الوجه — اسحب أو اكتب مسافة + Enter (Esc للإلغاء)'
+            : 'Select a face — drag it or type a distance + Enter (Esc cancels)');
+        } else refuseSubObject(hitTest(raw));
         return;
       }
+      const mode = meshMode;
+      const gripIndex = (el: ElementState): number => {
+        if (el.kind.kind !== 'mesh') return -1;
+        const mk = el.kind;
+        const tol = Math.max(0.25, 18 / view.scale);
+        let best = -1; let bd = tol;
+        if (mode === 'vertex') {
+          mk.vertices.forEach((v, i) => {
+            const d = dist(raw, { x: v.x, y: v.y });
+            if (d <= bd) { bd = d; best = i; }
+          });
+        } else {
+          const edges = (state.meshes ?? [])
+            .find((m) => m.element_id === el.id)?.edges ?? [];
+          edges.forEach(([a, b], i) => {
+            const d = segmentProjection(raw,
+              { x: mk.vertices[a].x, y: mk.vertices[a].y },
+              { x: mk.vertices[b].x, y: mk.vertices[b].y }).d;
+            if (d <= bd) { bd = d; best = i; }
+          });
+        }
+        return best;
+      };
+      const target = selected?.kind.kind === 'mesh' ? selected : hitTest(raw);
+      if (!target || target.kind.kind !== 'mesh') {
+        if (target) setSelection([target.id]);
+        refuseSubObject(target);
+        return;
+      }
+      if (target.id !== selectedId) {
+        setSelection([target.id]);
+        setMeshSelection(null);
+        setConvertOffer(null);
+      }
+      const index = gripIndex(target);
+      if (index < 0) {
+        setHint(subObjectPrompt(mode, target));
+        return;
+      }
+      const indices = e.shiftKey && meshSelection?.elementId === target.id
+        && meshSelection.mode === mode
+        ? [...new Set([...meshSelection.indices, index])] : [index];
+      setMeshSelection({ elementId: target.id, mode, indices });
+      subDragRef.current = { elementId: target.id, mode, indices,
+        start: raw, moved: false, delta: { x: 0, y: 0, z: 0 } };
+      setSubDragPreview({ elementId: target.id, mode, indices,
+        delta: { x: 0, y: 0, z: 0 } });
+      setHint(lang === 'ar'
+        ? `اسحب ${mode === 'vertex' ? 'النقطة' : 'الحافة'} للتشكيل — Shift للإضافة، Esc للخروج`
+        : `Drag the ${mode} to reshape — Shift adds more, Esc exits`);
+      return;
     }
     // SA-020: drag editing with select/move/copy tools (left button).
     if (tool !== 'select' && tool !== 'move' && tool !== 'copy') return;
@@ -5240,11 +5321,21 @@ export default function App(): JSX.Element {
     if (subDragRef.current) {
       const raw = toPlan(px, py);
       const d = subDragRef.current;
-      if (dist(raw, d.start) > 0.01) d.moved = true;
+      let delta = { x: raw.x - d.start.x, y: raw.y - d.start.y, z: 0 };
+      if (subAxis === 'x' || (ortho && Math.abs(delta.x) >= Math.abs(delta.y)))
+        delta = { ...delta, y: 0 };
+      else if (subAxis === 'y' || ortho) delta = { ...delta, x: 0 };
+      if (snapGrid) delta = { ...delta,
+        x: Math.round(delta.x * 20) / 20, y: Math.round(delta.y * 20) / 20 };
+      d.delta = delta;
+      if (Math.hypot(delta.x, delta.y) > 0.01) d.moved = true;
+      setSubDragPreview({ elementId: d.elementId, mode: d.mode,
+        indices: d.indices, delta });
+      setSubDelta({ x: String(delta.x), y: String(delta.y), z: '0' });
       setCursor(raw);
       setHint(lang === 'ar'
-        ? `سحب ${d.mode === 'vertex' ? 'نقطة' : 'حافة'}: Δ ${(raw.x - d.start.x).toFixed(2)}, ${(raw.y - d.start.y).toFixed(2)} م`
-        : `Drag ${d.mode}: Δ ${(raw.x - d.start.x).toFixed(2)}, ${(raw.y - d.start.y).toFixed(2)} m`);
+        ? `سحب ${d.mode === 'vertex' ? 'نقطة' : 'حافة'}: Δ ${delta.x.toFixed(2)}, ${delta.y.toFixed(2)} م — حرّر للتثبيت`
+        : `Drag ${d.mode}: Δ ${delta.x.toFixed(2)}, ${delta.y.toFixed(2)} m — release to commit`);
       return;
     }
     if (sketchDragRef.current) {
@@ -5398,27 +5489,23 @@ export default function App(): JSX.Element {
     }
     setCursor(snap(raw, e.shiftKey));
   }
-  function onMouseUp(e?: React.PointerEvent): void {
+  function onMouseUp(_e?: React.PointerEvent): void {
     if (subDragRef.current) {
       const d = subDragRef.current;
       subDragRef.current = null;
-      if (d.moved && e) {
-        const { px, py } = eventPoint(e);
-        const raw = toPlan(px, py);
-        let delta = { x: raw.x - d.start.x, y: raw.y - d.start.y, z: 0 };
-        if (ortho) delta = Math.abs(delta.x) >= Math.abs(delta.y)
-          ? { ...delta, y: 0 } : { ...delta, x: 0 };
-        if (snapGrid) delta = { ...delta,
-          x: Math.round(delta.x * 20) / 20, y: Math.round(delta.y * 20) / 20 };
+      setSubDragPreview(null);
+      suppressClickRef.current = true;
+      if (d.moved) {
         const res = execute({ type: 'EditMesh', id: d.elementId,
           operation: { operation: 'transform_sub_object',
             selection: { mode: d.mode, indices: d.indices },
-            transform: { transform: 'translate', delta } } });
+            transform: { transform: 'translate', delta: d.delta } } });
         if (res?.status === 'ok') {
-          suppressClickRef.current = true;
-          setHint(lang === 'ar' ? 'تم تشكيل العنصر ✓' : 'Reshaped ✓');
+          setHint(lang === 'ar'
+            ? `تم تشكيل ${d.mode === 'vertex' ? 'النقطة' : 'الحافة'} ✓ — اسحب أخرى أو Esc (تراجع واحد يلغيها)`
+            : `${d.mode === 'vertex' ? 'Vertex' : 'Edge'} reshaped ✓ — drag another or Esc (one Undo reverts it)`);
         } else {
-          const msg = res?.message ?? 'Edit rejected';
+          const msg = res?.message ?? 'Edit rejected by the core.';
           pushError('error', msg, lang === 'ar' ? 'تحرير نقطة/حافة' : 'Vertex/edge edit', d.elementId);
           setHint(msg);
         }
@@ -5815,24 +5902,20 @@ export default function App(): JSX.Element {
         </button>
         {(['vertex', 'edge', 'face'] as const).map((m) => (
           <button key={m} type="button" data-testid={`subobject-${m}`}
+            data-active={meshMode === m ? 'true' : 'false'}
             aria-pressed={meshMode === m}
             title={lang === 'ar'
-              ? `تحرير ${m === 'vertex' ? 'النقطة' : m === 'edge' ? 'الحافة' : 'الوجه'} — حدّد كتلة ثم اسحب`
-              : `Edit ${m} — select a mass, then drag`}
-            onClick={() => {
-              if (selected?.kind.kind !== 'mesh') {
-                setHint(lang === 'ar'
-                  ? 'حدّد كتلة/مش أولًا ثم اسحب النقطة أو الحافة أو الوجه'
-                  : 'Select a mass/mesh first, then drag a vertex, edge or face');
-                return;
-              }
-              setMeshMode(meshMode === m ? 'object' : m);
-              if (meshMode === m) setMeshSelection(null);
-              activateTool('select');
-            }}
-            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${meshMode === m ? 'bg-sky-600 font-medium text-white' : 'text-slate-700 hover:bg-slate-200'}`}>
+              ? `تحرير ${m === 'vertex' ? 'النقطة Vertex' : m === 'edge' ? 'الحافة Edge' : 'الوجه Face'} — فعّل ثم انقر كتلة واسحب المقابض`
+              : `Edit ${m} — activate, click a mass/mesh, drag its grips`}
+            onClick={() => activateSubObject(m)}
+            style={meshMode === m
+              ? { background: '#0284c7', color: '#ffffff' }
+              : { background: '#e0f2fe', color: '#0c4a6e' }}
+            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] font-semibold ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'}`}>
             {m === 'vertex' ? '•' : m === 'edge' ? '╱' : '▣'}{' '}
-            {lang === 'ar' ? (m === 'vertex' ? 'نقطة' : m === 'edge' ? 'حافة' : 'وجه') : m}
+            {lang === 'ar'
+              ? (m === 'vertex' ? 'نقطة Vertex' : m === 'edge' ? 'حافة Edge' : 'وجه Face')
+              : (m === 'vertex' ? 'Vertex' : m === 'edge' ? 'Edge' : 'Face')}
           </button>
         ))}
       </div>
@@ -6438,6 +6521,93 @@ export default function App(): JSX.Element {
           </div>
         );
       })()}
+      {/* SA-099 Vertex/Edge/Face options: visible activation, prompt,
+          typed delta + axis lock, convert offer, exit. Status area. */}
+      {meshMode !== 'object' && hasProject && tool === 'select' && (
+        <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-2xl border border-sky-300/70 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
+          role="toolbar" dir={rtl ? 'rtl' : 'ltr'}
+          aria-label={lang === 'ar' ? 'تحرير نقطة/حافة/وجه' : 'Vertex/edge/face editing'}
+          data-testid="subobject-options">
+          <span className="font-bold text-sky-800" data-testid="subobject-status">
+            {meshMode === 'vertex'
+              ? (lang === 'ar' ? '• نقطة Vertex مفعّلة' : '• Vertex active')
+              : meshMode === 'edge'
+                ? (lang === 'ar' ? '╱ حافة Edge مفعّلة' : '╱ Edge active')
+                : (lang === 'ar' ? '▣ وجه Face مفعّلة' : '▣ Face active')}
+          </span>
+          <span className="text-slate-600">
+            {selected?.kind.kind === 'mesh'
+              ? (meshSelection?.indices.length
+                ? (lang === 'ar'
+                  ? `${meshSelection.indices.length} محدد على «${selected.name}» — اسحب أو اكتب Δ وطبّق`
+                  : `${meshSelection.indices.length} selected on “${selected.name}” — drag, or type Δ and Apply`)
+                : subObjectPrompt(meshMode, selected))
+              : subObjectPrompt(meshMode, null)}
+          </span>
+          {(meshMode === 'vertex' || meshMode === 'edge') && (
+            <span className="flex flex-wrap items-center gap-1.5" dir="ltr">
+              {(['x', 'y', 'z'] as const).map((ax) => (
+                <label key={ax} className="flex items-center gap-1">
+                  Δ{ax.toUpperCase()}
+                  <input type="number" step="0.05" value={subDelta[ax]}
+                    data-testid={`sub-delta-${ax}`}
+                    aria-label={`Delta ${ax.toUpperCase()} metres`}
+                    onChange={(e) => setSubDelta((d) => ({ ...d, [ax]: e.target.value }))}
+                    className="w-16 rounded border border-slate-300 px-1.5 py-0.5" />
+                </label>
+              ))}
+              <span className="flex gap-1" role="group"
+                aria-label={lang === 'ar' ? 'قفل المحور' : 'Axis lock'}>
+                {(['free', 'x', 'y'] as const).map((ax) => (
+                  <button key={ax} type="button" data-testid={`sub-axis-${ax}`}
+                    aria-pressed={subAxis === ax} onClick={() => setSubAxis(ax)}
+                    className={`rounded-full px-2 py-0.5 font-semibold ${subAxis === ax ? 'bg-sky-600 text-white' : 'bg-slate-100 hover:bg-slate-200'}`}>
+                    {ax === 'free' ? (lang === 'ar' ? 'حر' : 'Free') : ax.toUpperCase()}
+                  </button>
+                ))}
+              </span>
+              <button type="button" data-testid="sub-delta-apply"
+                onClick={applySubDelta}
+                className="rounded-full bg-sky-600 px-3 py-0.5 font-bold text-white">
+                {lang === 'ar' ? 'طبّق Δ' : 'Apply Δ'}
+              </button>
+            </span>
+          )}
+          {convertOffer && selected?.kind.kind === 'component' && (
+            <span className="flex flex-wrap items-center gap-1.5 rounded-xl bg-amber-50 px-2 py-1 text-amber-900"
+              data-testid="sub-convert-offer">
+              <span>{lang === 'ar'
+                ? 'حوّل هذا المكون إلى مش قابل لتحرير النقطة/الحافة؟'
+                : 'Convert this component to a vertex/edge-editable mesh?'}</span>
+              <button type="button" data-testid="sub-convert-yes"
+                className="rounded-full bg-amber-600 px-2.5 py-0.5 font-bold text-white"
+                onClick={() => {
+                  const el = state?.elements.find(
+                    (x) => x.id === convertOffer.elementId);
+                  setConvertOffer(null);
+                  if (el) {
+                    applyExplode(el);
+                    setHint(lang === 'ar'
+                      ? 'تم التحويل إلى مش — انقر جزءًا ثم اسحب مقابضه'
+                      : 'Converted to mesh — click a part, then drag its grips');
+                  }
+                }}>
+                {lang === 'ar' ? 'حوّل إلى مش' : 'Convert to mesh'}
+              </button>
+              <button type="button" data-testid="sub-convert-no"
+                className="rounded-full border border-amber-300 px-2.5 py-0.5 font-semibold"
+                onClick={() => setConvertOffer(null)}>
+                {lang === 'ar' ? 'إبقاء المكون' : 'Keep component'}
+              </button>
+            </span>
+          )}
+          <button type="button" data-testid="subobject-exit"
+            onClick={() => activateSubObject(meshMode)}
+            className="rounded-full border border-slate-300 px-2.5 py-0.5 font-semibold">
+            {lang === 'ar' ? 'خروج Esc' : 'Exit Esc'}
+          </button>
+        </div>
+      )}
       {modifyPanel && hasProject && (
         <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
           role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
@@ -6939,7 +7109,7 @@ export default function App(): JSX.Element {
         <MeshPanel element={selected}
           computed={(state?.meshes ?? []).find((m) => m.element_id === selected.id)}
           mode={meshMode} selection={meshSelection} rtl={rtl}
-          onMode={(m) => { setMeshMode(m); if (m === 'object') setMeshSelection(null); }}
+          onMode={(m) => { if (m === 'object') { setMeshMode('object'); setMeshSelection(null); setSubDragPreview(null); } else if (meshMode !== m) activateSubObject(m); }}
           onEdit={(operation: MeshOperation) => {
             execute({ type: 'EditMesh', id: selected.id, operation });
             setMeshSelection(null);
@@ -7437,13 +7607,35 @@ export default function App(): JSX.Element {
                       ? 'اكتب مسافة + Enter للدفع/السحب الدقيق، أو اسحب الوجه، Esc للإلغاء'
                       : 'Type a distance + Enter for exact Push/Pull, or drag the face. Esc cancels.');
                   }}
+                  onSubObjectPick={(id) => {
+                    const el = id
+                      ? state?.elements.find((x) => x.id === id) ?? null : null;
+                    if (el) setSelection([el.id]);
+                    if (el?.kind.kind === 'mesh') {
+                      setMeshSelection(null); setConvertOffer(null);
+                      setHint(subObjectPrompt(
+                        meshMode === 'object' ? 'vertex' : meshMode, el));
+                    } else refuseSubObject(el);
+                  }}
                   onMeshDrag={(id, delta, indices) => {
-                    if (meshSelection && meshSelection.elementId === id) {
-                      execute({ type: 'EditMesh', id, operation: {
-                        operation: 'transform_sub_object',
-                        selection: { mode: meshSelection.mode,
-                          indices: indices ?? meshSelection.indices },
-                        transform: { transform: 'translate', delta } } });
+                    if (!meshSelection || meshSelection.elementId !== id) {
+                      refuseSubObject(state?.elements.find((x) => x.id === id) ?? null);
+                      return;
+                    }
+                    const res = execute({ type: 'EditMesh', id, operation: {
+                      operation: 'transform_sub_object',
+                      selection: { mode: meshSelection.mode,
+                        indices: indices ?? meshSelection.indices },
+                      transform: { transform: 'translate', delta } } });
+                    if (res?.status === 'ok') {
+                      setHint(lang === 'ar'
+                        ? 'تم التشكيل في 3D ✓ — اسحب مقبضًا آخر أو Esc (تراجع واحد يلغيها)'
+                        : 'Reshaped in 3D ✓ — drag another grip or Esc (one Undo reverts it)');
+                    } else {
+                      const msg = res?.message ?? 'Edit rejected by the core.';
+                      pushError('error', msg,
+                        lang === 'ar' ? 'تحرير نقطة/حافة' : 'Vertex/edge edit', id);
+                      setHint(msg);
                     }
                   }} />
               </Suspense>
@@ -7697,11 +7889,29 @@ export default function App(): JSX.Element {
                       const computed = (state!.meshes ?? []).find((m) => m.element_id === el.id);
                       const selIdx = isSel && meshSelection?.elementId === el.id
                         ? meshSelection.indices : [];
+                      // SA-099 live drag preview: moved vertices (or
+                      // edge endpoints) offset by the drag delta.
+                      const pv = subDragPreview?.elementId === el.id
+                        ? subDragPreview : null;
+                      const movedVerts = new Set<number>();
+                      if (pv) {
+                        if (pv.mode === 'vertex') pv.indices.forEach((i) => movedVerts.add(i));
+                        else (computed?.edges ?? []).forEach(([a, b], ei) => {
+                          if (pv.indices.includes(ei)) { movedVerts.add(a); movedVerts.add(b); }
+                        });
+                      }
+                      const vPt = (vi: number) => {
+                        const v = k.vertices[vi];
+                        const o = pv && movedVerts.has(vi) ? pv.delta : { x: 0, y: 0 };
+                        return toScreen({ x: v.x + o.x, y: v.y + o.y });
+                      };
+                      const gripsOn = isSel && meshMode !== 'object';
                       return (
-                        <g key={itemKey} opacity={ghost ? 0.55 : 1}>
+                        <g key={itemKey} opacity={ghost ? 0.55 : 1}
+                          data-testid={gripsOn ? 'subobject-grips' : undefined}>
                           {k.faces.map((f, fi) => (
                             <polygon key={fi}
-                              points={f.map((i) => toScreen({ x: k.vertices[i].x, y: k.vertices[i].y }))
+                              points={f.map((i) => vPt(i))
                                 .map((pt) => `${pt.x},${pt.y}`).join(' ')}
                               fill={isSel && meshMode === 'face' && selIdx.includes(fi)
                                 ? '#f59e0b' : paintedColor(el) ?? '#38bdf8'}
@@ -7709,17 +7919,23 @@ export default function App(): JSX.Element {
                               stroke={isSel ? '#dc2626' : '#0369a1'} strokeWidth={0.8} />
                           ))}
                           {(computed?.edges ?? []).map(([a, b], ei) => {
-                            const pa = toScreen({ x: k.vertices[a].x, y: k.vertices[a].y });
-                            const pb = toScreen({ x: k.vertices[b].x, y: k.vertices[b].y });
+                            const pa = vPt(a); const pb = vPt(b);
                             const hot = isSel && meshMode === 'edge' && selIdx.includes(ei);
                             return <line key={`e${ei}`} x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
-                              stroke={hot ? '#f59e0b' : '#0369a1'} strokeWidth={hot ? 3 : 1} />;
+                              data-testid={gripsOn && meshMode === 'edge' ? `edge-grip-${ei}` : undefined}
+                              stroke={hot ? '#f59e0b' : meshMode === 'edge' && isSel ? '#0284c7' : '#0369a1'}
+                              strokeWidth={hot ? 5 : meshMode === 'edge' && isSel ? 3 : 1}
+                              strokeLinecap="round" />;
                           })}
-                          {isSel && k.vertices.map((v, vi) => {
-                            const pt = toScreen({ x: v.x, y: v.y });
+                          {isSel && k.vertices.map((_v, vi) => {
+                            const pt = vPt(vi);
                             const hot = meshMode === 'vertex' && selIdx.includes(vi);
-                            return <circle key={`v${vi}`} cx={pt.x} cy={pt.y} r={hot ? 5 : 3}
-                              fill={hot ? '#f59e0b' : '#ffffff'} stroke="#0369a1" strokeWidth={1.4} />;
+                            return <circle key={`v${vi}`} cx={pt.x} cy={pt.y}
+                              data-testid={gripsOn && meshMode === 'vertex' ? `vertex-grip-${vi}` : undefined}
+                              r={hot ? 9 : meshMode === 'vertex' ? 7 : 3}
+                              fill={hot ? '#f59e0b' : '#ffffff'}
+                              stroke={meshMode === 'vertex' ? '#0284c7' : '#0369a1'}
+                              strokeWidth={meshMode === 'vertex' ? 2.4 : 1.4} />;
                           })}
                         </g>
                       );
