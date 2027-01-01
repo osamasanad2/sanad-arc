@@ -463,7 +463,9 @@ mod tests {
             name: "Wall 200".into(),
             kind: TypeKind::Wall {
                 thickness: len(0.2),
-                material_id: None
+                material_id: None,
+                layers: Vec::new(),
+                curtain: None,
             },
             parameters: Parameters::new()
         });

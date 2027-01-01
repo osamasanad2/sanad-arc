@@ -46,6 +46,8 @@ fn exported_ifc_reimports_as_editable_bim() {
             TypeKind::Wall {
                 thickness: len(0.2),
                 material_id: None,
+                layers: Vec::new(),
+                curtain: None,
             },
         ),
         (

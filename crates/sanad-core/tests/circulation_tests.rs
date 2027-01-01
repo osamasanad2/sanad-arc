@@ -73,6 +73,7 @@ fn setup() -> CommandHistory {
             TypeKind::Roof {
                 thickness: q(0.2),
                 material_id: None,
+                layers: Vec::new(),
             },
         ),
         (
@@ -90,6 +91,7 @@ fn setup() -> CommandHistory {
             TypeKind::Ceiling {
                 thickness: q(0.05),
                 material_id: None,
+                layers: Vec::new(),
             },
         ),
     ] {

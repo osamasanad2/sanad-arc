@@ -6,6 +6,16 @@
 //! deducted; height-mismatched overlaps deduct only the shared
 //! height). Hosted openings deduct from their host wall. Floor/column
 //! intersections remain gross. Rooms contribute derived area/count.
+//!
+//! SA-103 compound assemblies: a wall/floor/roof/ceiling type with
+//! layers emits one Volume line per layer (net area × layer
+//! thickness, layer's own material, in layer order) INSTEAD of the
+//! single-material volume, so grouped totals never double count;
+//! Length/Area lines are unchanged. A curtain wall type instead
+//! emits Length, panel Area (panel material) and panel/mullion/
+//! transom Count lines, with no Volume (a solid volume would
+//! misrepresent a glazed grid). Curtain takes precedence if a type
+//! somehow carries both layers and a curtain grid.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,7 +23,9 @@ use uuid::Uuid;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bim::{polygon_signed_area, ElementKind, MaterialId, TypeId, TypeKind};
+use crate::bim::{
+    polygon_signed_area, AssemblyLayer, ElementKind, MaterialId, TypeId, TypeKind,
+};
 use crate::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
 use crate::components::ComponentComputed;
 use crate::disciplines::DisciplineComputed;
@@ -67,6 +79,62 @@ fn line(
     }
 }
 
+
+/// SA-103: volume lines for a possibly-compound assembly.
+///
+/// Legacy (no layers): exactly the historical single Volume line
+/// with the type material and `legacy_volume`. Compound: one Volume
+/// line per layer, in layer order, `net_area × layer thickness`
+/// with the layer's material — the single-material line is NOT also
+/// emitted, so `takeoff_totals` sums to the assembly volume once
+/// (layers sharing a material correctly aggregate). Layer function
+/// is not representable on `QuantityLine`; order + material are the
+/// identity available to consumers.
+///
+/// `extra_volume` is a whole-assembly volume correction that is not
+/// `net_area × thickness` (the wall join height-mismatch add-back).
+/// It is distributed across layers in proportion to layer thickness,
+/// so layer volumes still sum to the legacy total exactly.
+#[allow(clippy::too_many_arguments)]
+fn push_volume_lines(
+    lines: &mut Vec<QuantityLine>,
+    id: ElementId,
+    type_id: Option<TypeId>,
+    material_id: Option<MaterialId>,
+    layers: &[AssemblyLayer],
+    net_area: f64,
+    extra_volume: f64,
+    legacy_volume: f64,
+) {
+    if layers.is_empty() {
+        lines.push(line(id, type_id, material_id, Measure::Volume, legacy_volume));
+        return;
+    }
+    let total: f64 = layers.iter().map(|l| l.thickness.value()).sum();
+    for layer in layers {
+        let t = layer.thickness.value();
+        let share = if total > 0.0 { extra_volume * t / total } else { 0.0 };
+        lines.push(line(
+            id,
+            type_id,
+            layer.material_id,
+            Measure::Volume,
+            net_area * t + share,
+        ));
+    }
+}
+
+/// SA-103 curtain grid cells along one span: whole bays/rows needed
+/// to cover `span` at `spacing` (a partial last bay still needs a
+/// panel). The 1e-9 tolerance keeps an exact multiple (6 m at
+/// 1.5 m spacing) at 4 cells despite float dust. Assumes a validated
+/// project (spacing > 0); degenerate spans yield 0 cells.
+fn curtain_cells(span: f64, spacing: f64) -> f64 {
+    if span <= 0.0 || spacing <= 0.0 {
+        return 0.0;
+    }
+    ((span / spacing) - 1e-9).ceil().max(1.0)
+}
 
 /// SA-096: derived data shared by every element in one takeoff.
 /// Built once per `project_takeoff` call. Previously each wall
@@ -221,14 +289,59 @@ fn element_quantities_with(
             };
             let net_area = eff_length * height - openings_area;
             lines.push(line(id, type_id, material_id, Measure::Length, eff_length));
-            lines.push(line(id, type_id, material_id, Measure::Area, net_area));
-            lines.push(line(
-                id,
-                type_id,
-                material_id,
-                Measure::Volume,
-                net_area * thickness + add_back,
-            ));
+            if let Some(grid) = element_type.and_then(|t| t.kind.curtain()) {
+                // SA-103 curtain wall: no Volume (solid volume would
+                // misrepresent a glazed grid) and no layer volumes
+                // even if layers are also present — curtain wins.
+                // The single Area line IS the panel area: net wall
+                // area (join/opening deducted as usual) attributed
+                // to the panel material, so totals do not double
+                // count a generic area plus a panel area.
+                // Count lines follow in fixed order panels, mullions,
+                // transoms, all with the panel material (the only
+                // material slot the grid carries). `QuantityLine`
+                // has no label field, so that order is the only
+                // distinction on the element's own lines, and
+                // `takeoff_totals` (grouped by type/material/measure)
+                // sums the three counts together — consumers needing
+                // the split must read the element lines.
+                // Counts are gross grid counts from the join-deducted
+                // effective length and the wall height: bays =
+                // ceil(eff_length / mullion_spacing), rows =
+                // ceil(height / transom_spacing), panels = bays×rows,
+                // mullions = bays+1 full-height verticals and
+                // transoms = rows+1 full-width horizontals (perimeter
+                // members included; members are not split into
+                // per-cell segments). Hosted openings reduce panel
+                // area but do not reduce the grid counts.
+                let panel_material = grid.panel_material_id;
+                lines.push(line(id, type_id, panel_material, Measure::Area, net_area));
+                let bays = curtain_cells(eff_length, grid.mullion_spacing.value());
+                let rows = curtain_cells(height, grid.transom_spacing.value());
+                let (panels, mullions, transoms) = if bays > 0.0 && rows > 0.0 {
+                    (bays * rows, bays + 1.0, rows + 1.0)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                for count in [panels, mullions, transoms] {
+                    lines.push(line(id, type_id, panel_material, Measure::Count, count));
+                }
+            } else {
+                lines.push(line(id, type_id, material_id, Measure::Area, net_area));
+                // Net area already deducts hosted openings and the
+                // join overlap; add_back (height-mismatched join
+                // correction) is shared across layers by thickness.
+                push_volume_lines(
+                    &mut lines,
+                    id,
+                    type_id,
+                    material_id,
+                    element_type.map(|t| t.kind.layers()).unwrap_or(&[]),
+                    net_area,
+                    add_back,
+                    net_area * thickness + add_back,
+                );
+            }
         }
         ElementKind::Floor { boundary, .. } => {
             let area = polygon_signed_area(boundary).abs();
@@ -241,13 +354,17 @@ fn element_quantities_with(
             };
             lines.push(line(id, type_id, material_id, Measure::Length, perimeter));
             lines.push(line(id, type_id, material_id, Measure::Area, area));
-            lines.push(line(
+            // SA-103: per-layer volumes over the floor area when compound.
+            push_volume_lines(
+                &mut lines,
                 id,
                 type_id,
                 material_id,
-                Measure::Volume,
+                element_type.map(|t| t.kind.layers()).unwrap_or(&[]),
+                area,
+                0.0,
                 area * thickness,
-            ));
+            );
         }
         ElementKind::Column { .. } => {
             let height = project.column_height(id).unwrap_or(0.0);
@@ -325,7 +442,19 @@ fn element_quantities_with(
                     Measure::Area,
                     c.surface_area_m2,
                 ));
-                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+                // SA-103: per-layer volumes over the sloped surface
+                // area when compound (legacy volume is surface ×
+                // total thickness, so layer volumes sum to it).
+                push_volume_lines(
+                    &mut lines,
+                    id,
+                    type_id,
+                    material_id,
+                    element_type.map(|t| t.kind.layers()).unwrap_or(&[]),
+                    c.surface_area_m2,
+                    0.0,
+                    c.volume_m3,
+                );
             }
         }
         ElementKind::Ramp { .. } => {
@@ -360,7 +489,18 @@ fn element_quantities_with(
                     c.perimeter_m,
                 ));
                 lines.push(line(id, type_id, material_id, Measure::Area, c.area_m2));
-                lines.push(line(id, type_id, material_id, Measure::Volume, c.volume_m3));
+                // SA-103: per-layer volumes over the ceiling area
+                // when compound (legacy volume is area × thickness).
+                push_volume_lines(
+                    &mut lines,
+                    id,
+                    type_id,
+                    material_id,
+                    element_type.map(|t| t.kind.layers()).unwrap_or(&[]),
+                    c.area_m2,
+                    0.0,
+                    c.volume_m3,
+                );
             }
         }
         ElementKind::Component { .. } => {

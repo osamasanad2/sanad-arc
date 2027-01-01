@@ -1504,6 +1504,8 @@ mod tests {
                 kind: TypeKind::Wall {
                     thickness: q(0.2),
                     material_id: None,
+                    layers: Vec::new(),
+                    curtain: None,
                 },
                 parameters: Parameters::new(),
             },

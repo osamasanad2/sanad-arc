@@ -97,8 +97,30 @@ export type MaterialState = {
   density_kg_m3: number | null;
   appearance?: MaterialAppearance;
 };
+/** SA-103 compound assembly layer function (core serde snake_case;
+ * descriptive only — no code/thermal/structural claim attached). */
+export type LayerFunction = 'structure' | 'substrate' | 'thermal_air'
+  | 'membrane' | 'finish' | 'core_boundary';
+/** SA-103 one compound layer, ordered exterior/top first as authored.
+ * The type `thickness` stays the total and the core rejects a type
+ * whose layer thicknesses do not sum to it. */
+export type AssemblyLayer = {
+  material_id: string | null;
+  thickness: number;
+  function: LayerFunction;
+};
+/** SA-103 curtain-wall grid on a wall type (mullions vertical,
+ * transoms horizontal, glazed panels between). */
+export type CurtainGrid = {
+  mullion_spacing: number;
+  transom_spacing: number;
+  panel_material_id: string | null;
+};
 export type TypeKind =
-  | { family: 'wall' | 'floor'; thickness: number; material_id: string | null }
+  | { family: 'wall'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[]; curtain?: CurtainGrid | null }
+  | { family: 'floor'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[] }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
   | { family: 'door'; width: number; height: number; material_id: string | null }
   | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
@@ -107,7 +129,8 @@ export type TypeKind =
       railing_left?: boolean; railing_right?: boolean;
       railing_style?: RailingStyle; railing_height?: number;
       stringer?: boolean; nosing?: number; tread_material_id?: string | null }
-  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null }
+  | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null;
+      layers?: AssemblyLayer[] }
   | { family: 'ramp'; width: number; thickness: number; material_id: string | null }
   | { family: 'component'; component: string; width: number; depth: number;
       height: number; material_id: string | null }

@@ -350,6 +350,7 @@ fn ifc_import_maps_bim_and_reports_unmapped() {
         TypeKind::Wall {
             thickness,
             material_id,
+            ..
         } => {
             assert!((thickness.value() - 0.2).abs() < 1e-9);
             assert!(material_id.is_some(), "layer material carried over");

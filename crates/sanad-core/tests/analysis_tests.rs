@@ -234,6 +234,8 @@ fn bim_derivation_columns_beam_wall_excluded() {
             TypeKind::Wall {
                 thickness: q(0.2),
                 material_id: None,
+                layers: Vec::new(),
+                curtain: None,
             },
         ),
     ] {
