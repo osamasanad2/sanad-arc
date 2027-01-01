@@ -275,12 +275,29 @@ export type SevcConflict = {
   key: string; entity_kind: string; entity_id: string; name: string | null;
   reason: string; detail: string;
 };
+/** SA-102 delta against the last applied revision (see coreDelta). */
+export type StateDeltaEntry = {
+  upserts?: Record<string, unknown>[];
+  removed?: string[];
+  order?: string[];
+};
+export type StateDelta = {
+  initialized?: boolean;
+  id?: string | null;
+  name?: string;
+  warnings?: { replace: ProjectState['warnings'] };
+  [field: string]: StateDeltaEntry | boolean | string | null
+    | { replace: ProjectState['warnings'] } | undefined;
+};
 export type CoreResponse = {
   contract_version: number;
   status: 'ok' | 'invalid' | 'malformed' | 'unsupported_version';
   message?: string;
   revision: number;
+  /** Full state; on a delta response the client merges state_delta
+   * into the previous state before anything renders. */
   state: ProjectState;
+  state_delta?: StateDelta;
   takeoff_totals?: QuantityTotal[];
   project_json?: string | null;
   ifc?: string; // SA-022: present only on export_ifc responses

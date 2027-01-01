@@ -2,6 +2,15 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-102 — Performance architecture (audit roadmap step 2)
+
+- **WASM delta responses**: additive `response_mode:"delta"` + `base_revision`; core diffs render DTO vs last sent state, returns `state_delta` only (catalogs/takeoff lines/`project_json` omitted, totals kept), stale base self-heals to full; new `project_json` op for autosave/export; takeoff cached by revision. 400-wall UpdateElement: **764,955 → 2,465 B/cmd** (~310x), 56.5 → 42.7 ms/cmd native release same run.
+- **Bundle**: base64 WASM dynamically imported (`shell/wasmLoader.ts`); main bundle **8.35 MB → 0.97 MB**, WASM chunk separate. Dropping base64/`instantiateStreaming` still blocked on text-only push path + Pages workflow permission.
+- **Spatial indexes**: clash uniform-grid broadphase (exact vs brute force in tests; 410 solids → 10 candidate pairs) and plan picking grid (hitTest/nearestWall/box/ref-point/Push-Pull, order/priority preserved).
+- **View3D selection reuse**: geometry rebuilds only on state/textures/curvature; selection restyles in place; `data-sa-model-builds`/`data-sa-selection-updates` counters. InstancedMesh deferred (per-element materials/picking).
+- **App.tsx seams + ErrorBoundary**: `coreDelta.ts`, `spatialIndex.ts`, `wasmLoader.ts`, bilingual `ErrorBoundary`. Canvas2D deferred pending frame benchmark.
+- Checks: cargo workspace **282 passed/0 failed/3 ignored** (clash bench median 410 solids 0.423 ms, 1010 solids 1.040 ms) + tsc/build + headless Chromium laptop/phone (new project, wall via delta, autosave; WebGL unavailable headless so 3D counters not exercised in-browser, ErrorBoundary caught it). Record: `docs/development/tasks/SA-102.md`. Next: BIM depth (compound layers) per roadmap; indexed store/delta undo/SEVC delta in a later performance slice. Owner visual confirmation pending.
+
 ## SA-097 — US (ANSI/AISC 360-22) and Saudi (SBC 1101-1102) M3 calculation slices (2027-01-01)
 
 - Branch `task/SA-097-us-sa-code-slices` (from `main` at `59ef2bf`, synced with `df3523f`).
