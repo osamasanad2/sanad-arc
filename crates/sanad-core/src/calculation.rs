@@ -159,10 +159,10 @@ pub enum CalculationError {
 
 /// Registry of verified calculation implementations.
 ///
-/// The registry starts empty and this module provides no way to register a
-/// formula: implementations are added only through future tasks that bring a
-/// lawful source, reference cases, and review. Until then every run returns
-/// [`CalculationError::NotImplemented`].
+/// Only slices backed by a lawful source, deterministic tests, and explicit
+/// provenance are registered (currently: `uk.england.adk.stair`,
+/// `us.aisc360_22.steel`, and `sa.sbc1101.stair`). Every other calculation id
+/// or jurisdiction returns [`CalculationError::NotImplemented`].
 #[derive(Debug, Clone, Default)]
 pub struct CalculationRegistry {
     _private: (),
@@ -175,9 +175,9 @@ impl CalculationRegistry {
 
     /// Run a calculation by id under one jurisdiction.
     ///
-    /// Validates the request shape first (`InvalidInput`), then — because no
-    /// verified implementation is registered — returns `NotImplemented`
-    /// stamped with the requested jurisdiction. Never returns a number.
+    /// Validates the request shape first (`InvalidInput`), dispatches only
+    /// registered jurisdiction-matched slices, and otherwise returns
+    /// `NotImplemented` stamped with the requested jurisdiction.
     pub fn run(
         &self,
         calculation_id: &str,
@@ -202,13 +202,13 @@ impl CalculationRegistry {
                 });
             }
         }
-        // SA-058: first registered implementation — AD K stair checks,
-        // England only. Any other jurisdiction/id stays NotImplemented.
+        let get = |name: &str| inputs.iter().find(|i| i.name() == name).map(|i| i.value());
+
+        // SA-058: UK AD K stair checks (England only).
         if calculation_id == crate::adk::ADK_CALCULATION_ID
             && discipline == Discipline::Architecture
             && matches!(&jurisdiction, Jurisdiction::Britain { nation } if nation == "England")
         {
-            let get = |name: &str| inputs.iter().find(|i| i.name() == name).map(|i| i.value());
             let (Some(rise_mm), Some(going_mm)) = (get("rise_mm"), get("going_mm")) else {
                 return Err(CalculationError::InvalidInput {
                     calculation_id: calculation_id.to_string(),
@@ -243,6 +243,98 @@ impl CalculationRegistry {
                     message,
                 });
         }
+
+        // SA-097: US ANSI/AISC 360-22 structural steel member checks.
+        if calculation_id == crate::aisc360::AISC_CALCULATION_ID
+            && discipline == Discipline::StructuralCivil
+        {
+            if let Jurisdiction::America { state } = &jurisdiction {
+                let (Some(fy_mpa), Some(fu_mpa), Some(e_mpa), Some(ag_mm2)) = (
+                    get("fy_mpa"),
+                    get("fu_mpa"),
+                    get("e_mpa"),
+                    get("ag_mm2"),
+                ) else {
+                    return Err(CalculationError::InvalidInput {
+                        calculation_id: calculation_id.to_string(),
+                        message: "us.aisc360_22.steel requires fy_mpa, fu_mpa, e_mpa, and ag_mm2"
+                            .into(),
+                    });
+                };
+                let method = match get("method_code").unwrap_or(0.0) as i64 {
+                    0 => crate::aisc360::SteelDesignMethod::Lrfd,
+                    1 => crate::aisc360::SteelDesignMethod::Asd,
+                    other => {
+                        return Err(CalculationError::InvalidInput {
+                            calculation_id: calculation_id.to_string(),
+                            message: format!("method_code must be 0 LRFD or 1 ASD; got {other}"),
+                        })
+                    }
+                };
+                let input = crate::aisc360::AiscSteelInput {
+                    method,
+                    state: state.clone(),
+                    fy_mpa,
+                    fu_mpa,
+                    e_mpa,
+                    ag_mm2,
+                    ae_mm2: get("ae_mm2"),
+                    lc_mm: get("lc_mm"),
+                    r_mm: get("r_mm"),
+                    zx_mm3: get("zx_mm3"),
+                    zy_mm3: get("zy_mm3"),
+                    aw_mm2: get("aw_mm2"),
+                    non_slender: get("non_slender").unwrap_or(1.0) != 0.0,
+                    compact_section: get("compact_section").unwrap_or(1.0) != 0.0,
+                    laterally_braced: get("laterally_braced").unwrap_or(1.0) != 0.0,
+                    rolled_i_compact_web: get("rolled_i_compact_web").unwrap_or(0.0) != 0.0,
+                    tension_demand_kn: get("tension_demand_kn"),
+                    compression_demand_kn: get("compression_demand_kn"),
+                    moment_x_demand_knm: get("moment_x_demand_knm"),
+                    moment_y_demand_knm: get("moment_y_demand_knm"),
+                    shear_demand_kn: get("shear_demand_kn"),
+                };
+                return crate::aisc360::aisc_steel_check(&input)
+                    .map(|r| r.record)
+                    .map_err(|message| CalculationError::InvalidInput {
+                        calculation_id: calculation_id.to_string(),
+                        message,
+                    });
+            }
+        }
+
+        // SA-097: Saudi SBC 1101-1102 residential stairway checks.
+        if calculation_id == crate::sbc1101::SBC1101_STAIR_CALCULATION_ID
+            && discipline == Discipline::Architecture
+            && jurisdiction == Jurisdiction::SaudiArabia
+        {
+            let (Some(width_mm), Some(rise_mm), Some(tread_mm)) =
+                (get("width_mm"), get("rise_mm"), get("tread_mm"))
+            else {
+                return Err(CalculationError::InvalidInput {
+                    calculation_id: calculation_id.to_string(),
+                    message: "sa.sbc1101.stair requires width_mm, rise_mm, and tread_mm inputs"
+                        .into(),
+                });
+            };
+            let input = crate::sbc1101::Sbc1101StairInput {
+                width_mm,
+                rise_mm,
+                tread_mm,
+                headroom_mm: get("headroom_mm"),
+                handrail_height_mm: get("handrail_height_mm"),
+                landing_guard_height_mm: get("landing_guard_height_mm"),
+                stories_above_grade: get("stories_above_grade").unwrap_or(2.0) as u32,
+                basements: get("basements").unwrap_or(0.0) as u32,
+            };
+            return crate::sbc1101::sbc1101_stair_check(&input)
+                .map(|r| r.record)
+                .map_err(|message| CalculationError::InvalidInput {
+                    calculation_id: calculation_id.to_string(),
+                    message,
+                });
+        }
+
         Err(CalculationError::NotImplemented {
             calculation_id: calculation_id.to_string(),
             jurisdiction,
@@ -254,8 +346,7 @@ impl CalculationRegistry {
     }
 }
 
-/// Convenience runner over an empty registry: always `NotImplemented` for a
-/// well-formed request, `InvalidInput` for a malformed one.
+/// Convenience runner over the default registry.
 pub fn run_calculation(
     calculation_id: &str,
     jurisdiction: Jurisdiction,

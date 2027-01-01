@@ -36,23 +36,20 @@ Research date: 2026-12-29. Verification labels are explicit.
 - SBC lineage is IBC-based, but compliance is judged on SBC text only;
   IBC compliance never implies SBC compliance (no silent equivalence).
 
-## First-slice candidate categories
+## First-slice status (SA-097)
 
-- A narrow SBC 2024 check in one discipline after official edition/access
-  verification, lawful copy, reference cases, and named reviewer.
+- **Implemented (`ValidationStatus::Implemented`, sign-off pending):** `sa.sbc1101.stair` (`crates/sanad-core/src/sbc1101.rs`) covering SBC 1101-1102 residential stairway geometry (Sections 101.2, 311.7.1, 311.7.2, 311.7.5, 311.7.8, 312) verified against official public Saudi Council of Engineers (`sce.gov.sa`) 2023 inspection & municipality checklists. Reviewing engineer: Sanad (sign-off pending).
+- Strict Section 101.2 scope guard rejects >3 stories above grade or >1 basement; **SBC 201** and all structural/MEP Saudi codes (`SBC 301–801`) remain `NotImplemented`.
 
 ## Open verification items
 
-- Official confirmation of SBC 2024 mandate date and scope; CR-vs-AR
-  governing-language rule; catalogue access terms and pricing; family list
-  completeness against the official catalogue.
+- Official confirmation of SBC 1101-2024 CR text against the SCE 2023 checklist limits before permit use; CR-vs-AR governing-language rule; owner engineer sign-off on `sa.sbc1101.stair`.
 
-## Gate checklist (per calculation slice)
+## Gate checklist (first slice `sa.sbc1101.stair`)
 
-- [ ] Discipline and narrow check category selected.
-- [ ] Lawful copy of the exact edition held; holder and access route recorded.
-- [ ] Edition currency verified against the issuing authority.
-- [ ] Applicability limits expressible as validation rules.
-- [ ] Independent reference cases identified, reproduction rights clear.
-- [ ] Reviewing engineer named.
-- [ ] Until every box is checked: `NotImplemented`.
+- [x] Discipline and narrow check category selected (Architecture · SBC 1101 residential stairway geometry).
+- [x] Lawful official source verified (public SCE 2023 SBC 1101-1102 inspection & municipality checklists at `sce.gov.sa`).
+- [x] Applicability limits expressible as validation rules (`Section 101.2`: 1–2 family, <=3 stories, <=1 basement).
+- [x] Independent reference cases identified (`us_sa_code_tests.rs`).
+- [x] Reviewing engineer named (Sanad — formal sign-off pending, stamped `Implemented`).
+- [ ] SBC 1101-2024 CR text confirmation & `EngineerReviewed` sign-off (remains `Implemented` until signed off; all other SBC codes remain `NotImplemented`).

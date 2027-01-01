@@ -747,7 +747,7 @@ export default function App(): JSX.Element {
         'state', 'sevc_preview', 'sevc_compare', 'sevc_diff',
         'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
         'sheet_view', 'schedule', 'analysis_run', 'planning_report',
-        'adk_report', 'export_ifc',
+        'adk_report', 'aisc_report', 'sbc1101_report', 'export_ifc',
       ];
       if (!readOnly.includes(op)) {
         const ar = window.localStorage.getItem(LANG_KEY) === 'ar';
@@ -768,7 +768,7 @@ export default function App(): JSX.Element {
         'state', 'sevc_preview', 'sevc_compare', 'sevc_diff', 'sevc_branch',
         'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
         'sheet_view', 'schedule', 'analysis_run', 'planning_report',
-        'adk_report', 'export_ifc',
+        'adk_report', 'aisc_report', 'sbc1101_report', 'export_ifc',
       ];
       if (!readOnly.includes(op)) {
         setPreviewBlocked(true);

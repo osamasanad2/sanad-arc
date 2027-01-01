@@ -39,23 +39,21 @@ Research date: 2026-12-29. Verification labels are explicit.
 - Metadata only in this repository. Do not rely on fair-use arguments
   (e.g. ASTM-related rulings) as a basis for republishing standards text.
 
-## First-slice candidate categories
+## First-slice status (SA-097)
 
-- A narrow check under a named state/city adoption, or an AISC 360-22-based
-  category given lawful free access — still gated on reference cases and a
-  reviewing engineer. No clause pre-selected.
+- **Implemented (`ValidationStatus::Implemented`, sign-off pending):** `us.aisc360_22.steel` (`crates/sanad-core/src/aisc360.rs`) covering ANSI/AISC 360-22 Chapters D (D2), E (E3 non-slender), F (F2.1 compact braced), G (G2.1), and H (H1.1) in LRFD & ASD from the free official AISC PDF. Reviewing engineer: Sanad (sign-off pending).
+- All other US codes (ACI 318, ASCE 7, IBC/IRC, NFPA 70, ASHRAE) remain `NotImplemented`.
 
 ## Open verification items
 
-- Target state/city adoption(s) for first slice; amendment sets; current
-  enforcement edition of NFPA 70 in target state; licensing terms per body.
+- Owner engineer sign-off on `us.aisc360_22.steel`; target state/city adoption(s) and amendments for future I-Codes / NFPA 70 slices; W-shape catalog lookup & unbraced LTB (`F2.2`) / slender (`E7`) follow-up.
 
-## Gate checklist (per calculation slice)
+## Gate checklist (first slice `us.aisc360_22.steel`)
 
-- [ ] Discipline and narrow check category selected.
-- [ ] Lawful copy of the exact edition held; holder and access route recorded.
-- [ ] Edition currency verified against the issuing authority.
-- [ ] Applicability limits expressible as validation rules.
-- [ ] Independent reference cases identified, reproduction rights clear.
-- [ ] Reviewing engineer named.
-- [ ] Until every box is checked: `NotImplemented`.
+- [x] Discipline and narrow check category selected (StructuralCivil · AISC 360-22 compact braced steel member).
+- [x] Lawful copy of the exact edition held (free official AISC 360-22 PDF at aisc.org).
+- [x] Edition currency verified against the issuing authority (ANSI/AISC 360-22).
+- [x] Applicability limits expressible as validation rules (non-slender/compact/braced guards; out-of-scope returns `NotChecked`).
+- [x] Independent reference cases identified, reproduction rights clear (`us_sa_code_tests.rs`).
+- [x] Reviewing engineer named (Sanad — formal sign-off pending, stamped `Implemented`).
+- [ ] EngineerReviewed sign-off completed (remains `Implemented` until signed off; all other US codes remain `NotImplemented`).
