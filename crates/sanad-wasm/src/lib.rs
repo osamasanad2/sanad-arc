@@ -18,6 +18,10 @@
 //! State always comes from the core; the UI never reconstructs it.
 
 use sanad_core::adk::{adk_project_stair_reports, AdkStairReport, StairCategory};
+use sanad_core::aisc360::{
+    aisc_project_steel_reports, aisc_steel_check, AiscSteelInput, AiscSteelReport,
+    SteelDesignMethod,
+};
 use sanad_core::analysis::{analyze, AnalysisInput, AnalysisReport};
 use sanad_core::annotation::{AlignedDimension, DimensionId, RefPoint};
 use sanad_core::bim::{
@@ -40,6 +44,9 @@ use sanad_core::quantities::{
     project_takeoff, takeoff_totals, takeoff_totals_from, QuantityLine, QuantityTotal,
 };
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
+use sanad_core::sbc1101::{
+    sbc1101_project_stair_reports, sbc1101_stair_check, Sbc1101StairInput, Sbc1101StairReport,
+};
 use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff, VersionCompare};
 use sanad_core::sheets::{schedule, sheet_projection, ScheduleTable, SheetProjection, SheetView};
 use sanad_core::units::{Angle, Length, Quantity};
@@ -100,6 +107,24 @@ struct Request {
     /// SA-058 AD K stair category (read-only op).
     #[serde(default)]
     adk_category: Option<StairCategory>,
+    /// SA-097 US ANSI/AISC 360-22 steel check inputs (read-only op).
+    #[serde(default)]
+    aisc_method: Option<SteelDesignMethod>,
+    #[serde(default)]
+    aisc_fy_mpa: Option<f64>,
+    #[serde(default)]
+    aisc_fu_mpa: Option<f64>,
+    #[serde(default)]
+    aisc_e_mpa: Option<f64>,
+    #[serde(default)]
+    aisc_input: Option<AiscSteelInput>,
+    /// SA-097 Saudi SBC 1101 residential stair check inputs (read-only op).
+    #[serde(default)]
+    sbc_stories: Option<u32>,
+    #[serde(default)]
+    sbc_basements: Option<u32>,
+    #[serde(default)]
+    sbc_input: Option<Sbc1101StairInput>,
     #[serde(default)]
     longitude: Option<f64>,
     #[serde(default)]
@@ -887,6 +912,12 @@ struct Response {
     /// SA-058 AD K stair reports (adk_report only).
     #[serde(skip_serializing_if = "Option::is_none")]
     adk: Option<Vec<AdkStairReport>>,
+    /// SA-097 US AISC 360-22 steel reports (aisc_report only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aisc: Option<Vec<AiscSteelReport>>,
+    /// SA-097 Saudi SBC 1101 residential stair reports (sbc1101_report only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sbc1101: Option<Vec<Sbc1101StairReport>>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -935,6 +966,8 @@ pub struct SessionCore {
     last_import_report: Option<ImportReport>,
     last_planning: Option<PlanningReport>,
     last_adk: Option<Vec<AdkStairReport>>,
+    last_aisc: Option<Vec<AiscSteelReport>>,
+    last_sbc1101: Option<Vec<Sbc1101StairReport>>,
     /// SA-096: fingerprint of the last sevc_json actually sent.
     last_sevc_sent: std::cell::RefCell<Option<String>>,
 }
@@ -966,6 +999,8 @@ impl SessionCore {
             last_import_report: None,
             last_planning: None,
             last_adk: None,
+            last_aisc: None,
+            last_sbc1101: None,
             last_sevc_sent: std::cell::RefCell::new(None),
         }
     }
@@ -1215,6 +1250,62 @@ impl SessionCore {
                 let r = self.respond("ok", None);
                 self.last_adk = None;
                 r
+            }
+            // SA-097 read-only US ANSI/AISC 360-22 steel member checks.
+            "aisc_report" => {
+                if let Some(input) = request.aisc_input.as_ref() {
+                    match aisc_steel_check(input) {
+                        Ok(rep) => {
+                            self.last_aisc = Some(vec![rep]);
+                            let r = self.respond("ok", None);
+                            self.last_aisc = None;
+                            r
+                        }
+                        Err(message) => self.respond("invalid", Some(message)),
+                    }
+                } else {
+                    let method = request.aisc_method.unwrap_or(SteelDesignMethod::Lrfd);
+                    let fy = request.aisc_fy_mpa.unwrap_or(345.0);
+                    let fu = request.aisc_fu_mpa.unwrap_or(450.0);
+                    let e = request.aisc_e_mpa.unwrap_or(200_000.0);
+                    self.last_aisc = Some(aisc_project_steel_reports(
+                        self.history.project(),
+                        method,
+                        fy,
+                        fu,
+                        e,
+                    ));
+                    let r = self.respond("ok", None);
+                    self.last_aisc = None;
+                    r
+                }
+            }
+            // SA-097 read-only Saudi SBC 1101-1102 residential stair checks.
+            "sbc1101_report" => {
+                if let Some(input) = request.sbc_input.as_ref() {
+                    match sbc1101_stair_check(input) {
+                        Ok(rep) => {
+                            self.last_sbc1101 = Some(vec![rep]);
+                            let r = self.respond("ok", None);
+                            self.last_sbc1101 = None;
+                            r
+                        }
+                        Err(message) => self.respond("invalid", Some(message)),
+                    }
+                } else {
+                    let stories = request.sbc_stories.unwrap_or(2);
+                    let basements = request.sbc_basements.unwrap_or(0);
+                    match sbc1101_project_stair_reports(self.history.project(), stories, basements)
+                    {
+                        Ok(reports) => {
+                            self.last_sbc1101 = Some(reports);
+                            let r = self.respond("ok", None);
+                            self.last_sbc1101 = None;
+                            r
+                        }
+                        Err(message) => self.respond("invalid", Some(message)),
+                    }
+                }
             }
             // SA-048: import an exchange file (IFC/OBJ/glTF/GLB/STL/
             // DXF/ASCII FBX) as one atomic ImportBatch command on the
@@ -1503,6 +1594,8 @@ impl SessionCore {
             import_report: self.last_import_report.clone(),
             planning: self.last_planning.clone(),
             adk: self.last_adk.clone(),
+            aisc: self.last_aisc.clone(),
+            sbc1101: self.last_sbc1101.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -2437,5 +2530,40 @@ mod tests {
             "{r}"
         );
         assert_eq!(r["state"]["elements"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn aisc_and_sbc1101_contract_ops() {
+        let mut s = SessionCore::new();
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"execute","command":{"type":"CreateProject","id":"11111111-1111-4111-8111-111111111111","name":"CodeChecks"}}"#,
+        ));
+        assert_eq!(r["status"], "ok");
+
+        // Direct US AISC 360-22 steel member check
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"aisc_report","aisc_input":{"method":"lrfd","fy_mpa":345,"fu_mpa":450,"e_mpa":200000,"ag_mm2":10000,"lc_mm":3000,"r_mm":50,"zx_mm3":1000000,"aw_mm2":3000,"compression_demand_kn":1500,"moment_x_demand_knm":100}}"#,
+        ));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["aisc"].as_array().unwrap().len(), 1);
+        assert!(r["aisc"][0]["tension_capacity_kn"].as_f64().unwrap() > 3100.0);
+
+        // Direct Saudi SBC 1101 stair check (compliant)
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"sbc1101_report","sbc_input":{"width_mm":1000,"rise_mm":175,"tread_mm":280,"headroom_mm":2100,"handrail_height_mm":900,"landing_guard_height_mm":920,"stories_above_grade":2,"basements":0}}"#,
+        ));
+        assert_eq!(r["status"], "ok", "{r}");
+        assert_eq!(r["sbc1101"].as_array().unwrap().len(), 1);
+
+        // Out-of-scope Saudi 4-story building must reject honestly (SBC 201 NotImplemented)
+        let r = parse(&s.handle(
+            r#"{"contract_version":1,"op":"sbc1101_report","sbc_stories":4,"sbc_basements":0}"#,
+        ));
+        assert_eq!(r["status"], "invalid", "{r}");
+        assert!(r["message"].as_str().unwrap().starts_with("sbc1101.out_of_scope"));
+
+        // One-shot payloads do not leak
+        let r = parse(&s.handle(r#"{"contract_version":1,"op":"state"}"#));
+        assert!(r.get("aisc").is_none() && r.get("sbc1101").is_none());
     }
 }

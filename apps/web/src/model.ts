@@ -311,6 +311,8 @@ export type CoreResponse = {
   import_report?: ImportReport;
   planning?: PlanningReport;
   adk?: AdkStairReport[];
+  aisc?: AiscSteelReport[];
+  sbc1101?: Sbc1101StairReport[];
   can_undo: boolean;
   can_redo: boolean;
 };
@@ -464,3 +466,27 @@ export type AdkCheck = { id: string; clause: string; requirement: string;
 export type AdkStairReport = { element_id: string | null;
   element_name: string | null; category: string; pitch_deg: number;
   two_r_plus_g_mm: number; checks: AdkCheck[]; record: unknown };
+
+/** SA-097 US ANSI/AISC 360-22 steel member report (core-computed). */
+export type AiscSteelReport = {
+  element_id: string | null;
+  element_name: string | null;
+  method: 'lrfd' | 'asd';
+  tension_capacity_kn: number;
+  compression_capacity_kn: number | null;
+  flexure_x_capacity_knm: number | null;
+  shear_capacity_kn: number | null;
+  slenderness_lc_over_r: number | null;
+  governing_utilization: number | null;
+  checks: AdkCheck[];
+  record: unknown;
+};
+
+/** SA-097 Saudi SBC 1101 residential stair report (core-computed). */
+export type Sbc1101StairReport = {
+  element_id: string | null;
+  element_name: string | null;
+  pitch_deg: number;
+  checks: AdkCheck[];
+  record: unknown;
+};
