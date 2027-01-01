@@ -599,6 +599,16 @@ export default function App(): JSX.Element {
       editId?: string; wallMode?: 'face' | 'path' } | null>(null);
   const sketchCtxRef = useRef<typeof sketchCtx>(null);
   sketchCtxRef.current = sketchCtx;
+  // SA-100: entering a sketch must not move the canvas under the
+  // cursor. The Modify strip unmounting shifted it ~44px (measured
+  // laptop/phone/AR) and the Sketch ribbon body differs by a few px
+  // per language. Capture the pre-sketch chrome heights and hold
+  // them for the whole session: Modify space stays reserved
+  // (invisible/inert), ribbon height locks, and the selection
+  // contextual bar (cleared by the model lock) leaves a spacer.
+  const contextualBarRef = useRef<HTMLDivElement | null>(null);
+  const [sketchChromeLock, setSketchChromeLock] = useState<
+    { ribbonH: number; contextualH: number } | null>(null);
   // SA-088 Revit sketch-mode model lock: while a sketch session is
   // active the existing model is frozen — dimmed, non-selectable,
   // non-draggable; only sketch geometry edits until Finish/Cancel.
@@ -1714,6 +1724,14 @@ export default function App(): JSX.Element {
     opts?: { editId?: string; wallMode?: 'face' | 'path';
       chains?: SketchChain[]; height?: number }) => {
     const prevTab = sketchCtxRef.current?.prevTab ?? activeTabRef.current;
+    // SA-100: lock chrome heights before the sketch UI replaces
+    // them (only on entry, not when re-targeting mid-session).
+    if (!sketchCtxRef.current) {
+      setSketchChromeLock({
+        ribbonH: ribbonWrapRef.current?.offsetHeight ?? 0,
+        contextualH: contextualBarRef.current?.offsetHeight ?? 0,
+      });
+    }
     const ctx = { target, prevTab, editId: opts?.editId, wallMode: opts?.wallMode };
     sketchCtxRef.current = ctx;
     setSketchCtx(ctx);
@@ -1740,6 +1758,7 @@ export default function App(): JSX.Element {
   const endSketch = useCallback((restoreTab = true) => {
     const prev = sketchCtxRef.current?.prevTab;
     sketchCtxRef.current = null;
+    setSketchChromeLock(null); // SA-100: release chrome height lock
     setSketchCtx(null); setSketchChains([]); setSketchClicks([]);
     setSketchModifyArm(null); setSketchModifyPick(null);
     sketchHistoryRef.current = [];
@@ -6091,10 +6110,12 @@ export default function App(): JSX.Element {
   const renderPanel = (id: PanelId, stacked = false): ReactNode => {
     if (!narrow && layout.panels[id].hidden) return null;
     // SA-069 preserved in every dock/float position: while sketching,
-    // the sketch bar takes the Modify strip's place.
-    if (id === 'modify' && sketching) return null;
+    // the sketch bar takes the Modify strip's place. SA-100: the
+    // strip stays mounted but reserved (invisible/inert) so its
+    // space is held and the canvas does not jump ~44px.
     return (
       <DockPanel key={id} id={id} title={panelTitle(id)}
+        reserved={id === 'modify' && sketching}
         layout={layout.panels[id]} strings={ls} rtl={rtl} narrow={narrow}
         inlineHeader={id === 'modify' && modifyHorizontal}
         stacked={stacked}
@@ -6262,8 +6283,14 @@ export default function App(): JSX.Element {
         </select>
       </header>
 
-      {/* Ribbon */}
-      <div className="relative shrink-0" ref={ribbonWrapRef}>
+      {/* Ribbon — SA-100: height locked to its pre-sketch value
+          while sketching so the Sketch tab body cannot shift the
+          canvas (few px, language-dependent). */}
+      <div className="relative shrink-0" ref={ribbonWrapRef}
+        data-testid="ribbon-wrap"
+        style={sketchCtx && sketchChromeLock?.ribbonH
+          ? { height: sketchChromeLock.ribbonH, overflow: 'hidden' }
+          : undefined}>
         <Ribbon s={s} activeTab={activeTab} hasProject={hasProject} activeTool={tool}
           viewMode={viewMode} visibility={visibility}
           canUndo={Boolean(response?.can_undo)} canRedo={Boolean(response?.can_redo)}
@@ -6406,8 +6433,15 @@ export default function App(): JSX.Element {
       {/* SA-047 contextual bar: clicking an element shows its full
           contextual menu at top (edit/type/material/duplicate/modify/
           analysis/clash/history), plus the warnings banner. */}
+      {/* SA-100: spacer holding the contextual bar's height while
+          sketching (selection is cleared by the model lock). */}
+      {sketchCtx && sketchChromeLock && sketchChromeLock.contextualH > 0 && (
+        <div aria-hidden="true" data-testid="contextual-reserve"
+          className="shrink-0" style={{ height: sketchChromeLock.contextualH }} />
+      )}
       {hasProject && selected && (
-        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2 py-1"
+        <div ref={contextualBarRef}
+          className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-2 py-1"
           role="toolbar" aria-label={selected.name}
           style={{ background: 'var(--sa-accent-soft)', borderColor: 'var(--sa-border)',
             color: 'var(--sa-text)' }}>
@@ -7024,12 +7058,18 @@ export default function App(): JSX.Element {
         </div>
       )}
 
-      {/* Options bar (contextual) */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px] max-[1100px]:flex-nowrap max-[1100px]:overflow-x-auto max-[1100px]:whitespace-nowrap max-[1100px]:[&>*]:shrink-0">
+      {/* Options bar (contextual) — SA-100: always one row; a long
+          tool hint used to wrap it to two rows on laptop and shift
+          the canvas ~30px when entering e.g. Floor sketch. The
+          hint truncates (full text in title), controls stay put. */}
+      <div data-testid="options-bar"
+        className="flex shrink-0 flex-nowrap items-center gap-x-4 overflow-x-auto whitespace-nowrap border-b border-slate-300 bg-slate-50 px-3 py-1.5 text-[13px] [&>*]:shrink-0">
         <span className="font-medium text-slate-800">
           {viewMode === '3d' ? s.tools.view3d : t.toolsList[tool].label}
         </span>
-        <span className="text-slate-500 max-[1100px]:hidden">
+        <span className="truncate text-slate-500 max-[1100px]:hidden"
+          style={{ flex: '1 1 auto', minWidth: 0 }}
+          title={viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint}>
           {viewMode === '3d' ? t.view3dHint : t.toolsList[tool].hint}
         </span>
         {hasProject && viewMode === '2d' && toolFamily && familyTypes.length > 0 && (
