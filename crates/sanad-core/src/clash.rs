@@ -411,7 +411,11 @@ pub fn element_solid(project: &Project, element: &Element) -> Option<Solid> {
                     start_offset,
                     end_offset,
                 } => {
+                    // SA-096: z range spans BOTH offsets; previously
+                    // only min(start,end) was used, so a pipe sloping
+                    // up through a beam was invisible to clash.
                     let z0 = base + start_offset.value().min(end_offset.value());
+                    let z1 = base + start_offset.value().max(end_offset.value());
                     let vertical = if *item == DisciplineItem::Road {
                         d
                     } else {
@@ -420,7 +424,7 @@ pub fn element_solid(project: &Project, element: &Element) -> Option<Solid> {
                     (
                         segment_rect(*start, *end, dia.unwrap_or(w), None),
                         z0,
-                        z0 + vertical,
+                        z1 + vertical,
                     )
                 }
                 DisciplineShape::Point {
@@ -475,7 +479,76 @@ pub fn project_solids(project: &Project) -> Vec<Solid> {
     project
         .elements()
         .iter()
-        .filter_map(|e| element_solid(project, e))
+        .flat_map(|e| element_solids(project, e))
+        .collect()
+}
+
+/// Solids for one element. A sloped discipline segment (pipe/duct
+/// with different start/end offsets) is subdivided along its length
+/// so each sub-prism's z range follows the slope (SA-096); every
+/// other element is its single prism.
+fn element_solids(project: &Project, element: &Element) -> Vec<Solid> {
+    let Some(base) = element_solid(project, element) else {
+        return Vec::new();
+    };
+    let ElementKind::Discipline {
+        type_id,
+        level,
+        shape:
+            DisciplineShape::Segment {
+                start,
+                end,
+                start_offset,
+                end_offset,
+            },
+    } = element.kind()
+    else {
+        return vec![base];
+    };
+    let dz = end_offset.value() - start_offset.value();
+    if dz.abs() < 1e-9 {
+        return vec![base];
+    }
+    let Some(TypeKind::Discipline {
+        item,
+        width,
+        depth,
+        height,
+        diameter,
+        ..
+    }) = project.type_by_id(*type_id).map(|t| &t.kind)
+    else {
+        return vec![base];
+    };
+    let Some(level_z) = project.level(*level).map(|l| l.elevation.value()) else {
+        return vec![base];
+    };
+    let vertical = if *item == DisciplineItem::Road {
+        depth.value()
+    } else {
+        diameter.map(|q| q.value()).unwrap_or_else(|| height.value().max(depth.value()))
+    };
+    let seg_width = diameter.map(|q| q.value()).unwrap_or_else(|| width.value());
+    let steps = ((dz.abs() / vertical.max(0.05)).ceil() as usize).clamp(2, 64);
+    let (sx, sy) = (start.x.value(), start.y.value());
+    let (ex, ey) = (end.x.value(), end.y.value());
+    let at = |t: f64| {
+        crate::bim::Point2::new(sx + (ex - sx) * t, sy + (ey - sy) * t)
+            .unwrap_or(*start)
+    };
+    (0..steps)
+        .map(|i| {
+            let t0 = i as f64 / steps as f64;
+            let t1 = (i + 1) as f64 / steps as f64;
+            let za = level_z + start_offset.value() + dz * t0;
+            let zb = level_z + start_offset.value() + dz * t1;
+            Solid {
+                footprint: segment_rect(at(t0), at(t1), seg_width, None),
+                z_min: za.min(zb),
+                z_max: za.max(zb) + vertical,
+                ..base.clone()
+            }
+        })
         .collect()
 }
 
@@ -604,11 +677,20 @@ fn excluded(project: &Project, a: &Solid, b: &Solid) -> bool {
 /// in the UI; pass 0 for exact).
 pub fn detect_clashes(project: &Project, tolerance_m: f64) -> ClashReport {
     let solids = project_solids(project);
+    let checked = {
+        let mut ids: Vec<ElementId> = solids.iter().map(|s| s.element_id).collect();
+        ids.sort_by_key(|id| id.value());
+        ids.dedup();
+        ids.len()
+    };
     let tol = tolerance_m.max(0.0);
-    let mut clashes = Vec::new();
+    let mut clashes: Vec<Clash> = Vec::new();
     for i in 0..solids.len() {
         for j in (i + 1)..solids.len() {
             let (a, b) = (&solids[i], &solids[j]);
+            if a.element_id == b.element_id {
+                continue;
+            }
             let depth = a.z_max.min(b.z_max) - a.z_min.max(b.z_min);
             if depth <= tol {
                 continue;
@@ -635,7 +717,7 @@ pub fn detect_clashes(project: &Project, tolerance_m: f64) -> ClashReport {
             if area <= tol * longer.max(1e-9) {
                 continue;
             }
-            clashes.push(Clash {
+            let clash = Clash {
                 a_id: a.element_id.value(),
                 b_id: b.element_id.value(),
                 a_name: a.name.clone(),
@@ -652,7 +734,20 @@ pub fn detect_clashes(project: &Project, tolerance_m: f64) -> ClashReport {
                     (min_y + max_y) / 2.0,
                     (a.z_min.max(b.z_min) + a.z_max.min(b.z_max)) / 2.0,
                 ],
-            });
+            };
+            // Sub-prisms of one sloped segment can hit the same
+            // element several times: keep the largest overlap only.
+            match clashes
+                .iter_mut()
+                .find(|c| c.a_id == clash.a_id && c.b_id == clash.b_id)
+            {
+                Some(existing) => {
+                    if clash.overlap_volume_m3 > existing.overlap_volume_m3 {
+                        *existing = clash;
+                    }
+                }
+                None => clashes.push(clash),
+            }
         }
     }
     clashes.sort_by(|x, y| {
@@ -678,7 +773,7 @@ pub fn detect_clashes(project: &Project, tolerance_m: f64) -> ClashReport {
     pairs.sort();
     ClashReport {
         clashes,
-        checked: solids.len(),
+        checked,
         by_discipline_pair: pairs,
     }
 }

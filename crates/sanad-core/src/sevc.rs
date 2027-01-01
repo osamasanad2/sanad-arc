@@ -402,12 +402,17 @@ impl Repository {
         }
         let raw = serde_json::to_value(project).map_err(|e| err("serialize_failed", e))?;
         let mut tree: BTreeMap<String, ObjectId> = BTreeMap::new();
+        // SA-096: each entity object carries its creation-order index
+        // within its kind. Reconstruction previously sorted by UUID,
+        // which changed wall join priority (creation order) and thus
+        // quantities after a checkout.
         let put = |objects: &mut BTreeMap<ObjectId, Value>,
                    tree: &mut BTreeMap<String, ObjectId>,
                    kind: &str,
                    id: &str,
+                   order: usize,
                    data: Value| {
-            let object = json!({ "kind": kind, "id": id, "data": data });
+            let object = json!({ "kind": kind, "id": id, "order": order, "data": data });
             let oid = hash_value(&object);
             objects.entry(oid.clone()).or_insert(object);
             tree.insert(format!("{kind}:{id}"), oid);
@@ -417,6 +422,7 @@ impl Repository {
             &mut tree,
             "project",
             &project.id().to_string(),
+            0,
             json!({ "id": project.id().to_string(), "name": project.name(), "initialized": true }),
         );
         for (kind, field) in [
@@ -429,13 +435,13 @@ impl Repository {
             ("room_tag", "room_tags"),
         ] {
             if let Some(items) = raw.get(field).and_then(Value::as_array) {
-                for item in items {
+                for (order, item) in items.iter().enumerate() {
                     let id = item
                         .get("id")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    put(&mut self.objects, &mut tree, kind, &id, item.clone());
+                    put(&mut self.objects, &mut tree, kind, &id, order, item.clone());
                 }
             }
         }
@@ -456,9 +462,7 @@ impl Repository {
             .get(tree_id)
             .ok_or_else(|| err("unknown_tree", tree_id))?;
         let mut fields: Map<String, Value> = Map::new();
-        let mut arrays: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        // Deterministic entity order: sort by entity id within each kind
-        // so reconstruction is stable regardless of original order.
+        let mut arrays: BTreeMap<&str, Vec<(usize, String, Value)>> = BTreeMap::new();
         let mut entries: Vec<(&String, &ObjectId)> = tree.iter().collect();
         entries.sort();
         for (key, oid) in entries {
@@ -470,7 +474,20 @@ impl Repository {
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            // Creation order (SA-096); pre-SA-096 objects have no
+            // order and fall back to id order at the end.
+            let order = object
+                .get("order")
+                .and_then(Value::as_u64)
+                .map(|o| o as usize)
+                .unwrap_or(usize::MAX);
+            let entity_id = object
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let data = object.get("data").cloned().unwrap_or(Value::Null);
+            let item = (order, entity_id, data.clone());
             match kind {
                 "project" => {
                     fields.insert("id".into(), data.get("id").cloned().unwrap_or(Value::Null));
@@ -480,13 +497,13 @@ impl Repository {
                     );
                     fields.insert("initialized".into(), json!(true));
                 }
-                "element" => arrays.entry("elements").or_default().push(data),
-                "level" => arrays.entry("levels").or_default().push(data),
-                "grid" => arrays.entry("grids").or_default().push(data),
-                "material" => arrays.entry("materials").or_default().push(data),
-                "type" => arrays.entry("types").or_default().push(data),
-                "dimension" => arrays.entry("dimensions").or_default().push(data),
-                "room_tag" => arrays.entry("room_tags").or_default().push(data),
+                "element" => arrays.entry("elements").or_default().push(item),
+                "level" => arrays.entry("levels").or_default().push(item),
+                "grid" => arrays.entry("grids").or_default().push(item),
+                "material" => arrays.entry("materials").or_default().push(item),
+                "type" => arrays.entry("types").or_default().push(item),
+                "dimension" => arrays.entry("dimensions").or_default().push(item),
+                "room_tag" => arrays.entry("room_tags").or_default().push(item),
                 other => return Err(err("unknown_entity_kind", other)),
             }
             let _ = key;
@@ -500,9 +517,13 @@ impl Repository {
             "dimensions",
             "room_tags",
         ] {
+            let mut items = arrays.remove(field).unwrap_or_default();
+            // Creation order first; id tie-break keeps merged trees
+            // (both sides appended at the same index) deterministic.
+            items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             fields.insert(
                 field.into(),
-                Value::Array(arrays.remove(field).unwrap_or_default()),
+                Value::Array(items.into_iter().map(|(_, _, data)| data).collect()),
             );
         }
         serde_json::from_value::<Project>(Value::Object(fields))

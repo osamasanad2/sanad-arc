@@ -7,11 +7,17 @@
 //! height). Hosted openings deduct from their host wall. Floor/column
 //! intersections remain gross. Rooms contribute derived area/count.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+use uuid::Uuid;
 
 use serde::{Deserialize, Serialize};
 
 use crate::bim::{polygon_signed_area, ElementKind, MaterialId, TypeId, TypeKind};
+use crate::circulation::{CeilingComputed, RampComputed, RoofComputed, StairComputed};
+use crate::components::ComponentComputed;
+use crate::disciplines::DisciplineComputed;
+use crate::rooms::RoomComputed;
 use crate::model::{ElementId, Project};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -61,9 +67,126 @@ fn line(
     }
 }
 
+
+/// SA-096: derived data shared by every element in one takeoff.
+/// Built once per `project_takeoff` call. Previously each wall
+/// recomputed `effective_wall_areas` for the whole project (and each
+/// room/stair/component recomputed its whole computed list), making
+/// takeoff O(W^3) — 400 walls took seconds in release and froze the
+/// WASM UI on every command. Categories are computed only when an
+/// element of that kind exists.
+struct TakeoffContext {
+    wall_areas: HashMap<Uuid, (f64, f64)>,
+    openings_by_host: HashMap<Uuid, f64>,
+    rooms: HashMap<Uuid, RoomComputed>,
+    stairs: HashMap<Uuid, StairComputed>,
+    roofs: HashMap<Uuid, RoofComputed>,
+    ramps: HashMap<Uuid, RampComputed>,
+    ceilings: HashMap<Uuid, CeilingComputed>,
+    components: HashMap<Uuid, ComponentComputed>,
+    disciplines: HashMap<Uuid, DisciplineComputed>,
+}
+
+impl TakeoffContext {
+    fn build(project: &Project) -> Self {
+        let has = |pred: fn(&ElementKind) -> bool| {
+            project.elements().iter().any(|e| pred(e.kind()))
+        };
+        let mut openings_by_host: HashMap<Uuid, f64> = HashMap::new();
+        for element in project.elements() {
+            if let Some(host) = element.kind().host_wall() {
+                *openings_by_host.entry(host.value()).or_default() +=
+                    opening_area(project, element.id());
+            }
+        }
+        Self {
+            wall_areas: if has(|k| matches!(k, ElementKind::Wall { .. })) {
+                crate::joins::effective_wall_areas(project)
+                    .into_iter()
+                    .map(|(id, area, add_back)| (id.value(), (area, add_back)))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            openings_by_host,
+            rooms: if has(|k| matches!(k, ElementKind::Room { .. })) {
+                project
+                    .rooms_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            stairs: if has(|k| matches!(k, ElementKind::Stair { .. })) {
+                project
+                    .stairs_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            roofs: if has(|k| matches!(k, ElementKind::Roof { .. })) {
+                project
+                    .roofs_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            ramps: if has(|k| matches!(k, ElementKind::Ramp { .. })) {
+                project
+                    .ramps_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            ceilings: if has(|k| matches!(k, ElementKind::Ceiling { .. })) {
+                project
+                    .ceilings_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            components: if has(|k| matches!(k, ElementKind::Component { .. })) {
+                project
+                    .components_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            disciplines: if has(|k| matches!(k, ElementKind::Discipline { .. })) {
+                project
+                    .disciplines_computed()
+                    .into_iter()
+                    .map(|c| (c.element_id.value(), c))
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+        }
+    }
+}
+
 /// Quantities for one element; empty for generic/unknown elements.
 /// Assumes a validated project (commands/deserialization enforce it).
 pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine> {
+    element_quantities_with(project, id, &TakeoffContext::build(project))
+}
+
+fn element_quantities_with(
+    project: &Project,
+    id: ElementId,
+    ctx: &TakeoffContext,
+) -> Vec<QuantityLine> {
     let Some(element) = project.elements().iter().find(|e| e.id() == id) else {
         return Vec::new();
     };
@@ -80,17 +203,16 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
                 Some(TypeKind::Wall { thickness, .. }) => thickness.value(),
                 _ => 0.0,
             };
-            let openings_area: f64 = project
-                .elements()
-                .iter()
-                .filter(|e| e.kind().host_wall() == Some(id))
-                .map(|e| opening_area(project, e.id()))
-                .sum();
+            let openings_area = ctx
+                .openings_by_host
+                .get(&id.value())
+                .copied()
+                .unwrap_or(0.0);
             // Join-deducted effective length from the derived footprint.
-            let (eff_area, add_back) = crate::joins::effective_wall_areas(project)
-                .into_iter()
-                .find(|(wid, _, _)| *wid == id)
-                .map(|(_, a, b)| (a, b))
+            let (eff_area, add_back) = ctx
+                .wall_areas
+                .get(&id.value())
+                .copied()
                 .unwrap_or((length * thickness, 0.0));
             let eff_length = if thickness > 0.0 {
                 eff_area / thickness
@@ -159,10 +281,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             ));
         }
         ElementKind::Room { .. } => {
-            if let Some(room) = project
-                .rooms_computed()
-                .into_iter()
-                .find(|r| r.element_id == id)
+            if let Some(room) = ctx.rooms.get(&id.value())
             {
                 if let Some(area) = room.area_m2 {
                     lines.push(line(id, None, None, Measure::Area, area));
@@ -175,10 +294,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
         }
         ElementKind::RoomSeparator { .. } => {}
         ElementKind::Stair { .. } => {
-            if let Some(c) = project
-                .stairs_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.stairs.get(&id.value())
             {
                 lines.push(line(id, type_id, material_id, Measure::Length, c.run_m));
                 lines.push(line(
@@ -193,10 +309,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             }
         }
         ElementKind::Roof { .. } => {
-            if let Some(c) = project
-                .roofs_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.roofs.get(&id.value())
             {
                 lines.push(line(
                     id,
@@ -216,10 +329,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             }
         }
         ElementKind::Ramp { .. } => {
-            if let Some(c) = project
-                .ramps_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.ramps.get(&id.value())
             {
                 lines.push(line(
                     id,
@@ -240,10 +350,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             }
         }
         ElementKind::Ceiling { .. } => {
-            if let Some(c) = project
-                .ceilings_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.ceilings.get(&id.value())
             {
                 lines.push(line(
                     id,
@@ -257,10 +364,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             }
         }
         ElementKind::Component { .. } => {
-            if let Some(c) = project
-                .components_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.components.get(&id.value())
             {
                 lines.push(line(
                     id,
@@ -296,10 +400,7 @@ pub fn element_quantities(project: &Project, id: ElementId) -> Vec<QuantityLine>
             lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
         }
         ElementKind::Discipline { .. } => {
-            if let Some(c) = project
-                .disciplines_computed()
-                .into_iter()
-                .find(|c| c.element_id == id)
+            if let Some(c) = ctx.disciplines.get(&id.value())
             {
                 if let Some(v) = c.length_m {
                     lines.push(line(id, type_id, material_id, Measure::Length, v));
@@ -350,10 +451,11 @@ fn opening_area(project: &Project, id: ElementId) -> f64 {
 /// Whole-project takeoff: every element's quantity lines.
 /// Grouped totals are available separately via [`takeoff_totals`].
 pub fn project_takeoff(project: &Project) -> Vec<QuantityLine> {
+    let ctx = TakeoffContext::build(project);
     project
         .elements()
         .iter()
-        .flat_map(|e| element_quantities(project, e.id()))
+        .flat_map(|e| element_quantities_with(project, e.id(), &ctx))
         .collect()
 }
 
@@ -369,9 +471,15 @@ pub struct QuantityTotal {
 
 /// Totals grouped by (type, material, measure), deterministically ordered.
 pub fn takeoff_totals(project: &Project) -> Vec<QuantityTotal> {
+    takeoff_totals_from(&project_takeoff(project))
+}
+
+/// Group already-computed takeoff lines (SA-096: callers that already
+/// paid for `project_takeoff` must not pay for it again).
+pub fn takeoff_totals_from(lines: &[QuantityLine]) -> Vec<QuantityTotal> {
     let mut grouped: BTreeMap<(Option<String>, Option<String>, Measure), QuantityTotal> =
         BTreeMap::new();
-    for quantity in project_takeoff(project) {
+    for quantity in lines {
         let key = (
             quantity.type_id.map(|t| t.value().to_string()),
             quantity.material_id.map(|m| m.value().to_string()),

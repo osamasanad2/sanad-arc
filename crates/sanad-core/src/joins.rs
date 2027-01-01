@@ -199,18 +199,27 @@ fn footprint_of(w: &WallGeom, all: &[WallGeom]) -> (Ring, Vec<JoinInfo>) {
                 && dist(end_pt, other.end) > JOIN_TOL
             {
                 // Butt against the through wall's near face: clip to
-                // the face plane on this wall's side.
-                let face_offset = if lateral >= 0.0 {
-                    other.thickness / 2.0
+                // the face plane on this wall's side. SA-096: when the
+                // end sits exactly on the through-wall centreline
+                // (lateral == 0, the normal snap case) the lateral sign
+                // says nothing — the stem's inward direction decides
+                // which side the stem body is on. Using lateral alone
+                // clipped -perp stems to nothing (area/volume 0).
+                let inward_side = dot(inward, perp(odir));
+                let side = if inward_side.abs() > 1e-9 {
+                    inward_side.signum()
+                } else if lateral != 0.0 {
+                    lateral.signum()
                 } else {
-                    -other.thickness / 2.0
+                    1.0
                 };
+                let face_offset = side * other.thickness / 2.0;
                 let face_pt = add(
                     add(other.start, scale(odir, along)),
                     scale(perp(odir), face_offset),
                 );
                 // Normal pointing into the through wall.
-                let normal = scale(perp(odir), if lateral >= 0.0 { -1.0 } else { 1.0 });
+                let normal = scale(perp(odir), -side);
                 clips.push((face_pt, normal));
                 joins.push(JoinInfo {
                     at,

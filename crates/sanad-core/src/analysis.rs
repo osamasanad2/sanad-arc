@@ -777,8 +777,11 @@ pub fn solve_frame(
                 applied[node * 6 + c] += force[c];
             }
         }
-        // Per-member local UDL components (qy, qz) for FEM + diagrams.
-        let mut member_q: Vec<(f64, f64)> = vec![(0.0, 0.0); members.len()];
+        // Per-member local UDL components (qx, qy, qz) for FEM +
+        // diagrams. SA-096: qx was dropped, so a vertical column's
+        // self-weight (purely axial) vanished and equilibrium was
+        // off by exactly the column weight.
+        let mut member_q: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 0.0); members.len()];
         for &(mi, w) in &case.member_w {
             if mi >= members.len() || !finite(w) {
                 return Err(err(
@@ -795,10 +798,11 @@ pub fn solve_frame(
             }
             let axes = &elems[mi].axes;
             // Global load (0,0,-w) in local components.
-            let q = [0.0, -w * axes[1][2], -w * axes[2][2]];
-            member_q[mi].0 += q[1];
-            member_q[mi].1 += q[2];
-            let fem = fixed_end_forces(q[1], q[2], elems[mi].length);
+            let q = [-w * axes[0][2], -w * axes[1][2], -w * axes[2][2]];
+            member_q[mi].0 += q[0];
+            member_q[mi].1 += q[1];
+            member_q[mi].2 += q[2];
+            let fem = fixed_end_forces(q[0], q[1], q[2], elems[mi].length);
             let fem_global = local_to_global_vec(&fem, axes);
             let dofs = member_dofs(&members[mi]);
             for i in 0..12 {
@@ -828,7 +832,7 @@ pub fn solve_frame(
             let u_global: [f64; 12] = std::array::from_fn(|i| u[dofs[i]]);
             let u_local = global_to_local_vec(&u_global, &elem.axes);
             let mut f_local = mat_vec(&elem.k_local, &u_local);
-            let fem = fixed_end_forces(member_q[mi].0, member_q[mi].1, elem.length);
+            let fem = fixed_end_forces(member_q[mi].0, member_q[mi].1, member_q[mi].2, elem.length);
             for i in 0..12 {
                 f_local[i] += fem[i];
             }
@@ -1097,10 +1101,12 @@ fn local_stiffness(m: &FrameMember, l: f64) -> [[f64; 12]; 12] {
     k
 }
 
-/// Fixed-end forces for uniform transverse load qy/qz (force/length
-/// in +local y/+local z on the element).
-fn fixed_end_forces(qy: f64, qz: f64, l: f64) -> [f64; 12] {
+/// Fixed-end forces for uniform load qx/qy/qz (force/length in
+/// +local x/+local y/+local z on the element).
+fn fixed_end_forces(qx: f64, qy: f64, qz: f64, l: f64) -> [f64; 12] {
     let mut f = [0.0f64; 12];
+    f[0] = -qx * l / 2.0;
+    f[6] = -qx * l / 2.0;
     f[1] = -qy * l / 2.0;
     f[7] = -qy * l / 2.0;
     f[5] = -qy * l * l / 12.0;
@@ -1114,18 +1120,18 @@ fn fixed_end_forces(qy: f64, qz: f64, l: f64) -> [f64; 12] {
 
 /// Diagram stations from end forces + UDL. Sign conventions:
 /// N tensile +, V from end shear, M sagging + in each plane.
-fn stations(f: &[f64; 12], q: (f64, f64), l: f64) -> Vec<StationForces> {
+fn stations(f: &[f64; 12], q: (f64, f64, f64), l: f64) -> Vec<StationForces> {
     (0..=10)
         .map(|s| {
             let t = s as f64 / 10.0;
             let x = t * l;
             StationForces {
                 t,
-                n_kn: -f[0],
-                vy_kn: f[1] + q.0 * x,
-                vz_kn: f[2] + q.1 * x,
-                my_knm: f[4] + f[2] * x + q.1 * x * x / 2.0,
-                mz_knm: -f[5] + f[1] * x + q.0 * x * x / 2.0,
+                n_kn: -f[0] - q.0 * x,
+                vy_kn: f[1] + q.1 * x,
+                vz_kn: f[2] + q.2 * x,
+                my_knm: f[4] + f[2] * x + q.2 * x * x / 2.0,
+                mz_knm: -f[5] + f[1] * x + q.1 * x * x / 2.0,
             }
         })
         .collect()

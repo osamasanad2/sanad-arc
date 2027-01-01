@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use crate::bim::{
     BoundaryLocation, ElementKind, ElementType, Level, LevelId, MaterialId, OpeningPoint,
-    OpeningShape, Parameters, TypeId, TypeKind,
+    OpeningShape, ParameterValue, Parameters, TypeId, TypeKind,
 };
 use crate::import::{
     ang, import_id, len, pt, source_params, ImportOptions, ImportPlan, ImportedElement,
@@ -252,9 +252,48 @@ impl StepParser<'_> {
 }
 
 fn parse_step(text: &str) -> BTreeMap<usize, Entity> {
-    // Strip /* */ comments outside strings (rare in IFC, cheap to do).
+    // Split into statements on ';' OUTSIDE quoted strings (SA-096:
+    // a name like 'Cube;One' must not truncate its entity), skipping
+    // /* */ comments outside strings. STEP escapes a quote as ''.
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut in_string = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            current.push(c);
+            if c == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    current.push('\'');
+                    i += 1;
+                } else {
+                    in_string = false;
+                }
+            }
+        } else if c == '\'' {
+            in_string = true;
+            current.push(c);
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            // Comment: skip to */.
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 1; // land on '/', loop step moves past it
+        } else if c == ';' {
+            chunks.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current);
+    }
     let mut entities = BTreeMap::new();
-    for chunk in text.split(';') {
+    for chunk in &chunks {
         let chunk = chunk.trim();
         let Some(eq) = chunk.find('=') else { continue };
         let lhs = chunk[..eq].trim();
@@ -360,6 +399,8 @@ struct IfcImporter {
     type_of: BTreeMap<usize, usize>,
     material_of: BTreeMap<usize, (Option<MaterialId>, f64)>,
     quantities: BTreeMap<usize, BTreeMap<String, f64>>,
+    /// SA-096: element/type entity -> (pset name, property, value).
+    property_sets: BTreeMap<usize, Vec<(String, String, ParameterValue)>>,
     type_cache: BTreeMap<String, TypeId>,
     placement_cache: BTreeMap<usize, Transform>,
 }
@@ -390,6 +431,7 @@ pub fn parse_ifc(
         type_of: BTreeMap::new(),
         material_of: BTreeMap::new(),
         quantities: BTreeMap::new(),
+        property_sets: BTreeMap::new(),
         type_cache: BTreeMap::new(),
         placement_cache: BTreeMap::new(),
     };
@@ -469,6 +511,7 @@ impl IfcImporter {
         self.collect_storeys(options);
         self.collect_relationships();
         self.collect_quantities();
+        self.collect_property_sets();
 
         // Walls first (openings host on them), then the rest, then
         // doors/windows.
@@ -781,6 +824,153 @@ impl IfcImporter {
         }
     }
 
+    /// SA-096: IfcPropertySet preservation. Previously every pset was
+    /// dropped, including Sanad's own SanadParameters (fire_rating
+    /// lost on export→reimport). Element psets arrive via
+    /// IfcRelDefinesByProperties; type psets via HasPropertySets.
+    fn collect_property_sets(&mut self) {
+        let ids: Vec<usize> = self.entities.keys().copied().collect();
+        for id in &ids {
+            let entity = self.entities[id].clone();
+            if entity.kind == "IFCRELDEFINESBYPROPERTIES" {
+                if let (Some(related), Some(definition)) = (
+                    entity.args.get(4),
+                    entity.args.get(5).and_then(|v| v.as_ref()),
+                ) {
+                    let props = self.read_property_set(definition);
+                    if !props.is_empty() {
+                        for element in related.refs() {
+                            self.property_sets
+                                .entry(element)
+                                .or_default()
+                                .extend(props.clone());
+                        }
+                    }
+                }
+            }
+            // Type objects carry HasPropertySets at arg 5.
+            if entity.kind.ends_with("TYPE") {
+                if let Some(sets) = entity.args.get(5) {
+                    let mut props = Vec::new();
+                    for set_ref in sets.refs() {
+                        props.extend(self.read_property_set(set_ref));
+                    }
+                    if !props.is_empty() {
+                        self.property_sets.entry(*id).or_default().extend(props);
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_property_set(
+        &self,
+        reference: usize,
+    ) -> Vec<(String, String, ParameterValue)> {
+        let Some(entity) = self.entities.get(&reference) else {
+            return Vec::new();
+        };
+        if entity.kind != "IFCPROPERTYSET" {
+            return Vec::new();
+        }
+        let pset_name = entity
+            .args
+            .get(2)
+            .and_then(|v| v.as_str())
+            .unwrap_or("PropertySet")
+            .to_string();
+        let mut out = Vec::new();
+        if let Some(list) = entity.args.get(4) {
+            for prop_ref in list.refs() {
+                self.read_property(prop_ref, &pset_name, "", &mut out);
+            }
+        }
+        out
+    }
+
+    fn read_property(
+        &self,
+        reference: usize,
+        pset_name: &str,
+        prefix: &str,
+        out: &mut Vec<(String, String, ParameterValue)>,
+    ) {
+        let Some(entity) = self.entities.get(&reference).cloned() else {
+            return;
+        };
+        let name = entity
+            .args
+            .first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let key = format!("{prefix}{name}");
+        let value = match entity.kind.as_str() {
+            "IFCPROPERTYSINGLEVALUE" => entity
+                .args
+                .get(2)
+                .and_then(|v| self.property_value(v)),
+            "IFCPROPERTYENUMERATEDVALUE" => entity
+                .args
+                .get(2)
+                .and_then(|v| v.as_list())
+                .and_then(|items| items.first())
+                .and_then(|v| self.property_value(v)),
+            "IFCPROPERTYLISTVALUE" => entity
+                .args
+                .get(2)
+                .and_then(|v| v.as_list())
+                .and_then(|items| items.first())
+                .and_then(|v| self.property_value(v)),
+            "IFCPROPERTYBOUNDEDVALUE" => entity
+                .args
+                .get(2)
+                .and_then(|v| self.property_value(v)),
+            "IFCPROPERTYCOMPLEXPROPERTY" => {
+                if let Some(list) = entity.args.get(3) {
+                    for child in list.refs() {
+                        self.read_property(child, pset_name, &format!("{key}."), out);
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(value) = value {
+            out.push((pset_name.to_string(), key, value));
+        }
+    }
+
+    fn property_value(&self, value: &Value) -> Option<ParameterValue> {
+        match value {
+            Value::Str(text) => Some(ParameterValue::Text(text.clone())),
+            Value::Num(n) => Some(ParameterValue::Number(*n)),
+            Value::Enum(e) => match e.as_str() {
+                "T" => Some(ParameterValue::Bool(true)),
+                "F" => Some(ParameterValue::Bool(false)),
+                other => Some(ParameterValue::Text(other.to_string())),
+            },
+            Value::Typed(name, args) => {
+                let inner = args.first()?;
+                match name.to_uppercase().as_str() {
+                    "IFCBOOLEAN" => match inner {
+                        Value::Enum(e) => Some(ParameterValue::Bool(e == "T")),
+                        _ => None,
+                    },
+                    "IFCLENGTHMEASURE" | "IFCPOSITIVELENGTHMEASURE" => inner
+                        .as_num()
+                        .and_then(|n| Quantity::<Length>::try_new(n * self.scale).ok())
+                        .map(ParameterValue::Length),
+                    _ => self.property_value(inner),
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn quantity(&self, entity_id: usize, names: &[&str]) -> Option<f64> {
         let values = self.quantities.get(&entity_id)?;
         names.iter().find_map(|name| values.get(*name).copied())
@@ -824,7 +1014,7 @@ impl IfcImporter {
     }
 
     fn params(&self, entity_id: usize, entity: &Entity) -> Parameters {
-        source_params(
+        let mut params = source_params(
             "ifc",
             &self.source_name,
             &[
@@ -832,7 +1022,38 @@ impl IfcImporter {
                 ("source_global_id", &self.global_id(entity)),
                 ("source_entity", &format!("#{entity_id}")),
             ],
-        )
+        );
+        // SA-096: preserved property sets. SanadParameters keeps its
+        // own keys (round-trip); foreign psets are namespaced
+        // `Pset.Property`; type psets are prefixed `type.` so an
+        // instance value always wins over its type's.
+        let merge = |params: &mut Parameters,
+                     props: &[(String, String, ParameterValue)],
+                     type_scope: bool| {
+            for (pset, name, value) in props {
+                let key = if pset == "SanadParameters" {
+                    if type_scope {
+                        format!("type.{name}")
+                    } else {
+                        name.clone()
+                    }
+                } else if type_scope {
+                    format!("type.{pset}.{name}")
+                } else {
+                    format!("{pset}.{name}")
+                };
+                params.insert(key, value.clone());
+            }
+        };
+        if let Some(type_id) = self.type_of.get(&entity_id) {
+            if let Some(props) = self.property_sets.get(type_id) {
+                merge(&mut params, props, true);
+            }
+        }
+        if let Some(props) = self.property_sets.get(&entity_id) {
+            merge(&mut params, props, false);
+        }
+        params
     }
 
     fn unmapped(&mut self, entity: &Entity, name: String, reason: &str) {
@@ -1207,6 +1428,13 @@ impl IfcImporter {
                     out.push(solid);
                 }
             }
+            // SA-096: IFC4 tessellation (Revit/Archicad/Tekla Body
+            // representation) previously imported as nothing.
+            "IFCTRIANGULATEDFACESET" | "IFCPOLYGONALFACESET" => {
+                if let Some(solid) = self.tessellated_solid(&entity, placement) {
+                    out.push(solid);
+                }
+            }
             "IFCMAPPEDITEM" => {
                 let source = entity.args.first().and_then(|v| v.as_ref());
                 let target = entity
@@ -1397,6 +1625,104 @@ impl IfcImporter {
         }
         Some(Solid {
             vertices,
+            faces,
+            profile_points: Vec::new(),
+            profile_dims: None,
+            depth: 0.0,
+            placement: *placement,
+        })
+    }
+
+    /// IfcTriangulatedFaceSet / IfcPolygonalFaceSet over an
+    /// IfcCartesianPointList3D. Indices are 1-based; PnIndex (when
+    /// present) remaps them into the point list.
+    fn tessellated_solid(&mut self, entity: &Entity, placement: &Transform) -> Option<Solid> {
+        let coords_ref = entity.args.first().and_then(|v| v.as_ref())?;
+        let coords = self.entities.get(&coords_ref).cloned()?;
+        if coords.kind != "IFCCARTESIANPOINTLIST3D" {
+            return None;
+        }
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        if let Some(list) = coords.args.first().and_then(|v| v.as_list()) {
+            for point in list {
+                let c: Vec<f64> = point
+                    .as_list()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|v| v.as_num().unwrap_or(0.0) * self.scale)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                points.push(placement.apply([
+                    c.first().copied().unwrap_or(0.0),
+                    c.get(1).copied().unwrap_or(0.0),
+                    c.get(2).copied().unwrap_or(0.0),
+                ]));
+            }
+        }
+        if points.is_empty() {
+            return None;
+        }
+        // PnIndex position differs: triangulated arg 4, polygonal arg 3.
+        let pn_index: Vec<usize> = entity
+            .args
+            .get(if entity.kind == "IFCTRIANGULATEDFACESET" { 4 } else { 3 })
+            .and_then(|v| v.as_list())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_num().map(|n| n as usize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let resolve = |index_1based: usize| -> Option<u32> {
+            let mapped = if pn_index.is_empty() {
+                index_1based
+            } else {
+                *pn_index.get(index_1based.checked_sub(1)?)?
+            };
+            let zero = mapped.checked_sub(1)?;
+            (zero < points.len()).then_some(zero as u32)
+        };
+        let mut faces: Vec<Vec<u32>> = Vec::new();
+        if entity.kind == "IFCTRIANGULATEDFACESET" {
+            if let Some(coord_index) = entity.args.get(3).and_then(|v| v.as_list()) {
+                for tri in coord_index {
+                    if let Some(indices) = tri.as_list() {
+                        let face: Vec<u32> = indices
+                            .iter()
+                            .filter_map(|v| v.as_num().and_then(|n| resolve(n as usize)))
+                            .collect();
+                        if face.len() >= 3 {
+                            faces.push(face);
+                        }
+                    }
+                }
+            }
+        } else if let Some(face_refs) = entity.args.get(2) {
+            for face_ref in face_refs.refs() {
+                let Some(face_entity) = self.entities.get(&face_ref).cloned() else {
+                    continue;
+                };
+                // IfcPolygonalFace CoordIndex is arg 0;
+                // IfcPolygonalFaceWithVoids has it at arg 0 too.
+                if let Some(indices) = face_entity.args.first().and_then(|v| v.as_list()) {
+                    let face: Vec<u32> = indices
+                        .iter()
+                        .filter_map(|v| v.as_num().and_then(|n| resolve(n as usize)))
+                        .collect();
+                    if face.len() >= 3 {
+                        faces.push(face);
+                    }
+                }
+            }
+        }
+        if faces.is_empty() {
+            return None;
+        }
+        Some(Solid {
+            vertices: points,
             faces,
             profile_points: Vec::new(),
             profile_dims: None,
@@ -2024,7 +2350,7 @@ impl IfcImporter {
             self.unmapped(
                 &entity,
                 name,
-                "no readable Body geometry (extruded solid / faceted brep / mapped item)",
+                "no readable Body geometry (extruded solid / faceted brep / tessellated face set / mapped item)",
             );
             return;
         }

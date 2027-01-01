@@ -36,7 +36,9 @@ use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
 use sanad_core::model::{ElementId, Project};
 use sanad_core::planning::{planning_report, PlanningInput, PlanningReport};
-use sanad_core::quantities::{project_takeoff, takeoff_totals, QuantityLine, QuantityTotal};
+use sanad_core::quantities::{
+    project_takeoff, takeoff_totals, takeoff_totals_from, QuantityLine, QuantityTotal,
+};
 use sanad_core::rooms::{RoomComputed, RoomTag, RoomTagId};
 use sanad_core::sevc::{MergeConflict, MergeOutcome, Repository, SemanticDiff, VersionCompare};
 use sanad_core::sheets::{schedule, sheet_projection, ScheduleTable, SheetProjection, SheetView};
@@ -836,10 +838,14 @@ struct Response {
     /// only on a successful `export_ifc` op.
     #[serde(skip_serializing_if = "Option::is_none")]
     ifc: Option<String>,
-    /// Additive within contract v1 (SA-026): Design History summary +
-    /// serialized repository for local persistence, on every response.
+    /// Additive within contract v1 (SA-026): Design History summary.
     sevc: SevcDto,
-    sevc_json: String,
+    /// Serialized repository for local persistence. SA-096: present
+    /// only when the repository changed since the last response —
+    /// previously the whole history was re-serialized and re-sent
+    /// (double-escaped JSON) on every command/query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sevc_json: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sevc_diff: Option<SemanticDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -929,6 +935,8 @@ pub struct SessionCore {
     last_import_report: Option<ImportReport>,
     last_planning: Option<PlanningReport>,
     last_adk: Option<Vec<AdkStairReport>>,
+    /// SA-096: fingerprint of the last sevc_json actually sent.
+    last_sevc_sent: std::cell::RefCell<Option<String>>,
 }
 
 impl Default for SessionCore {
@@ -958,6 +966,7 @@ impl SessionCore {
             last_import_report: None,
             last_planning: None,
             last_adk: None,
+            last_sevc_sent: std::cell::RefCell::new(None),
         }
     }
 
@@ -1387,14 +1396,44 @@ impl SessionCore {
         ifc: Option<String>,
     ) -> String {
         let project = self.history.project();
+        // SA-096: one takeoff computation per response (totals group
+        // the same lines instead of recomputing the whole takeoff).
+        let takeoff = project_takeoff(project);
+        let totals = takeoff_totals_from(&takeoff);
+        // SA-096: send the serialized SEVC repository only when it
+        // changed since the last response.
+        let sevc_fingerprint = {
+            let mut fp = String::new();
+            fp.push_str(self.repo.current_branch());
+            for commit in self.repo.log() {
+                fp.push('|');
+                fp.push_str(&commit.id);
+            }
+            for (name, id) in self.repo.branches() {
+                fp.push_str(&format!("|b:{name}={id}"));
+            }
+            for (name, id) in self.repo.tags() {
+                fp.push_str(&format!("|t:{name}={id}"));
+            }
+            fp
+        };
+        let sevc_json = {
+            let mut last = self.last_sevc_sent.borrow_mut();
+            if last.as_deref() == Some(sevc_fingerprint.as_str()) {
+                None
+            } else {
+                *last = Some(sevc_fingerprint);
+                Some(serde_json::to_string(&self.repo).unwrap_or_default())
+            }
+        };
         let response = Response {
             contract_version: CONTRACT_VERSION,
             status,
             message,
             revision: self.revision,
             state: state_dto(project),
-            takeoff: project_takeoff(project),
-            takeoff_totals: takeoff_totals(project),
+            takeoff,
+            takeoff_totals: totals,
             project_json: project
                 .is_initialized()
                 .then(|| serde_json::to_string(project).unwrap_or_default()),
@@ -1438,7 +1477,7 @@ impl SessionCore {
                     .map(|chain| chain.iter().map(|c| c.id.clone()).collect())
                     .unwrap_or_default(),
             },
-            sevc_json: serde_json::to_string(&self.repo).unwrap_or_default(),
+            sevc_json,
             sevc_diff: self.last_diff.clone(),
             sevc_conflicts: self.last_conflicts.clone(),
             sevc_preview: self.last_sevc_preview.as_ref().map(|(rev, snapshot)| {
