@@ -2,6 +2,10 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-099 — Vertex/Edge activation fix (owner voice 2027-01-01)
+
+- Owner: «الفرتكس والود مش مفعالات وليس شقالات». Root cause: Modify Vertex/Edge/Face buttons returned early unless a mesh was already selected (hint only, never activated); plan drag had no live preview, grips tiny, 3D edge lines unclickable, Face in 3D dragged instead of arming Push. Fix: buttons always activate with pressed state + options bar (prompt EN/AR, typed ΔX/ΔY/ΔZ + Apply, Free/X/Y axis lock, Exit Esc); next click picks the element, mass/mesh arms grips at once; non-mesh refused into bottom error list, component gets Convert-to-mesh/Keep offer; plan big grips + live reshape preview + Shift multi + one EditMesh/one Undo; 3D big vertex spheres, fat edge tubes, live geometry preview, Shift-drag vertical, Face arms Push/Pull; Esc exits. Headless Chromium laptop 1400 + phone 390 suites ALL PASS, Arabic RTL pass, tsc/build clean, screenshots inspected. Record: `docs/development/tasks/SA-099.md`. Parallel SA-097/SA-098 also touch App.tsx — reconcile merge order. Owner visual confirmation pending.
+
 ## SA-096 — P0 core stabilization (external audit 2027-01-01)
 
 - Owner-commissioned audit (readiness 23/100, advanced prototype) verified claim-by-claim against SA-095 main; all six P0s reproduced then fixed with regression tests (`crates/sanad-core/tests/audit_p0_tests.rs`): takeoff O(W³) → context-once (400 walls 4662→12.5 ms release), T-join -perp disappearance, column self-weight axial UDL, clash sloped pipe/duct (subdivided slope prisms), IFC psets + triangulated/polygonal face sets + semicolon-in-string, SEVC creation-order preservation. WASM: single takeoff per response, `sevc_json` only on repo change. Workspace 259 tests green, WASM regenerated, web build clean. Records: `docs/development/AUDIT-2027-01-01-ROADMAP.md`, `docs/development/tasks/SA-096.md`.
