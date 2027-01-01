@@ -2,6 +2,12 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-097 — P1 correctness wave (external audit 2027-01-01)
+
+- Fixed with known-answer tests (`audit_p1_tests.rs`, workspace 267 green): real CPM critical path (whole chain, predecessor-driven dates) + same-level-only evacuation; Scale clones a shared type for selected instances only (`new_type_ids`); Join/CornerEdit refuse different levels; corner piece between walls is a wall (room/3D closure); core Pin (`SetPinned`, `sanad.pinned` parameter, guard in Command Bus — no longer localStorage-only); dead shortcuts cmp/mass/sphere/loft/sweep via longest-match; warnings width-aware opening edge + same-level disconnected + support-below-only; SEVC field-level merge for disjoint fields. Record: `docs/development/tasks/SA-097.md` (honest limits there).
+- **Queued next SA-098 performance architecture**: incremental WASM delta responses (drop full project_json per command), drop base64 WASM (instantiateStreaming + wasm-opt), Canvas2D/WebGL 2D, InstancedMesh + scene diffing, spatial index, indexed store, delta undo, App.tsx split + ErrorBoundary. Then BIM depth + AISC 360-22 slice.
+- Owner visual confirmation on phone/laptop pending.
+
 ## SA-096 — P0 core stabilization (external audit 2027-01-01)
 
 - Owner-commissioned audit (readiness 23/100, advanced prototype) verified claim-by-claim against SA-095 main; all six P0s reproduced then fixed with regression tests (`crates/sanad-core/tests/audit_p0_tests.rs`): takeoff O(W³) → context-once (400 walls 4662→12.5 ms release), T-join -perp disappearance, column self-weight axial UDL, clash sloped pipe/duct (subdivided slope prisms), IFC psets + triangulated/polygonal face sets + semicolon-in-string, SEVC creation-order preservation. WASM: single takeoff per response, `sevc_json` only on repo change. Workspace 259 tests green, WASM regenerated, web build clean. Records: `docs/development/AUDIT-2027-01-01-ROADMAP.md`, `docs/development/tasks/SA-096.md`.

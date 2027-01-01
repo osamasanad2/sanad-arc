@@ -191,6 +191,11 @@ enum CommandDto {
         key: String,
         value: Option<ParameterValue>,
     },
+    // Additive within contract v1 (SA-097 core Pin).
+    SetPinned {
+        ids: Vec<Uuid>,
+        pinned: bool,
+    },
     DeleteElement {
         id: Uuid,
     },
@@ -343,6 +348,8 @@ enum CommandDto {
         factor: f64,
         #[serde(default)]
         scale_z: bool,
+        #[serde(default)]
+        new_type_ids: Vec<Uuid>,
     },
     StretchElements {
         ids: Vec<Uuid>,
@@ -498,6 +505,10 @@ impl From<CommandDto> for Command {
                 element_id: ElementId::new(element_id),
                 key,
                 value,
+            },
+            CommandDto::SetPinned { ids, pinned } => Command::SetPinned {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                pinned,
             },
             CommandDto::DeleteElement { id } => Command::DeleteElement {
                 id: ElementId::new(id),
@@ -710,7 +721,7 @@ impl From<CommandDto> for Command {
                 mesh_type: mesh_type.map(TypeId::new),
                 name_prefix,
             },
-            CommandDto::ScaleElements { ids, pivot, factor, scale_z } => Command::ScaleElements { ids: ids.into_iter().map(ElementId::new).collect(), pivot, factor, scale_z },
+            CommandDto::ScaleElements { ids, pivot, factor, scale_z, new_type_ids } => Command::ScaleElements { ids: ids.into_iter().map(ElementId::new).collect(), pivot, factor, scale_z, new_type_ids: new_type_ids.into_iter().map(TypeId::new).collect() },
             CommandDto::StretchElements { ids, min, max, delta } => Command::StretchElements { ids: ids.into_iter().map(ElementId::new).collect(), min, max, delta },
             CommandDto::LengthenElement { id, near, delta } => Command::LengthenElement { id: ElementId::new(id), near, delta },
             CommandDto::SplitElement { id, new_id, at } => Command::SplitElement { id: ElementId::new(id), new_id: ElementId::new(new_id), at },

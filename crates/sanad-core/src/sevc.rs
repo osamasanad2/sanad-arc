@@ -20,8 +20,10 @@
 //! - **Rollback**: a *new* commit whose tree equals the target's —
 //!   history is preserved, nothing is rewritten.
 //! - **Three-way merge**: per-entity base/ours/theirs resolution;
-//!   divergent edits to the same entity (incl. delete-vs-modify and
-//!   add/add) are reported as conflicts and no commit is created. A
+//!   SA-097 field-level merge inside an entity when both sides changed
+//!   disjoint JSON fields (arrays/scalars changed on both sides still
+//!   conflict); delete-vs-modify and add/add are reported as conflicts
+//!   and no commit is created. A
 //!   clean entity merge whose result violates project invariants
 //!   (e.g. a door whose host wall was deleted on the other side) is
 //!   also reported as a conflict, never silently applied.
@@ -149,6 +151,47 @@ fn hash_value(value: &Value) -> String {
     sha256_hex(canonical(value).as_bytes())
 }
 
+/// SA-097 recursive three-way JSON merge: objects merge per key;
+/// any other value changed on both sides differently conflicts (None).
+fn merge_values(base: &Value, ours: &Value, theirs: &Value) -> Option<Value> {
+    if ours == theirs {
+        return Some(ours.clone());
+    }
+    if base == ours {
+        return Some(theirs.clone());
+    }
+    if base == theirs {
+        return Some(ours.clone());
+    }
+    let (Value::Object(b), Value::Object(o), Value::Object(t)) = (base, ours, theirs) else {
+        return None;
+    };
+    let keys: BTreeSet<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
+    let mut out = Map::new();
+    for k in keys {
+        let (bv, ov, tv) = (b.get(k), o.get(k), t.get(k));
+        let winner = if ov == tv {
+            ov
+        } else if bv == ov {
+            tv
+        } else if bv == tv {
+            ov
+        } else {
+            match (bv, ov, tv) {
+                (Some(bv), Some(ov), Some(tv)) => {
+                    out.insert(k.clone(), merge_values(bv, ov, tv)?);
+                    continue;
+                }
+                _ => return None,
+            }
+        };
+        if let Some(v) = winner {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    Some(Value::Object(out))
+}
+
 // ------------------------------------------------------------------- types
 
 /// Content address (SHA-256 hex) of an object, tree, or commit.
@@ -208,7 +251,6 @@ pub struct SemanticDiff {
     pub to: Option<ObjectId>,
     pub entries: Vec<DiffEntry>,
 }
-
 
 /// SA-075: one aggregated quantity row of a version snapshot
 /// (element kind x measure), from the deterministic takeoff.
@@ -920,6 +962,39 @@ impl Repository {
                 t // only theirs changed
             } else if b == t {
                 o // only ours changed
+            } else if let (Some(bid), Some(oid), Some(tid)) = (b, o, t) {
+                // SA-097: both modified — try disjoint field merge.
+                let merged_value = match (
+                    self.objects.get(bid),
+                    self.objects.get(oid),
+                    self.objects.get(tid),
+                ) {
+                    (Some(bv), Some(ov), Some(tv)) => merge_values(bv, ov, tv),
+                    _ => None,
+                };
+                match merged_value {
+                    Some(value) => {
+                        let new_oid = hash_value(&value);
+                        self.objects.entry(new_oid.clone()).or_insert(value);
+                        merged.insert(key.clone(), new_oid);
+                        continue;
+                    }
+                    None => {
+                        let (kind, entity_id) = key.split_once(':').unwrap_or((key.as_str(), ""));
+                        conflicts.push(MergeConflict {
+                            key: key.clone(),
+                            entity_kind: kind.to_string(),
+                            entity_id: entity_id.to_string(),
+                            name: self.entity_name(o.or(t).or(b)),
+                            reason: "both_modified".to_string(),
+                            base: b.cloned(),
+                            ours: o.cloned(),
+                            theirs: t.cloned(),
+                            detail: format!("{key} changed on both sides since the merge base"),
+                        });
+                        continue;
+                    }
+                }
             } else {
                 let (kind, entity_id) = key.split_once(':').unwrap_or((key.as_str(), ""));
                 let reason = match (b, o, t) {
@@ -994,7 +1069,6 @@ impl Repository {
         })
     }
 
-
     /// SA-075: first-parent history of a branch, oldest -> newest —
     /// the time-machine slider's scope. Merge side-branches are not
     /// inlined; their commits stay reachable via `log`/diff/compare.
@@ -1033,7 +1107,9 @@ impl Repository {
         let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
         let mut kind_of: BTreeMap<String, &'static str> = BTreeMap::new();
         for element in project.elements() {
-            *counts_by_kind.entry(element.kind().tag().to_string()).or_insert(0) += 1;
+            *counts_by_kind
+                .entry(element.kind().tag().to_string())
+                .or_insert(0) += 1;
             kind_of.insert(element.id().value().to_string(), element.kind().tag());
         }
         let mut grouped: BTreeMap<(String, Measure), SnapshotQuantity> = BTreeMap::new();
@@ -1403,44 +1479,87 @@ mod tests {
         let ok = |h: &mut CommandHistory, c: &Command| {
             assert_eq!(h.execute(c), ValidationResult::Ok, "{c:?}");
         };
-        ok(&mut h, &Command::CreateProject { id: u(1), name: "Villa".into() });
+        ok(
+            &mut h,
+            &Command::CreateProject {
+                id: u(1),
+                name: "Villa".into(),
+            },
+        );
         for (id, name, e) in [(10, "L0", 0.0), (11, "L1", 3.0)] {
-            ok(&mut h, &Command::CreateLevel {
-                id: LevelId::new(u(id)), name: name.into(), elevation: q(e) });
+            ok(
+                &mut h,
+                &Command::CreateLevel {
+                    id: LevelId::new(u(id)),
+                    name: name.into(),
+                    elevation: q(e),
+                },
+            );
         }
-        ok(&mut h, &Command::CreateType {
-            id: TypeId::new(u(20)), name: "Wall 200".into(),
-            kind: TypeKind::Wall { thickness: q(0.2), material_id: None },
-            parameters: Parameters::new() });
-        ok(&mut h, &Command::CreateType {
-            id: TypeId::new(u(21)), name: "Column 0.3".into(),
-            kind: TypeKind::Column { width: q(0.3), depth: q(0.3), material_id: None },
-            parameters: Parameters::new() });
-        ok(&mut h, &Command::AddBimElement {
-            id: ElementId::new(u(100)), name: "Wall A".into(),
-            kind: ElementKind::Wall {
-                type_id: TypeId::new(u(20)),
-                start: Point2::new(0.0, 0.0).unwrap(),
-                end: Point2::new(5.0, 0.0).unwrap(),
-                base_level: LevelId::new(u(10)),
-                top_level: Some(LevelId::new(u(11))),
-                unconnected_height: None,
+        ok(
+            &mut h,
+            &Command::CreateType {
+                id: TypeId::new(u(20)),
+                name: "Wall 200".into(),
+                kind: TypeKind::Wall {
+                    thickness: q(0.2),
+                    material_id: None,
+                },
+                parameters: Parameters::new(),
             },
-            parameters: Parameters::new() });
+        );
+        ok(
+            &mut h,
+            &Command::CreateType {
+                id: TypeId::new(u(21)),
+                name: "Column 0.3".into(),
+                kind: TypeKind::Column {
+                    width: q(0.3),
+                    depth: q(0.3),
+                    material_id: None,
+                },
+                parameters: Parameters::new(),
+            },
+        );
+        ok(
+            &mut h,
+            &Command::AddBimElement {
+                id: ElementId::new(u(100)),
+                name: "Wall A".into(),
+                kind: ElementKind::Wall {
+                    type_id: TypeId::new(u(20)),
+                    start: Point2::new(0.0, 0.0).unwrap(),
+                    end: Point2::new(5.0, 0.0).unwrap(),
+                    base_level: LevelId::new(u(10)),
+                    top_level: Some(LevelId::new(u(11))),
+                    unconnected_height: None,
+                },
+                parameters: Parameters::new(),
+            },
+        );
         let mut repo = Repository::new();
-        let v1 = repo.commit(h.project(), "sanad", 1000, "walls", vec![]).unwrap();
-        ok(&mut h, &Command::AddBimElement {
-            id: ElementId::new(u(101)), name: "Column C1".into(),
-            kind: ElementKind::Column {
-                type_id: TypeId::new(u(21)),
-                base_level: LevelId::new(u(10)),
-                top_level: Some(LevelId::new(u(11))),
-                unconnected_height: None,
-                position: Point2::new(1.0, 1.0).unwrap(),
-                rotation: Quantity::<Angle>::try_new(0.0).unwrap(),
+        let v1 = repo
+            .commit(h.project(), "sanad", 1000, "walls", vec![])
+            .unwrap();
+        ok(
+            &mut h,
+            &Command::AddBimElement {
+                id: ElementId::new(u(101)),
+                name: "Column C1".into(),
+                kind: ElementKind::Column {
+                    type_id: TypeId::new(u(21)),
+                    base_level: LevelId::new(u(10)),
+                    top_level: Some(LevelId::new(u(11))),
+                    unconnected_height: None,
+                    position: Point2::new(1.0, 1.0).unwrap(),
+                    rotation: Quantity::<Angle>::try_new(0.0).unwrap(),
+                },
+                parameters: Parameters::new(),
             },
-            parameters: Parameters::new() });
-        let v2 = repo.commit(h.project(), "omar", 2000, "add column", vec![]).unwrap();
+        );
+        let v2 = repo
+            .commit(h.project(), "omar", 2000, "add column", vec![])
+            .unwrap();
         (repo, v1, v2)
     }
 
@@ -1457,24 +1576,36 @@ mod tests {
         assert_eq!(repo.current_branch(), "main");
         assert_eq!(repo.attribution_log().len(), attribution_before);
         // Slider scope: first-parent history oldest -> newest.
-        let history: Vec<&str> = repo.branch_history("main").unwrap()
-            .iter().map(|c| c.message.as_str()).collect();
+        let history: Vec<&str> = repo
+            .branch_history("main")
+            .unwrap()
+            .iter()
+            .map(|c| c.message.as_str())
+            .collect();
         assert_eq!(history, ["walls", "add column"]);
         assert!(repo.branch_history("nope").is_err());
         // Branch from the past version; original line untouched.
-        let target = repo.create_branch("option-b", Some(&v1), "layla", 3000).unwrap();
+        let target = repo
+            .create_branch("option-b", Some(&v1), "layla", 3000)
+            .unwrap();
         assert_eq!(target, v1);
         assert_eq!(repo.branches()["main"], v2);
         assert_eq!(repo.head_commit().unwrap().id, v2);
         let branch_project = repo.checkout_branch("option-b", "layla", 3100).unwrap();
         assert_eq!(branch_project.elements().len(), 1);
         // Duplicate / invalid names and unknown revs error visibly.
-        assert!(repo.create_branch("option-b", Some(&v1), "a", 1)
-            .unwrap_err().starts_with("sevc.branch_exists"));
-        assert!(repo.create_branch("bad name", Some(&v1), "a", 1)
-            .unwrap_err().starts_with("sevc.invalid_branch_name"));
-        assert!(repo.create_branch("ok-name", Some("deadbeef"), "a", 1)
-            .unwrap_err().starts_with("sevc.unknown_revision"));
+        assert!(repo
+            .create_branch("option-b", Some(&v1), "a", 1)
+            .unwrap_err()
+            .starts_with("sevc.branch_exists"));
+        assert!(repo
+            .create_branch("bad name", Some(&v1), "a", 1)
+            .unwrap_err()
+            .starts_with("sevc.invalid_branch_name"));
+        assert!(repo
+            .create_branch("ok-name", Some("deadbeef"), "a", 1)
+            .unwrap_err()
+            .starts_with("sevc.unknown_revision"));
         assert!(repo.project_at("deadbeef").is_err());
     }
 
@@ -1483,8 +1614,12 @@ mod tests {
         let (repo, v1, v2) = two_version_repo();
         let mut input = PlanningInput::default();
         // Wall priced by net area, column by volume (planning keys).
-        input.prices.insert("architecture:wall 200:area".into(), 100.0);
-        input.prices.insert("structure:column 0.3:volume".into(), 1000.0);
+        input
+            .prices
+            .insert("architecture:wall 200:area".into(), 100.0);
+        input
+            .prices
+            .insert("structure:column 0.3:volume".into(), 1000.0);
         let cmp = repo.compare(&v1, &v2, Some(&input)).unwrap();
         assert_eq!(cmp.a.element_total, 1);
         assert_eq!(cmp.b.element_total, 2);
@@ -1492,7 +1627,9 @@ mod tests {
         assert_eq!(cmp.a.counts_by_kind.get("column"), None);
         assert_eq!(cmp.b.counts_by_kind.get("column"), Some(&1));
         let qty = |s: &SnapshotSummary, kind: &str, m: Measure| {
-            s.quantities.iter().find(|r| r.kind == kind && r.measure == m)
+            s.quantities
+                .iter()
+                .find(|r| r.kind == kind && r.measure == m)
                 .map(|r| r.value)
         };
         assert_eq!(qty(&cmp.a, "wall", Measure::Length), Some(5.0));
@@ -1518,5 +1655,4 @@ mod tests {
         assert!(repo.compare("deadbeef", &v2, None).is_err());
         assert_eq!(repo.head_commit().unwrap().id, v2);
     }
-
 }

@@ -115,6 +115,15 @@ pub enum Command {
         key: String,
         value: Option<ParameterValue>,
     },
+    /// SA-097 core Pin: pin/unpin elements (stored as the reserved
+    /// instance parameter `sanad.pinned`, so it persists in the
+    /// project/SEVC/IFC parameters). Pinned elements refuse every
+    /// geometry/type/parameter/delete command in the core — not just
+    /// in one browser's localStorage — until unpinned.
+    SetPinned {
+        ids: Vec<ElementId>,
+        pinned: bool,
+    },
     /// Delete an element; same hosted-opening guard as `RemoveElement`.
     DeleteElement {
         id: ElementId,
@@ -356,6 +365,10 @@ pub enum Command {
         factor: f64,
         #[serde(default)]
         scale_z: bool,
+        /// SA-097: fresh type ids for cloning a shared type so
+        /// unselected instances are not resized.
+        #[serde(default)]
+        new_type_ids: Vec<TypeId>,
     },
     /// SA-078 AutoCAD Stretch: plan points of the selection inside the
     /// crossing window (`min`..`max`) move by `delta`, others stay.
@@ -2172,7 +2185,8 @@ fn modify_plan_for(
             pivot,
             factor,
             scale_z,
-        } => m::scale_elements(project, ids, *pivot, *factor, *scale_z),
+            new_type_ids,
+        } => m::scale_elements(project, ids, *pivot, *factor, *scale_z, new_type_ids),
         Command::StretchElements {
             ids,
             min,
@@ -2232,9 +2246,134 @@ fn modify_plan_for(
     })
 }
 
+/// SA-097 reserved instance parameter carrying core Pin state.
+pub const PINNED_PARAMETER: &str = "sanad.pinned";
+
+pub fn element_is_pinned(project: &Project, id: ElementId) -> bool {
+    project
+        .element(id)
+        .map(|e| {
+            e.parameters().get(PINNED_PARAMETER) == Some(&crate::bim::ParameterValue::Bool(true))
+        })
+        .unwrap_or(false)
+}
+
+/// Elements a command would mutate (copy-like commands that leave the
+/// source untouched return empty). Pinned targets refuse the command.
+fn pin_guard(command: &Command, project: &Project) -> Option<ValidationResult> {
+    let mut targets: Vec<ElementId> = match command {
+        Command::SetPinned { .. }
+        | Command::CreateProject { .. }
+        | Command::AddElement { .. }
+        | Command::RenameProject { .. }
+        | Command::RenameElement { .. }
+        | Command::CreateLevel { .. }
+        | Command::CreateGrid { .. }
+        | Command::UpdateGrid { .. }
+        | Command::DeleteGrid { .. }
+        | Command::CreateMaterial { .. }
+        | Command::UpdateMaterialAppearance { .. }
+        | Command::CreateType { .. }
+        | Command::CopyElement { .. }
+        | Command::AddDimension { .. }
+        | Command::DeleteDimension { .. }
+        | Command::AddRoomTag { .. }
+        | Command::DeleteRoomTag { .. }
+        | Command::UpdateRoomTag { .. }
+        | Command::CreateMeshPrimitive { .. }
+        | Command::CopyElementsToLevel { .. }
+        | Command::ArrayElement { .. }
+        | Command::OffsetElement { .. }
+        | Command::ArrayCopies { .. }
+        | Command::OffsetProfile { .. }
+        | Command::BakeFlow { .. }
+        | Command::ImportBatch { .. } => Vec::new(),
+        Command::AddBimElement { kind, .. } => kind.host_wall().into_iter().collect(),
+        Command::RemoveElement { id }
+        | Command::DeleteElement { id }
+        | Command::UpdateElement { id, .. }
+        | Command::ChangeType { id, .. }
+        | Command::EditMesh { id, .. }
+        | Command::MoveElementToLevel { id, .. }
+        | Command::TrimExtendElement { id, .. }
+        | Command::LengthenElement { id, .. }
+        | Command::SplitElement { id, .. }
+        | Command::CornerProfile { id, .. }
+        | Command::ExplodeElement { id, .. }
+        | Command::TrimExtendMode { id, .. } => vec![*id],
+        Command::SetParameter {
+            element_id, key, ..
+        } => {
+            if key.trim() == PINNED_PARAMETER {
+                Vec::new()
+            } else {
+                vec![*element_id]
+            }
+        }
+        Command::RotateElements { ids, .. }
+        | Command::MirrorElements { ids, .. }
+        | Command::AlignElements { ids, .. }
+        | Command::ScaleElements { ids, .. }
+        | Command::StretchElements { ids, .. } => ids.clone(),
+        Command::JoinElements {
+            first_id,
+            second_id,
+        }
+        | Command::CornerEdit {
+            first_id,
+            second_id,
+            ..
+        } => vec![*first_id, *second_id],
+        Command::UpdateLevel { id, .. } | Command::DeleteLevel { id } => project
+            .elements()
+            .iter()
+            .filter(|e| e.kind().references_level(*id))
+            .map(|e| e.id())
+            .collect(),
+        Command::UpdateTypeKind { id, .. }
+        | Command::SetTypeParameter { type_id: id, .. }
+        | Command::SetTypeMaterial { type_id: id, .. } => project
+            .elements()
+            .iter()
+            .filter(|e| e.kind().type_id() == Some(*id))
+            .map(|e| e.id())
+            .collect(),
+    };
+    // A pinned hosted opening also locks its host wall's geometry.
+    let hosted: Vec<ElementId> = project
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.kind()
+                .host_wall()
+                .map(|h| targets.contains(&h))
+                .unwrap_or(false)
+        })
+        .map(|e| e.id())
+        .collect();
+    targets.extend(hosted);
+    let pinned: Vec<String> = targets
+        .iter()
+        .filter(|id| element_is_pinned(project, **id))
+        .filter_map(|id| project.element(*id).map(|e| e.name().to_string()))
+        .collect();
+    if pinned.is_empty() {
+        None
+    } else {
+        Some(invalid(format!(
+            "element.pinned: {} is pinned — unpin it first (Pin tool)",
+            pinned.join(", ")
+        )))
+    }
+}
+
 impl Command {
     /// Validate the command without mutating any project state.
     pub fn validate(&self, project: &Project) -> ValidationResult {
+        // SA-097 core Pin refuses mutating commands before anything else.
+        if let Some(result) = pin_guard(self, project) {
+            return result;
+        }
         // SA-078 complete-Modify commands: plan + candidate validation.
         if let Some(plan) = modify_plan_for(self, project) {
             return match plan {
@@ -2507,6 +2646,20 @@ impl Command {
                     };
                 }
                 validate_candidate(project, |c| c.add_element(element))
+            }
+            Command::SetPinned { ids, .. } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if ids.is_empty() {
+                    return invalid("pin.empty: no elements selected".into());
+                }
+                for id in ids {
+                    if project.element(*id).is_none() {
+                        return invalid("element.not_found: element not found".into());
+                    }
+                }
+                ValidationResult::Ok
             }
             Command::SetParameter {
                 element_id,
@@ -3376,6 +3529,20 @@ impl CommandBus {
                         kind.clone(),
                         parameters.clone(),
                     ));
+                }
+                ValidationResult::Ok
+            }
+            Command::SetPinned { ids, pinned } => {
+                for id in ids {
+                    project.set_element_parameter(
+                        *id,
+                        PINNED_PARAMETER.to_string(),
+                        if *pinned {
+                            Some(crate::bim::ParameterValue::Bool(true))
+                        } else {
+                            None
+                        },
+                    );
                 }
                 ValidationResult::Ok
             }

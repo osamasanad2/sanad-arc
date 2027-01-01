@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 
-use crate::bim::{ElementKind, Point2};
+use crate::bim::{ElementKind, Point2, TypeKind};
 use crate::model::{ElementId, Project};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -72,13 +72,18 @@ impl Project {
             z <= lowest + 0.01
                 || floors
                     .iter()
-                    .any(|(fz, poly)| (fz - z).abs() <= 0.6 && point_in_polygon(p, poly))
+                    .any(|(fz, poly)| *fz <= z + 0.01 && z - fz <= 0.6 && point_in_polygon(p, poly))
         };
-        let walls: Vec<(ElementId, Point2, Point2)> = self
+        let walls: Vec<(ElementId, Point2, Point2, crate::bim::LevelId)> = self
             .elements()
             .iter()
             .filter_map(|e| match e.kind() {
-                ElementKind::Wall { start, end, .. } => Some((e.id(), *start, *end)),
+                ElementKind::Wall {
+                    start,
+                    end,
+                    base_level,
+                    ..
+                } => Some((e.id(), *start, *end, *base_level)),
                 _ => None,
             })
             .collect();
@@ -120,8 +125,9 @@ impl Project {
                         );
                     }
                     for (label, pt) in [("start", start), ("end", end)] {
-                        let joined = walls.iter().any(|(id, s, e)| {
+                        let joined = walls.iter().any(|(id, s, e, lvl)| {
                             *id != element.id()
+                                && lvl == base_level
                                 && (dist(*pt, *s) < 0.05
                                     || dist(*pt, *e) < 0.05
                                     || point_segment_distance(*pt, *s, *e) < 0.05)
@@ -169,10 +175,24 @@ impl Project {
                     offset_along_wall,
                     ..
                 } => {
-                    if let Some((_, s, e)) = walls.iter().find(|(id, _, _)| id == host_wall) {
+                    if let Some((_, s, e, _)) = walls.iter().find(|(id, _, _, _)| id == host_wall) {
                         let len = dist(*s, *e);
                         let off = offset_along_wall.value();
-                        if off < 0.1 || off > len - 0.1 {
+                        // SA-097: far edge = offset + opening width.
+                        let width = match element.kind() {
+                            ElementKind::WallOpening { shape, .. } => shape.width_m(),
+                            _ => element
+                                .kind()
+                                .type_id()
+                                .and_then(|t| self.type_by_id(t))
+                                .map(|t| match &t.kind {
+                                    TypeKind::Door { width, .. }
+                                    | TypeKind::Window { width, .. } => width.value(),
+                                    _ => 0.0,
+                                })
+                                .unwrap_or(0.0),
+                        };
+                        if off < 0.1 || off + width > len - 0.1 {
                             warn("opening.at_wall_edge", "warning", element, format!(
                                 "Opening is at the very edge of its host wall (offset {off:.2} m of {len:.2} m)."));
                         }
@@ -384,7 +404,9 @@ impl Project {
             }
         }
         out.sort_by(|a, b| a.code.cmp(b.code).then(a.element_name.cmp(&b.element_name)));
-        out.dedup_by(|a, b| a.code == b.code && a.element_id == b.element_id);
+        out.dedup_by(|a, b| {
+            a.code == b.code && a.element_id == b.element_id && a.message == b.message
+        });
         out
     }
 }
