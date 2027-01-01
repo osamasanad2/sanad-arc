@@ -995,6 +995,33 @@ impl SessionCore {
                 }
                 None => self.respond("malformed", Some("execute requires a command".into())),
             },
+            // SA-094: atomic command batch = one undo step (component
+            // Push/Pull clone+change+resize). All-or-nothing via core.
+            "execute_batch" => match request.commands {
+                Some(dtos) => {
+                    if dtos.is_empty() || dtos.len() > 50 {
+                        return self.respond(
+                            "invalid",
+                            Some("execute_batch requires 1..=50 commands".into()),
+                        );
+                    }
+                    let before = self.history.project().clone();
+                    let commands: Vec<Command> = dtos.into_iter().map(Command::from).collect();
+                    match self.history.execute_batch(&commands) {
+                        ValidationResult::Ok => {
+                            if *self.history.project() != before {
+                                self.revision += 1;
+                                self.pending.extend(commands);
+                            }
+                            self.respond("ok", None)
+                        }
+                        ValidationResult::Invalid(message) => {
+                            self.respond("invalid", Some(message))
+                        }
+                    }
+                }
+                None => self.respond("malformed", Some("execute_batch requires commands".into())),
+            },
             "undo" => {
                 if self.history.undo() {
                     self.revision += 1;

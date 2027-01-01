@@ -58,6 +58,10 @@ import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import WallOpeningEditor from './shell/WallOpeningEditor';
 import { ErrorList } from './shell/ErrorList';
+import {
+  componentFaces, planComponentPush,
+  type CompFace, type CompFaceInfo,
+} from './shell/componentPushPull';
 import { pushError } from './shell/errorStore';
 import {
   OPENING_SHAPES, normaliseDrawn, openingArea, openingHeight, openingOutline,
@@ -75,7 +79,7 @@ import {
 import SketchTab, { type SketchModifyOp, type SketchOpts } from './shell/SketchTab';
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
-import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS } from './shell/typeCatalog';
+import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS, materialAppearance, materialColor } from './shell/typeCatalog';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
 import { loadRender, RENDER_KEY, type RenderSettings } from './render';
@@ -647,7 +651,13 @@ export default function App(): JSX.Element {
   // SA-091 face-choice hover (Push/Pull dedicated tool, not Select).
   const [faceHover, setFaceHover] = useState<{
     elementId: string; face: number; polygon: Point[];
-    label: string } | null>(null);
+    label: string; comp?: CompFace; param?: string } | null>(null);
+  // SA-094: linked-instance scope for component Push/Pull (instance
+  // only clones a shared type; all edits every linked instance).
+  const [ppScope, setPpScope] = useState<'instance' | 'all'>('instance');
+  // SA-094 convert-on-push offer (status bar, never centre popup).
+  const [convertOffer, setConvertOffer] = useState<{
+    elementId: string; message: string } | null>(null);
   // SA-092 sub-object vertex/edge drag (Rhino-style grips).
   const subDragRef = useRef<{ elementId: string;
     mode: 'vertex' | 'edge'; indices: number[];
@@ -656,7 +666,7 @@ export default function App(): JSX.Element {
     elementId: string; face: number; normal: Pt3;
     polygon: Point[]; startPlan: Point; startScreenY: number;
     distance: number; typed: string; phase: 'drag' | 'armed';
-    moved: boolean;
+    moved: boolean; comp?: CompFace; label?: string; param?: string;
   } | null>(null);
   // SA-056: plan shows the active level solid, other levels ghosted
   // (underlay); All levels makes every level solid/selectable.
@@ -799,6 +809,12 @@ export default function App(): JSX.Element {
   }, [dispatch]);
   const execute = useCallback(
     (command: unknown) => dispatch({ contract_version: 1, op: 'execute', command }),
+    [dispatch],
+  );
+  // SA-094: atomic batch = one undo step (core execute_batch).
+  const executeBatch = useCallback(
+    (commands: unknown[]) => dispatch({
+      contract_version: 1, op: 'execute_batch', commands }),
     [dispatch],
   );
 
@@ -963,7 +979,8 @@ export default function App(): JSX.Element {
         if (!matId.has(preset.material)) {
           const id = crypto.randomUUID();
           execute({ type: 'CreateMaterial', id, name: preset.material,
-            category: preset.category, density_kg_m3: preset.density });
+            category: preset.category, density_kg_m3: preset.density,
+            appearance: materialAppearance(preset.material) });
           matId.set(preset.material, id);
         }
         if (!types.some((ty) => ty.name === preset.name))
@@ -1386,17 +1403,75 @@ export default function App(): JSX.Element {
     [walls, state, view.scale, ortho, wallStart, floorPoints, snapEndpoint, snapGrid, lang],
   );
 
-  // SA-073 Push/Pull commit: exactly one EditMesh extrude_face via
-  // the Command Bus; the core recomputes the normal and validates.
-  // Negative distance pushes the face in. Preview never mutates.
+  // SA-094: studio definition of a component type (null = catalog
+  // dimension-parametric component).
+  const compDefOf = useCallback((typeId: string): CustomComponentDef | null => {
+    const ty = state?.types.find((x) => x.id === typeId);
+    if (!ty || ty.kind.family !== 'component') return null;
+    const defJson = ty.parameters?.studio_definition as
+      { value?: string } | undefined;
+    if (!defJson?.value) return null;
+    return defFromStudioJson(ty.kind.component, ty.name,
+      ty.kind.width, ty.kind.depth, ty.kind.height, defJson.value);
+  }, [state]);
+  // SA-095: painted colour of an element (type material), plan+3D.
+  const paintedColor = useCallback((el: ElementState): string | null => {
+    if (!('type_id' in el.kind)) return null;
+    const ty = state?.types.find((x) => x.id ===
+      (el.kind as { type_id: string }).type_id);
+    const mid = ty && 'material_id' in ty.kind ? ty.kind.material_id : null;
+    if (!mid) return null;
+    const mat = (state?.materials ?? []).find((m) => m.id === mid);
+    return mat ? materialColor(mat) : null;
+  }, [state]);
+  const compInstanceCount = useCallback((typeId: string): number =>
+    (state?.elements ?? []).filter((e) => e.kind.kind === 'component'
+      && e.kind.type_id === typeId).length, [state]);
+
+  // SA-073/094 Push/Pull commit: mesh/mass = one EditMesh
+  // extrude_face; component (every kind) = planned commands as one
+  // atomic batch. Preview never mutates; rejection goes to the
+  // bottom error list with a convert-to-mesh offer when applicable.
   const commitPushPull = useCallback((distance: number,
-    target?: { elementId: string; face: number }) => {
+    target?: { elementId: string; face: number; comp?: CompFace }) => {
     const pp = target ?? pushPull;
     if (!pp) return;
     setPushPull(null);
     if (Math.abs(distance) < 0.005) {
       setHint(lang === 'ar' ? 'دفع/سحب: المسافة صفر — لم يتغير شيء'
         : 'Push/Pull: zero distance — nothing changed.');
+      return;
+    }
+    const el = state?.elements.find((x) => x.id === pp.elementId);
+    if (el?.kind.kind === 'component' && pp.comp) {
+      const type = state?.types.find((x) => x.id ===
+        (el.kind as { type_id: string }).type_id);
+      if (!type) return;
+      const plan = planComponentPush({
+        el, type, def: compDefOf(type.id), face: pp.comp, distance,
+        scope: ppScope, instanceCount: compInstanceCount(type.id),
+        newTypeId: crypto.randomUUID(),
+      });
+      if (!plan.ok) {
+        const msg = lang === 'ar' ? plan.errorAr : plan.errorEn;
+        pushError('error', msg, lang === 'ar' ? 'دفع/سحب' : 'Push/Pull', el.id);
+        setHint(msg);
+        if (plan.convertible) setConvertOffer({ elementId: el.id, message: msg });
+        return;
+      }
+      setConvertOffer(null);
+      const res = executeBatch(plan.commands);
+      if (res?.status === 'ok') {
+        setSelection([el.id]);
+        setHint((lang === 'ar' ? plan.summaryAr : plan.summaryEn)
+          + (lang === 'ar' ? ' — انقر وجهًا آخر أو Esc'
+            : ' — click another face or Esc'));
+      } else {
+        const msg = res?.message ?? 'Push/Pull rejected by the core.';
+        pushError('error', msg, lang === 'ar' ? 'دفع/سحب' : 'Push/Pull', el.id);
+        setHint(msg);
+        setConvertOffer({ elementId: el.id, message: msg });
+      }
       return;
     }
     const res = execute({ type: 'EditMesh', id: pp.elementId,
@@ -1409,9 +1484,12 @@ export default function App(): JSX.Element {
         ? `دفع/سحب ${distance > 0 ? '+' : ''}${distance.toFixed(2)} م ✓ — انقر وجهًا آخر أو Esc`
         : `Push/Pull ${distance > 0 ? '+' : ''}${distance.toFixed(2)} m ✓ — click another face or Esc`);
     } else {
-      setHint(res?.message ?? 'Push/Pull rejected by the core.');
+      const msg = res?.message ?? 'Push/Pull rejected by the core.';
+      pushError('error', msg, lang === 'ar' ? 'دفع/سحب' : 'Push/Pull', pp.elementId);
+      setHint(msg);
     }
-  }, [execute, lang, setSelection, pushPull]);
+  }, [execute, executeBatch, lang, setSelection, pushPull, state,
+    compDefOf, compInstanceCount, ppScope]);
 
   // SA-087: connected walls stay linked. After a wall moves (body
   // drag, endpoint grip, 3D move/grip), walls whose endpoint coincided
@@ -3068,18 +3146,82 @@ export default function App(): JSX.Element {
         if (!ids.length) { setHint(s.needSelection); break; }
         armPick('matchType', null); break;
       case 'createSimilar': createSimilar(); break;
-      case 'paint':
+      case 'paint': {
+        // SA-095: visibly activate — leave any drawing tool, preselect
+        // a material so the first click already paints, open picker.
+        if (sketchCtxRef.current) { blockSketchEdit(); break; }
+        setTool('select'); setPushPull(null); setFaceHover(null);
+        if (!modifyOpts.paintMaterialId) {
+          const first = (state?.materials ?? [])[0];
+          if (first) setModifyOpts((o) => ({ ...o, paintMaterialId: first.id }));
+        }
         armPick('paint', 'paint');
         setHint(lang === 'ar'
           ? 'اختر المادة ثم انقر عنصرًا لدهانه — يبقى نشطًا لعدة نقرات، Esc للخروج'
           : 'Choose a material, then click an element to paint it — stays active, Esc exits');
         break;
+      }
       case 'editProfile': armPick('editProfile', 'editProfile'); break;
       case 'delete': deleteSelected(); break;
     }
   };
   const runModifyToolRef = useRef(runModifyTool);
   runModifyToolRef.current = runModifyTool;
+
+  // SA-093/095 Paint: instance-only by default (clone type WITH its
+  // parameters — SA-095 fix: the old clone dropped studio_definition,
+  // destroying sketch-component geometry), whole-type on toggle.
+  // One atomic batch = one undo per application. Plan + 3D share it.
+  const applyPaint = (hit: ElementState): void => {
+    const ar2 = lang === 'ar';
+    if (!modifyOpts.paintMaterialId) {
+      setHint(ar2 ? 'اختر المادة أولًا من لوحة الدهان'
+        : 'Choose a material in the Paint panel first');
+      return;
+    }
+    if (!('type_id' in hit.kind)) {
+      const msg = ar2
+        ? `«${hit.name}» لا يقبل الدهان (لا نوع له) — انقر جدارًا أو كتلة أو مكونًا`
+        : `“${hit.name}” cannot be painted (it has no type) — click a wall, mass or component`;
+      pushError('warning', msg, ar2 ? 'دهان' : 'Paint', hit.id);
+      setHint(msg);
+      return;
+    }
+    if (guardPinned([hit.id])) return;
+    const mat = (state?.materials ?? [])
+      .find((m) => m.id === modifyOpts.paintMaterialId);
+    if (modifyOpts.paintToType) {
+      const res = execute({ type: 'SetTypeMaterial',
+        type_id: (hit.kind as { type_id: string }).type_id,
+        material_id: modifyOpts.paintMaterialId });
+      if (res?.status === 'ok') {
+        setSelection([hit.id]);
+        setHint(ar2 ? `دُهن نوع «${hit.name}» كله بـ${mat?.name ?? ''} ✓ — انقر عناصر أخرى أو Esc`
+          : `Painted the whole type of “${hit.name}” ${mat?.name ?? ''} ✓ — click more or Esc`);
+      } else setHint(res?.message ?? 'Paint rejected');
+      return;
+    }
+    const srcType = (state?.types ?? [])
+      .find((ty) => ty.id === (hit.kind as { type_id: string }).type_id);
+    if (!srcType) return;
+    const newTypeId = crypto.randomUUID();
+    const kind = { ...srcType.kind, material_id: modifyOpts.paintMaterialId };
+    const res = executeBatch([
+      { type: 'CreateType', id: newTypeId,
+        name: `${srcType.name} · ${mat?.name ?? 'Paint'}`, kind,
+        parameters: srcType.parameters ?? {} },
+      { type: 'ChangeType', id: hit.id, type_id: newTypeId },
+    ]);
+    if (res?.status === 'ok') {
+      setSelection([hit.id]);
+      setHint(ar2 ? `دُهن «${hit.name}» بـ${mat?.name ?? ''} ✓ — انقر عناصر أخرى أو Esc`
+        : `Painted “${hit.name}” ${mat?.name ?? ''} ✓ — click more or Esc`);
+    } else {
+      const msg = res?.message ?? 'Paint rejected';
+      pushError('error', msg, ar2 ? 'دهان' : 'Paint', hit.id);
+      setHint(msg);
+    }
+  };
 
   // Canvas clicks while a Modify pick is armed. Returns true when
   // the click was consumed (plan handler must not fall through).
@@ -3296,36 +3438,10 @@ export default function App(): JSX.Element {
       return true;
     }
     if (pick === 'paint') {
-      if (!modifyOpts.paintMaterialId) {
-        setHint(ar ? 'اختر المادة أولًا من لوحة الدهان' : 'Choose a material in the Paint panel first');
-        return true;
-      }
-      if (!hit || !('type_id' in hit.kind)) { setHint(modifyHint('paint', lang)); return true; }
-      if (guardPinned([hit.id])) return true;
-      if (modifyOpts.paintToType) {
-        const res = execute({ type: 'SetTypeMaterial', type_id: hit.kind.type_id,
-          material_id: modifyOpts.paintMaterialId });
-        if (res?.status === 'ok')
-          setHint(ar ? `دُهن نوع «${hit.name}» كله ✓ — انقر عناصر أخرى أو Esc`
-            : `Painted the whole type of “${hit.name}” ✓ — click more or Esc`);
-        return true;
-      }
-      // SA-093 instance-only: duplicate the type with the material
-      // and assign it to this element alone (quantities follow).
-      const srcType = (state.types ?? []).find((ty) => ty.id === (hit.kind as { type_id: string }).type_id);
-      if (!srcType) return true;
-      const mat = (state.materials ?? []).find((m) => m.id === modifyOpts.paintMaterialId);
-      const newTypeId = crypto.randomUUID();
-      const kind = { ...srcType.kind, material_id: modifyOpts.paintMaterialId };
-      const r1 = execute({ type: 'CreateType', id: newTypeId,
-        name: `${srcType.name} · ${mat?.name ?? 'Paint'}`, kind });
-      if (r1?.status !== 'ok') { setHint(r1?.message ?? 'Paint rejected'); return true; }
-      const r2 = execute({ type: 'ChangeType', id: hit.id, type_id: newTypeId });
-      if (r2?.status === 'ok') {
-        setSelection([hit.id]);
-        setHint(ar ? `دُهن «${hit.name}» بـ${mat?.name ?? ''} ✓ — انقر عناصر أخرى أو Esc`
-          : `Painted “${hit.name}” ${mat?.name ?? ''} ✓ — click more or Esc`);
-      } else setHint(r2?.message ?? 'Paint rejected');
+      if (hit) applyPaint(hit);
+      else setHint(lang === 'ar'
+        ? 'اختر المادة ثم انقر عنصرًا لدهانه'
+        : 'Choose a material, then click an element to paint it');
       return true;
     }
     if (pick === 'editProfile') {
@@ -3424,6 +3540,7 @@ export default function App(): JSX.Element {
     setTrimTarget(null);
     setDrag(null);
     setPushPull(null);
+    setConvertOffer(null);
     // SA-032 door/window + SA-042 Modify parity: select/move/copy/
     // mirror/trim edit directly in 3D; creation tools return to plan.
     if (next === 'grid') { openSitePlan(); return; }
@@ -3450,8 +3567,8 @@ export default function App(): JSX.Element {
     // SA-091: face-edit tools prompt to choose a face (status bar,
     // never centre screen); hover highlights the candidate face.
     if (next === 'pushPull') setHint(lang === 'ar'
-      ? 'اختر الوجه الذي تريد تعديله — مرّر فوق وجه كتلة ثم انقر واسحب (Tab للتنقل بين الأوجه، Esc للإلغاء)'
-      : 'Select a face to edit — hover a mass face, click and drag (Tab cycles faces, Esc cancels)');
+      ? 'اختر الوجه الذي تريد تعديله — مرّر فوق وجه كتلة أو أي مكون ثم انقر واسحب (Tab للتنقل بين الأوجه، Esc للإلغاء)'
+      : 'Select a face to edit — hover a mass or any component face, click and drag (Tab cycles faces, Esc cancels)');
     if (next === 'wallOpening' && !selected) setHint(lang === 'ar'
       ? 'اختر وجه الحائط — انقر حائطًا لرسم الفتحة على وجهه'
       : 'Select a wall face — click a wall to sketch the opening on its face');
@@ -3831,7 +3948,27 @@ export default function App(): JSX.Element {
         e.preventDefault();
         const elId = faceHover?.elementId ?? selectedId;
         const el = state?.elements.find((x) => x.id === elId);
-        if (el?.kind.kind === 'mesh' && el.kind.faces.length) {
+        if (el?.kind.kind === 'component') {
+          const type = state?.types.find((x) => x.id ===
+            (el.kind as { type_id: string }).type_id);
+          const computed = (state?.components ?? [])
+            .find((c) => c.element_id === el.id);
+          if (type && computed) {
+            const faces = componentFaces(el, type, computed,
+              compDefOf(type.id));
+            if (faces.length) {
+              const next = ((faceHover?.elementId === el.id
+                ? faceHover.face : -1) + 1) % faces.length;
+              const info = faces[next];
+              setFaceHover({ elementId: el.id, face: next,
+                polygon: info.polygon, comp: info.face,
+                param: lang === 'ar' ? info.paramAr : info.paramEn,
+                label: `${lang === 'ar' ? info.labelAr : info.labelEn} · ${lang === 'ar' ? info.paramAr : info.paramEn} (${next + 1}/${faces.length})` });
+              setSelection([el.id]);
+              setMeshMode('object'); setMeshSelection(null);
+            }
+          }
+        } else if (el?.kind.kind === 'mesh' && el.kind.faces.length) {
           const next = ((faceHover?.face ?? -1) + 1) % el.kind.faces.length;
           const mk = el.kind;
           setFaceHover({ elementId: el.id, face: next,
@@ -4227,42 +4364,74 @@ export default function App(): JSX.Element {
     return String(i);
   }
 
-  /** SA-073 plan Push/Pull face pick: containing face with the
-   * highest centroid (top face wins over bottom); vertical faces
-   * project to a plan line, so fall back to the nearest projected
-   * face edge within tolerance. Mesh/mass faces only. */
+  /** SA-073/094 plan Push/Pull face pick: mesh/mass faces AND every
+   * component kind. Side faces win near their edge (profile edges
+   * for sketch components); otherwise the highest containing top
+   * face wins. */
   function pickPushPullFace(raw: Point):
-    { elementId: string; face: number; normal: Pt3; polygon: Point[] } | null {
+    { elementId: string; face: number; normal: Pt3; polygon: Point[];
+      comp?: CompFace; label?: string; param?: string } | null {
     if (!state) return null;
     const tol = Math.max(0.25, 12 / view.scale);
+    const compTol = Math.max(0.05, Math.min(0.12, 8 / view.scale));
     type Hit = { elementId: string; face: number; normal: Pt3;
-      polygon: Point[]; z: number; d: number };
+      polygon: Point[]; z: number; d: number;
+      comp?: CompFace; label?: string; param?: string };
     const inside: Hit[] = [];
     const nearEdge: Hit[] = [];
     for (const el of state.elements.filter(elementVisible)) {
-      if (el.kind.kind !== 'mesh') continue;
-      const mk = el.kind;
-      mk.faces.forEach((face, fi) => {
-        const polygon = face.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }));
-        const normal = faceNormal(mk.vertices, face);
-        if (!normal) return;
-        const z = face.reduce((sum, i) => sum + mk.vertices[i].z, 0) / face.length;
-        if (pointInPolygon(raw, polygon)) {
-          inside.push({ elementId: el.id, face: fi, normal, polygon, z, d: 0 });
-          return;
-        }
-        for (let i = 0; i < polygon.length; i++) {
-          const d = segmentProjection(raw, polygon[i],
-            polygon[(i + 1) % polygon.length]).d;
-          if (d <= tol) nearEdge.push({ elementId: el.id, face: fi, normal, polygon, z, d });
-        }
-      });
+      if (el.kind.kind === 'mesh') {
+        const mk = el.kind;
+        mk.faces.forEach((face, fi) => {
+          const polygon = face.map((i) => ({ x: mk.vertices[i].x, y: mk.vertices[i].y }));
+          const normal = faceNormal(mk.vertices, face);
+          if (!normal) return;
+          const z = face.reduce((sum, i) => sum + mk.vertices[i].z, 0) / face.length;
+          if (pointInPolygon(raw, polygon)) {
+            inside.push({ elementId: el.id, face: fi, normal, polygon, z, d: 0 });
+            return;
+          }
+          for (let i = 0; i < polygon.length; i++) {
+            const d = segmentProjection(raw, polygon[i],
+              polygon[(i + 1) % polygon.length]).d;
+            if (d <= tol) nearEdge.push({ elementId: el.id, face: fi, normal, polygon, z, d });
+          }
+        });
+      } else if (el.kind.kind === 'component') {
+        const type = typeById(el.kind.type_id);
+        const computed = (state.components ?? [])
+          .find((c) => c.element_id === el.id);
+        if (!type || !computed) continue;
+        const faces = componentFaces(el, type, computed, compDefOf(type.id));
+        faces.forEach((info: CompFaceInfo, fi: number) => {
+          const base: Hit = {
+            elementId: el.id, face: fi, normal: info.normal,
+            polygon: info.polygon, z: info.z, d: 0, comp: info.face,
+            label: lang === 'ar' ? info.labelAr : info.labelEn,
+            param: lang === 'ar' ? info.paramAr : info.paramEn,
+          };
+          if (info.face.axis === 2) {
+            if (pointInPolygon(raw, info.polygon)) inside.push(base);
+            return;
+          }
+          // Side face: distance to the actual edge (first two points).
+          const d = segmentProjection(raw, info.polygon[0], info.polygon[1]).d;
+          if (d <= compTol) nearEdge.push({ ...base, d });
+        });
+      }
     }
     inside.sort((a, b) => b.z - a.z);
     nearEdge.sort((a, b) => a.d - b.d);
-    const hit = inside[0] ?? nearEdge[0];
+    // A component side edge under the cursor beats a containing top
+    // face of the same/lower element; mesh behaviour unchanged when
+    // no component side is near.
+    const compSide = nearEdge.find((h) => h.comp);
+    const hit = (compSide && (!inside[0] || compSide.z >= inside[0].z - 0.001
+      || compSide.elementId === inside[0].elementId))
+      ? compSide : (inside[0] ?? nearEdge[0]);
     return hit ? { elementId: hit.elementId, face: hit.face,
-      normal: hit.normal, polygon: hit.polygon } : null;
+      normal: hit.normal, polygon: hit.polygon, comp: hit.comp,
+      label: hit.label, param: hit.param } : null;
   }
 
   function onPlanClick(e: React.MouseEvent): void {
@@ -4894,13 +5063,18 @@ export default function App(): JSX.Element {
       const hit = pickPushPullFace(raw);
       if (!hit) {
         setHint(lang === 'ar'
-          ? 'دفع/سحب يعمل على أوجه المش/الكتلة فقط — انقر وجه كتلة (الجدران بمقابض السماكة)'
-          : 'Push/Pull works on mesh/mass faces only — click a mass face (walls use thickness grips).');
+          ? 'اختر الوجه — انقر وجه كتلة أو أي مكون (علوي أو جانبي)'
+          : 'Select a face — click a mass or any component face (top or side).');
         return;
       }
       setSelection([hit.elementId]);
-      setMeshMode('face');
-      setMeshSelection({ elementId: hit.elementId, mode: 'face', indices: [hit.face] });
+      if (hit.comp) {
+        setMeshMode('object'); setMeshSelection(null);
+      } else {
+        setMeshMode('face');
+        setMeshSelection({ elementId: hit.elementId, mode: 'face', indices: [hit.face] });
+      }
+      setConvertOffer(null);
       setPushPull({ ...hit, startPlan: raw, startScreenY: py,
         distance: 0, typed: '', phase: 'drag', moved: false });
       setHint(null);
@@ -4953,7 +5127,7 @@ export default function App(): JSX.Element {
         && selected?.kind.kind === 'mesh') {
       const { px, py } = eventPoint(e);
       const hit = pickPushPullFace(toPlan(px, py));
-      if (hit && hit.elementId === selected.id) {
+      if (hit && !hit.comp && hit.elementId === selected.id) {
         activateTool('pushPull');
         setMeshSelection({ elementId: hit.elementId, mode: 'face',
           indices: [hit.face] });
@@ -5216,8 +5390,10 @@ export default function App(): JSX.Element {
         const label = Math.abs(hit.normal.z) > 0.7
           ? (hit.normal.z > 0 ? 'Top' : 'Bottom') : 'Side';
         setFaceHover({ elementId: hit.elementId, face: hit.face,
-          polygon: hit.polygon,
-          label: `${el?.name ?? ''} · ${label} face · ${area.toFixed(2)} m²` });
+          polygon: hit.polygon, comp: hit.comp, param: hit.param,
+          label: hit.label
+            ? `${hit.label} · ${hit.param ?? ''}`
+            : `${el?.name ?? ''} · ${label} face · ${area.toFixed(2)} m²` });
       } else setFaceHover(null);
     }
     setCursor(snap(raw, e.shiftKey));
@@ -5610,6 +5786,56 @@ export default function App(): JSX.Element {
       className={modifyHorizontal
         ? 'flex min-w-0 flex-1 items-stretch gap-0.5 overflow-x-auto px-1 py-0.5'
         : 'flex min-h-0 flex-1 flex-col items-stretch gap-1 overflow-y-auto px-1 py-1'}>
+      {/* SA-090/092/095: dedicated Push/Pull + Paint first in the strip
+          (owner tools must not hide at the end of a scroll row) + sub-object modes */}
+      <div role="group" aria-label={lang === 'ar' ? 'وجه' : 'Face'}
+        className={modifyHorizontal
+          ? 'ms-1 flex shrink-0 items-stretch gap-0.5 border-s border-slate-300 ps-1'
+          : 'flex flex-col gap-0.5'}>
+        <button type="button" data-testid="push-pull-btn"
+          aria-pressed={tool === 'pushPull'}
+          title={lang === 'ar' ? 'دفع/سحب وجه (PP) — اختر الوجه ثم اسحب' : 'Push/Pull face (PP) — select a face, then drag'}
+          onClick={() => activateTool('pushPull')}
+          style={tool === 'pushPull'
+            ? { background: '#059669', color: '#ffffff' }
+            : { background: '#d1fae5', color: '#064e3b' }}
+          className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'}`}>
+          ⤢ {lang === 'ar' ? 'دفع Push' : 'Push/Pull'}
+        </button>
+        <button type="button" data-testid="paint-btn"
+          aria-pressed={modifyPick === 'paint'}
+          aria-label={lang === 'ar' ? 'دهان Paint' : 'Paint'}
+          title={lang === 'ar' ? 'دهان (PAINT) — اختر المادة ثم انقر عنصرًا' : 'Paint (PAINT) — choose a material, then click an element'}
+          onClick={() => runModifyTool('paint')}
+          style={modifyPick === 'paint'
+            ? { background: '#0284c7', color: '#ffffff' }
+            : { background: '#e0f2fe', color: '#0c4a6e' }}
+          className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'}`}>
+          🖌 {lang === 'ar' ? 'دهان Paint' : 'Paint'}
+        </button>
+        {(['vertex', 'edge', 'face'] as const).map((m) => (
+          <button key={m} type="button" data-testid={`subobject-${m}`}
+            aria-pressed={meshMode === m}
+            title={lang === 'ar'
+              ? `تحرير ${m === 'vertex' ? 'النقطة' : m === 'edge' ? 'الحافة' : 'الوجه'} — حدّد كتلة ثم اسحب`
+              : `Edit ${m} — select a mass, then drag`}
+            onClick={() => {
+              if (selected?.kind.kind !== 'mesh') {
+                setHint(lang === 'ar'
+                  ? 'حدّد كتلة/مش أولًا ثم اسحب النقطة أو الحافة أو الوجه'
+                  : 'Select a mass/mesh first, then drag a vertex, edge or face');
+                return;
+              }
+              setMeshMode(meshMode === m ? 'object' : m);
+              if (meshMode === m) setMeshSelection(null);
+              activateTool('select');
+            }}
+            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${meshMode === m ? 'bg-sky-600 font-medium text-white' : 'text-slate-700 hover:bg-slate-200'}`}>
+            {m === 'vertex' ? '•' : m === 'edge' ? '╱' : '▣'}{' '}
+            {lang === 'ar' ? (m === 'vertex' ? 'نقطة' : m === 'edge' ? 'حافة' : 'وجه') : m}
+          </button>
+        ))}
+      </div>
       {MODIFY_GROUPS.map((group, gi) => (
         <div key={group.id} role="group"
           aria-label={lang === 'ar' ? group.ar : group.en}
@@ -5646,41 +5872,6 @@ export default function App(): JSX.Element {
           })}
         </div>
       ))}
-      {/* SA-090/092: dedicated Push/Pull (not Select) + sub-object modes */}
-      <div role="group" aria-label={lang === 'ar' ? 'وجه' : 'Face'}
-        className={modifyHorizontal
-          ? 'ms-1 flex shrink-0 items-stretch gap-0.5 border-s border-slate-300 ps-1'
-          : 'flex flex-col gap-0.5'}>
-        <button type="button" data-testid="push-pull-btn"
-          aria-pressed={tool === 'pushPull'}
-          title={lang === 'ar' ? 'دفع/سحب وجه (PP) — اختر الوجه ثم اسحب' : 'Push/Pull face (PP) — select a face, then drag'}
-          onClick={() => activateTool('pushPull')}
-          className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] font-semibold ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${tool === 'pushPull' ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-900 hover:bg-emerald-200'}`}>
-          ⤢ {lang === 'ar' ? 'دفع Push' : 'Push/Pull'}
-        </button>
-        {(['vertex', 'edge', 'face'] as const).map((m) => (
-          <button key={m} type="button" data-testid={`subobject-${m}`}
-            aria-pressed={meshMode === m}
-            title={lang === 'ar'
-              ? `تحرير ${m === 'vertex' ? 'النقطة' : m === 'edge' ? 'الحافة' : 'الوجه'} — حدّد كتلة ثم اسحب`
-              : `Edit ${m} — select a mass, then drag`}
-            onClick={() => {
-              if (selected?.kind.kind !== 'mesh') {
-                setHint(lang === 'ar'
-                  ? 'حدّد كتلة/مش أولًا ثم اسحب النقطة أو الحافة أو الوجه'
-                  : 'Select a mass/mesh first, then drag a vertex, edge or face');
-                return;
-              }
-              setMeshMode(meshMode === m ? 'object' : m);
-              if (meshMode === m) setMeshSelection(null);
-              activateTool('select');
-            }}
-            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] ${modifyHorizontal ? 'min-h-[40px]' : 'min-h-[36px]'} ${meshMode === m ? 'bg-sky-600 font-medium text-white' : 'text-slate-700 hover:bg-slate-200'}`}>
-            {m === 'vertex' ? '•' : m === 'edge' ? '╱' : '▣'}{' '}
-            {lang === 'ar' ? (m === 'vertex' ? 'نقطة' : m === 'edge' ? 'حافة' : 'وجه') : m}
-          </button>
-        ))}
-      </div>
       <span className={`${modifyHorizontal ? 'ms-auto self-center' : 'mt-auto text-center'} shrink-0 rounded bg-slate-200 px-2 py-0.5 font-mono text-[12px] text-slate-700`} dir="ltr">
         {s.selectedCount.replace('{n}', String(selectedIds.length))}
       </span>
@@ -6171,6 +6362,82 @@ export default function App(): JSX.Element {
         </div>
         );
       })()}
+      {/* SA-094 Push/Pull options: linked-instance scope toggle +
+          parameter readout + convert offer. Status area only. */}
+      {tool === 'pushPull' && hasProject && (() => {
+        const focusId = pushPull?.elementId ?? faceHover?.elementId ?? selectedId;
+        const focusEl = state?.elements.find((x) => x.id === focusId);
+        const focusTypeId = focusEl?.kind.kind === 'component'
+          ? focusEl.kind.type_id : null;
+        const linked = focusTypeId ? compInstanceCount(focusTypeId) : 0;
+        const param = pushPull?.param ?? faceHover?.param;
+        const faceLabel = pushPull?.label ?? faceHover?.label;
+        return (
+          <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-2xl border border-emerald-300/70 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
+            role="toolbar" aria-label="Push/Pull options" dir={rtl ? 'rtl' : 'ltr'}
+            data-testid="pushpull-options">
+            <span className="font-bold text-emerald-800">
+              {lang === 'ar' ? 'دفع/سحب Push/Pull' : 'Push/Pull'}
+            </span>
+            <span className="flex items-center gap-1" role="group"
+              aria-label={lang === 'ar' ? 'نطاق النسخ المرتبطة' : 'Linked instance scope'}>
+              <button type="button" data-testid="pp-scope-instance"
+                aria-pressed={ppScope === 'instance'}
+                onClick={() => setPpScope('instance')}
+                className={`rounded-full px-2.5 py-1 font-semibold ${ppScope === 'instance' ? 'bg-emerald-600 text-white' : 'bg-slate-100 hover:bg-slate-200'}`}>
+                {lang === 'ar' ? 'هذه النسخة فقط' : 'This instance only'}
+              </button>
+              <button type="button" data-testid="pp-scope-all"
+                aria-pressed={ppScope === 'all'}
+                onClick={() => setPpScope('all')}
+                className={`rounded-full px-2.5 py-1 font-semibold ${ppScope === 'all' ? 'bg-emerald-600 text-white' : 'bg-slate-100 hover:bg-slate-200'}`}>
+                {lang === 'ar'
+                  ? `كل النسخ المرتبطة${linked > 1 ? ` (${linked})` : ''}`
+                  : `All linked${linked > 1 ? ` (${linked})` : ''}`}
+              </button>
+            </span>
+            <span className="text-slate-600" data-testid="pp-readout">
+              {faceLabel
+                ? `${faceLabel}${pushPull ? ` · ${pushPull.typed ? `${pushPull.typed} m` : `${pushPull.distance > 0 ? '+' : ''}${pushPull.distance.toFixed(2)} m`}` : ''}`
+                : (lang === 'ar'
+                  ? 'اختر الوجه — كتلة أو أي مكون، علوي أو جانبي'
+                  : 'Select a face — mass or any component, top or side')}
+              {param && !faceLabel ? ` · ${param}` : ''}
+            </span>
+            {convertOffer && (
+              <span className="flex flex-wrap items-center gap-1.5 rounded-xl bg-amber-50 px-2 py-1 text-amber-900"
+                data-testid="pp-convert-offer">
+                <span>{lang === 'ar'
+                  ? 'لا يمكن تشكيل هذا المكون كما هو. تحويله إلى أجزاء مش قابلة للتحرير؟'
+                  : 'This component cannot deform as-is. Convert it to editable mesh parts?'}</span>
+                <button type="button" data-testid="pp-convert-yes"
+                  className="rounded-full bg-amber-600 px-2.5 py-0.5 font-bold text-white"
+                  onClick={() => {
+                    const el = state?.elements.find(
+                      (x) => x.id === convertOffer.elementId);
+                    setConvertOffer(null);
+                    if (el) applyExplode(el);
+                  }}>
+                  {lang === 'ar' ? 'حوّل إلى مش' : 'Convert to mesh'}
+                </button>
+                <button type="button" data-testid="pp-convert-no"
+                  className="rounded-full border border-amber-300 px-2.5 py-0.5 font-semibold"
+                  onClick={() => {
+                    pushError('warning',
+                      lang === 'ar'
+                        ? 'بقي المكون كما هو — الدفع/السحب غير ممكن لهذا الوجه بالمسافة المطلوبة.'
+                        : 'Component kept as-is — Push/Pull is not possible for this face at that distance.',
+                      lang === 'ar' ? 'دفع/سحب' : 'Push/Pull',
+                      convertOffer.elementId);
+                    setConvertOffer(null);
+                  }}>
+                  {lang === 'ar' ? 'إبقاء المكون' : 'Keep component'}
+                </button>
+              </span>
+            )}
+          </div>
+        );
+      })()}
       {modifyPanel && hasProject && (
         <div className="relative z-20 mx-2 mt-1.5 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl border border-sky-300/60 bg-white/95 px-3 py-2 text-[13px] text-slate-800 shadow-xl backdrop-blur"
           role="toolbar" aria-label={s.tools[modifyPanel]} dir={rtl ? 'rtl' : 'ltr'}>
@@ -6445,8 +6712,8 @@ export default function App(): JSX.Element {
                   aria-label={m.name} data-paint-material={m.name}
                   aria-pressed={modifyOpts.paintMaterialId === m.id}
                   onClick={() => setModifyOpts((o) => ({ ...o, paintMaterialId: m.id }))}
-                  className={`h-6 w-6 rounded-full border-2 ${modifyOpts.paintMaterialId === m.id ? 'border-sky-600 ring-2 ring-sky-300' : 'border-slate-300'}`}
-                  style={{ background: m.appearance?.color ?? '#94a3b8' }} />
+                  className={`h-8 w-8 rounded-full border-2 ${modifyOpts.paintMaterialId === m.id ? 'border-sky-600 ring-2 ring-sky-300' : 'border-slate-300'}`}
+                  style={{ background: materialColor(m) }} />
               ))}
             </span>
             <label className="flex items-center gap-1.5">
@@ -6533,7 +6800,8 @@ export default function App(): JSX.Element {
                     materialId = crypto.randomUUID();
                     execute({ type: 'CreateMaterial', id: materialId,
                       name: preset.material, category: preset.category,
-                      density_kg_m3: preset.density });
+                      density_kg_m3: preset.density,
+                      appearance: materialAppearance(preset.material) });
                   }
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
                     kind: { family: 'wall', thickness: preset.thickness,
@@ -7029,7 +7297,7 @@ export default function App(): JSX.Element {
               <Suspense fallback={<p className="p-6 text-sm text-slate-500">{t.loading}</p>}>
                 <View3D state={state!} selectedId={selectedId} selectedIds={selectedIds}
                   modelLocked={Boolean(sketchCtx)}
-                  editTool={tool} snapEnabled={snapGrid} snapEndpoint={snapEndpoint}
+                  editTool={modifyPick === 'paint' ? 'paint' : tool} snapEnabled={snapGrid} snapEndpoint={snapEndpoint}
                   onSelect={(id, additive) => {
                     if (sketchCtx) { blockSketchEdit(); return; }
                     if (additive && id) {
@@ -7116,11 +7384,44 @@ export default function App(): JSX.Element {
                   renderRequest={renderRequest} projectName={state?.name} projection={projection} cameraModeRequest={cameraModeRequest}
                   meshMode={meshMode} meshSelection={meshSelection} curvatureShading={curvatureShading} analysisOverlay={analysisOverlay} animFrame={animFrame} arRequest={arRequest} lang={lang}
                   onMeshSelect={(sel) => setMeshSelection(sel)}
-                  onPushPull={(id, face, distance) =>
-                    commitPushPull(distance, { elementId: id, face })}
-                  onPushPullPick={(id, face) => {
+                  onPaintPick={(id) => {
                     const el = state?.elements.find((x) => x.id === id);
-                    if (!el || el.kind.kind !== 'mesh') return;
+                    if (el) applyPaint(el);
+                  }}
+                  onPushPull={(id, face, distance, comp) =>
+                    commitPushPull(distance, { elementId: id, face, comp })}
+                  onPushPullPick={(id, face, comp) => {
+                    const el = state?.elements.find((x) => x.id === id);
+                    if (!el) return;
+                    if (el.kind.kind === 'component' && comp) {
+                      const type = typeById(el.kind.type_id);
+                      const computed = (state?.components ?? [])
+                        .find((c) => c.element_id === id);
+                      if (!type || !computed) return;
+                      const faces = componentFaces(el, type, computed,
+                        compDefOf(type.id));
+                      const info = faces.find((f) =>
+                        f.face.partIndex === comp.partIndex
+                        && f.face.axis === comp.axis
+                        && f.face.sign === comp.sign
+                        && f.face.edge === comp.edge)
+                        ?? faces.find((f) => f.face.partIndex === comp.partIndex
+                          && f.face.axis === comp.axis);
+                      setSelection([id]);
+                      setMeshMode('object'); setMeshSelection(null);
+                      setPushPull({ elementId: id, face, comp,
+                        normal: info?.normal ?? { x: 0, y: 0, z: comp.sign },
+                        polygon: info?.polygon ?? [el.kind.position],
+                        label: info ? (lang === 'ar' ? info.labelAr : info.labelEn) : el.name,
+                        param: info ? (lang === 'ar' ? info.paramAr : info.paramEn) : undefined,
+                        startPlan: { x: 0, y: 0 }, startScreenY: 0,
+                        distance: 0, typed: '', phase: 'armed', moved: false });
+                      setHint(lang === 'ar'
+                        ? 'اكتب مسافة + Enter للدفع/السحب الدقيق، أو اسحب الوجه، Esc للإلغاء'
+                        : 'Type a distance + Enter for exact Push/Pull, or drag the face. Esc cancels.');
+                      return;
+                    }
+                    if (el.kind.kind !== 'mesh') return;
                     const normal = faceNormal(el.kind.vertices, el.kind.faces[face] ?? []);
                     if (!normal) return;
                     setSelection([id]);
@@ -7372,7 +7673,7 @@ export default function App(): JSX.Element {
                             <polygon
                               points={footprint.polygon.map((pt) => toScreen(pt))
                                 .map((pt) => `${pt.x},${pt.y}`).join(' ')}
-                              fill={isSel ? '#fecaca' : '#334155'}
+                              fill={isSel ? '#fecaca' : paintedColor(el) ?? '#334155'}
                               stroke={isSel ? '#dc2626' : '#0f172a'} strokeWidth={1}
                               strokeLinejoin="round" />
                           ) : (
@@ -7403,7 +7704,7 @@ export default function App(): JSX.Element {
                               points={f.map((i) => toScreen({ x: k.vertices[i].x, y: k.vertices[i].y }))
                                 .map((pt) => `${pt.x},${pt.y}`).join(' ')}
                               fill={isSel && meshMode === 'face' && selIdx.includes(fi)
-                                ? '#f59e0b' : '#38bdf8'}
+                                ? '#f59e0b' : paintedColor(el) ?? '#38bdf8'}
                               fillOpacity={isSel ? 0.3 : 0.16}
                               stroke={isSel ? '#dc2626' : '#0369a1'} strokeWidth={0.8} />
                           ))}
@@ -7476,7 +7777,7 @@ export default function App(): JSX.Element {
                                 ry={Math.max(5, d*view.scale/2)}
                                 fill={key === 'tree' || key === 'plant' ? '#bbf7d0' : '#fef3c7'}
                                 stroke={isSel ? '#dc2626' : '#166534'} strokeWidth={isSel ? 2 : 1.2} />
-                            : <polygon points={pts} fill="#fde68a" fillOpacity={0.75}
+                            : <polygon points={pts} fill={paintedColor(el) ?? '#fde68a'} fillOpacity={0.85}
                                 stroke={isSel ? '#dc2626' : '#92400e'} strokeWidth={isSel ? 2 : 1.2} />}
                           <text x={c.x} y={c.y + 4} textAnchor="middle" fontSize={10}
                             fill="#78350f">{el.name}</text>
