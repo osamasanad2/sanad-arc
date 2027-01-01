@@ -246,6 +246,7 @@ export default function View3D({
   meshSelection = null,
   onMeshSelect,
   onMeshDrag,
+  onSubObjectPick,
   placementTool = null,
   openingSize,
   onPlaceOpening,
@@ -299,6 +300,9 @@ export default function View3D({
   onMeshSelect?: (sel: { elementId: string; mode: 'vertex' | 'edge' | 'face';
     indices: number[] } | null) => void;
   onMeshDrag?: (id: string, delta: { x: number; y: number; z: number }, indices?: number[]) => void;
+  /** SA-099: vertex/edge mode click that missed a grip — App picks /
+   * refuses the element (never silent). */
+  onSubObjectPick?: (id: string | null) => void;
   /** SA-032: place hosted door/window by clicking a wall face in 3D. */
   placementTool?: 'door' | 'window' | 'wallOpening' | null;
   openingSize?: { width: number; height: number; sill: number };
@@ -349,8 +353,8 @@ export default function View3D({
   selectRef.current = onSelect;
   const dblClickRef = useRef(onDoubleClickElement);
   dblClickRef.current = onDoubleClickElement;
-  const meshRef = useRef({ meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId });
-  meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, selectedId };
+  const meshRef = useRef({ meshMode, meshSelection, onMeshSelect, onMeshDrag, onSubObjectPick, selectedId });
+  meshRef.current = { meshMode, meshSelection, onMeshSelect, onMeshDrag, onSubObjectPick, selectedId };
   const placementRef = useRef({ placementTool, openingSize, onPlaceOpening, onDragOpening, state });
   placementRef.current = { placementTool, openingSize, onPlaceOpening, onDragOpening, state };
   const lockedRef = useRef(modelLocked);
@@ -772,7 +776,34 @@ export default function View3D({
     let downAt: { x: number; y: number } | null = null;
     let meshDrag: { id: string; planeY: number; start: THREE.Vector3;
       current: THREE.Vector3; startClient: { x: number; y: number };
-      delta: { x: number; y: number; z: number }; indices: number[] } | null = null;
+      delta: { x: number; y: number; z: number }; indices: number[];
+      movedVerts: Set<number>;
+      preview: { obj: THREE.Object3D; base: Float32Array | null;
+        vertexIndices: number[] | null; basePos: THREE.Vector3 }[] } | null = null;
+    // SA-099 live 3D reshape preview: offset moved vertices in face /
+    // edge geometry + grip spheres while dragging; restored on release
+    // before the single core EditMesh commit rebuilds the model.
+    const applyMeshPreview = (d: { x: number; y: number; z: number }) => {
+      if (!meshDrag) return;
+      for (const pv of meshDrag.preview) {
+        const mesh = pv.obj as THREE.Mesh;
+        if (pv.base && pv.vertexIndices && mesh.geometry) {
+          const attr = mesh.geometry.getAttribute('position');
+          pv.vertexIndices.forEach((vi, i) => {
+            const o = meshDrag!.movedVerts.has(vi) ? d : { x: 0, y: 0, z: 0 };
+            attr.setXYZ(i, pv.base![i * 3] + o.x,
+              pv.base![i * 3 + 1] + o.z, pv.base![i * 3 + 2] - o.y);
+          });
+          attr.needsUpdate = true;
+          mesh.geometry.computeVertexNormals();
+        } else if (typeof pv.obj.userData.meshVertex === 'number') {
+          const o = meshDrag.movedVerts.has(pv.obj.userData.meshVertex)
+            ? d : { x: 0, y: 0, z: 0 };
+          pv.obj.position.set(pv.basePos.x + o.x, pv.basePos.y + o.z,
+            pv.basePos.z - o.y);
+        }
+      }
+    };
     const ghost = new THREE.Mesh(
       new THREE.BoxGeometry(1, 1, 1),
       new THREE.MeshBasicMaterial({
@@ -1004,7 +1035,7 @@ export default function View3D({
       // SA-073/094 Push/Pull: press any mesh/mass face OR any
       // component part face, drag along its normal (ghost follows;
       // commit on release via App).
-      if (edit.editTool === 'pushPull') {
+      if (edit.editTool === 'pushPull' || meshRef.current.meshMode === 'face') {
         clearPpHover();
         const faceHit = hits.find((h) =>
           typeof h.object.userData.meshFace === 'number'
@@ -1156,26 +1187,52 @@ export default function View3D({
         controls.enabled = false;
         return;
       }
-      // Mesh sub-object: pick (Shift adds) and drag in one gesture.
+      // SA-099 mesh sub-object: pick (Shift adds) and drag in one
+      // gesture. A miss while Vertex/Edge is active picks/refuses the
+      // clicked element via App — never falls through to body drag.
       const m = meshRef.current;
-      if (m.meshMode !== 'object' && m.selectedId) {
-        const subKey = m.meshMode === 'vertex' ? 'meshVertex'
-          : m.meshMode === 'edge' ? 'meshEdge' : 'meshFace';
-        const subHit = hits.find((h) => typeof h.object.userData[subKey] === 'number'
+      if (m.meshMode === 'vertex' || m.meshMode === 'edge') {
+        const subKey = m.meshMode === 'vertex' ? 'meshVertex' : 'meshEdge';
+        const subHit = hits.find((h) =>
+          typeof h.object.userData[subKey] === 'number'
           && h.object.userData.elementId === m.selectedId);
-        if (subHit) {
-          const index = subHit.object.userData[subKey] as number;
-          const base = e.shiftKey && m.meshSelection?.elementId === m.selectedId
-            && m.meshSelection.mode === m.meshMode ? m.meshSelection.indices : [];
-          const indices = base.includes(index) ? base : [...base, index];
-          m.onMeshSelect?.({ elementId: m.selectedId, mode: m.meshMode, indices });
-          meshDrag = { id: m.selectedId, planeY: subHit.point.y,
-            start: subHit.point.clone(), current: subHit.point.clone(),
-            startClient: { x: e.clientX, y: e.clientY }, delta: { x: 0, y: 0, z: 0 },
-            indices };
-          controls.enabled = false;
+        if (!subHit || !m.selectedId) {
+          m.onSubObjectPick?.(idOfHit(hit) ?? null);
+          handledClick = true;
           return;
         }
+        const index = subHit.object.userData[subKey] as number;
+        const base = e.shiftKey && m.meshSelection?.elementId === m.selectedId
+          && m.meshSelection.mode === m.meshMode ? m.meshSelection.indices : [];
+        const indices = base.includes(index) ? base : [...base, index];
+        m.onMeshSelect?.({ elementId: m.selectedId, mode: m.meshMode, indices });
+        const edges = (placementRef.current.state.meshes ?? [])
+          .find((x) => x.element_id === m.selectedId)?.edges ?? [];
+        const movedVerts = new Set<number>();
+        if (m.meshMode === 'vertex') indices.forEach((i) => movedVerts.add(i));
+        else edges.forEach(([a, b], ei) => {
+          if (indices.includes(ei)) { movedVerts.add(a); movedVerts.add(b); }
+        });
+        const preview = model.children
+          .filter((c) => c.userData.elementId === m.selectedId)
+          .map((obj) => {
+            const geo = (obj as THREE.Mesh).geometry;
+            const attr = geo?.getAttribute?.('position');
+            return { obj,
+              base: attr ? new Float32Array(attr.array as Float32Array) : null,
+              vertexIndices: (obj.userData.vertexIndices as number[] | undefined)
+                ?? (obj.userData.edgeEndpoints as number[] | undefined) ?? null,
+              basePos: obj.position.clone() };
+          });
+        meshDrag = { id: m.selectedId, planeY: subHit.point.y,
+          start: subHit.point.clone(), current: subHit.point.clone(),
+          startClient: { x: e.clientX, y: e.clientY },
+          delta: { x: 0, y: 0, z: 0 }, indices, movedVerts, preview };
+        controls.enabled = false;
+        readoutRef.current(lang === 'ar'
+          ? `اسحب ${m.meshMode === 'vertex' ? 'النقطة' : 'الحافة'} للتشكيل (Shift عمودي)`
+          : `Drag the ${m.meshMode} to reshape (Shift = vertical)`);
+        return;
       }
       const id = idOfHit(hit);
       const opening = placementRef.current.state.elements.find((el) => el.id === id);
@@ -1311,6 +1368,7 @@ export default function View3D({
           }
         }
         meshDrag.delta = delta;
+        applyMeshPreview(delta);
         meshDrag.current = meshDrag.start.clone()
           .add(new THREE.Vector3(delta.x, delta.z, -delta.y));
         readoutRef.current(
@@ -1466,6 +1524,7 @@ export default function View3D({
       if (meshDrag) {
         inferenceMarker.visible = false;
         const finished = meshDrag;
+        applyMeshPreview({ x: 0, y: 0, z: 0 });
         meshDrag = null;
         controls.enabled = camRef.current.mode === 'orbit';
         const d = finished.delta;
@@ -2862,6 +2921,10 @@ function buildModel(
         faceMesh.receiveShadow = true;
         faceMesh.userData.elementId = el.id;
         faceMesh.userData.meshFace = fi;
+        const vIdx: number[] = [];
+        for (let i = 1; i + 1 < face.length; i++)
+          vIdx.push(face[0], face[i], face[i + 1]);
+        faceMesh.userData.vertexIndices = vIdx;
         model.add(faceMesh);
       });
       const edges = (state.meshes ?? []).find((m) => m.element_id === el.id)?.edges ?? [];
@@ -2876,17 +2939,39 @@ function buildModel(
         }));
         line.userData.elementId = el.id;
         line.userData.meshEdge = ei;
+        line.userData.edgeEndpoints = [a, b];
         model.add(line);
+        // SA-099 fat invisible-ish edge grip tube (thin lines are
+        // nearly unclickable, owner: Edge not working).
+        if (selected && meshMode === 'edge') {
+          const pa = new THREE.Vector3(...(v3(a) as [number, number, number]));
+          const pb = new THREE.Vector3(...(v3(b) as [number, number, number]));
+          const len = pa.distanceTo(pb) || 0.001;
+          const tube = new THREE.Mesh(
+            new THREE.CylinderGeometry(hot ? 0.09 : 0.065, hot ? 0.09 : 0.065, len, 8),
+            new THREE.MeshBasicMaterial({ color: hot ? 0xf59e0b : 0x0284c7,
+              transparent: true, opacity: hot ? 0.85 : 0.4, depthTest: false }));
+          tube.position.copy(pa.clone().add(pb).multiplyScalar(0.5));
+          tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+            pb.clone().sub(pa).normalize());
+          tube.renderOrder = 9;
+          tube.userData.elementId = el.id;
+          tube.userData.meshEdge = ei;
+          model.add(tube);
+        }
       });
       if (selected) {
         k.vertices.forEach((v, vi) => {
           const hot = meshMode === 'vertex' && sel.includes(vi);
           const sphere = new THREE.Mesh(
-            new THREE.SphereGeometry(hot ? 0.09 : 0.055, 12, 10),
+            new THREE.SphereGeometry(
+              hot ? 0.14 : meshMode === 'vertex' ? 0.11 : 0.055, 14, 12),
             new THREE.MeshStandardMaterial({
               color: hot ? 0xf59e0b : 0xffffff, roughness: 0.4,
+              depthTest: meshMode !== 'vertex',
             }),
           );
+          if (meshMode === 'vertex') sphere.renderOrder = 9;
           sphere.position.set(v.x, v.z, -v.y);
           sphere.userData.elementId = el.id;
           sphere.userData.meshVertex = vi;

@@ -4,11 +4,15 @@ Root handoff is maintained by the project-level coordinator. Individual task rec
 
 ## SA-097 — US (ANSI/AISC 360-22) and Saudi (SBC 1101-1102) M3 calculation slices (2027-01-01)
 
-- Branch `task/SA-097-us-sa-code-slices` (from `main` at `59ef2bf`).
+- Branch `task/SA-097-us-sa-code-slices` (from `main` at `59ef2bf`, synced with `df3523f`).
 - **US slice (`us.aisc360_22.steel`, `crates/sanad-core/src/aisc360.rs`):** ANSI/AISC 360-22 (free official AISC PDF, clean-room SI equations, dual LRFD/ASD) covering Chapters D (D2 tension yielding/rupture), E (E3 non-slender flexural buckling + E2 slenderness advisory), F (F2.1 compact braced flexure), G (G2.1 compact web shear), and H (H1.1 combined axial + flexure interaction), plus project steel runner (`MaterialCategory::Steel` only). Stamped `ValidationStatus::Implemented` (reviewing engineer: Sanad, sign-off pending).
 - **Saudi slice (`sa.sbc1101.stair`, `crates/sanad-core/src/sbc1101.rs`):** SBC 1101-1102 residential stairway geometry (Sections 101.2, 311.7.1, 311.7.2, 311.7.5, 311.7.8, 312) verified against official public SCE 2023 inspection & municipality checklists (`sce.gov.sa`), with strict Section 101.2 scope guard (`<=3` stories above grade, `<=1` basement; SBC 201 and all other SBC codes remain `NotImplemented`). Stamped `ValidationStatus::Implemented` (reviewing engineer: Sanad, sign-off pending; confirm against SBC 1101-2024 CR text before permit use).
 - Wired into `CalculationRegistry` (strict jurisdiction isolation), `sanad-wasm` contract v1 (`aisc_report`, `sbc1101_report`), and upgraded `AdkPanel.tsx` (3-tab Code Checks modal: Saudi SBC 1101 · US AISC 360-22 · UK AD K, fixing the transparent modal CSS bug with `--sa-surface`/`--sa-text`).
 - Checks actually run: `cargo test --workspace` **266 passed, 0 failed, 1 ignored** (32 suites, incl. 6 new known-answer tests in `us_sa_code_tests.rs` + 1 WASM contract test); WASM regenerated (`5,353,892` B raw / `1,202,511` B gzip-9); `npm --prefix apps/web run build` clean. Record: `docs/development/tasks/SA-097.md`.
+
+## SA-099 — Vertex/Edge activation fix (owner voice 2027-01-01)
+
+- Owner: «الفرتكس والود مش مفعالات وليس شقالات». Root cause: Modify Vertex/Edge/Face buttons returned early unless a mesh was already selected (hint only, never activated); plan drag had no live preview, grips tiny, 3D edge lines unclickable, Face in 3D dragged instead of arming Push. Fix: buttons always activate with pressed state + options bar (prompt EN/AR, typed ΔX/ΔY/ΔZ + Apply, Free/X/Y axis lock, Exit Esc); next click picks the element, mass/mesh arms grips at once; non-mesh refused into bottom error list, component gets Convert-to-mesh/Keep offer; plan big grips + live reshape preview + Shift multi + one EditMesh/one Undo; 3D big vertex spheres, fat edge tubes, live geometry preview, Shift-drag vertical, Face arms Push/Pull; Esc exits. Headless Chromium laptop 1400 + phone 390 suites ALL PASS, Arabic RTL pass, tsc/build clean, screenshots inspected. Record: `docs/development/tasks/SA-099.md`. Parallel SA-097/SA-098 also touch App.tsx — reconcile merge order. Owner visual confirmation pending.
 
 ## SA-096 — P0 core stabilization (external audit 2027-01-01)
 
