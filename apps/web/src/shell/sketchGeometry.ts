@@ -380,19 +380,60 @@ export function joinChainsToLoop(chains: SketchChain[], tol = 0.05): Point[] | n
   let loop = [...segs[0].pts];
   if (segs[0].closed) loop = [...loop, loop[0]];
   const rest = segs.slice(1).map((c) => (c.closed ? [...c.pts, c.pts[0]] : [...c.pts]));
+  // SA-098: picked wall lines with an offset (or walls whose
+  // centrelines stop short of the corner) leave small corner gaps.
+  // Extend both end segments to their intersection when it lies
+  // within 1.5 m of both ends, instead of refusing the loop.
+  const corner = (a1: Point, a2: Point, b1: Point, b2: Point): Point | null => {
+    const d1 = { x: a2.x - a1.x, y: a2.y - a1.y };
+    const d2 = { x: b2.x - b1.x, y: b2.y - b1.y };
+    const den = d1.x * d2.y - d1.y * d2.x;
+    if (Math.abs(den) < 1e-9) return null;
+    const t = ((b1.x - a1.x) * d2.y - (b1.y - a1.y) * d2.x) / den;
+    const p = { x: a1.x + d1.x * t, y: a1.y + d1.y * t };
+    const near = (q: Point) => Math.hypot(p.x - q.x, p.y - q.y) <= 1.5;
+    return near(a2) && (near(b1) || near(b2)) ? p : null;
+  };
   for (let guard = 0; guard < 200 && rest.length; guard++) {
     const tail = loop[loop.length - 1];
-    const idx = rest.findIndex((c) =>
+    const prev = loop[loop.length - 2] ?? tail;
+    let idx = rest.findIndex((c) =>
       Math.hypot(c[0].x - tail.x, c[0].y - tail.y) <= tol
       || Math.hypot(c[c.length - 1].x - tail.x, c[c.length - 1].y - tail.y) <= tol);
+    if (idx >= 0) {
+      const c = rest.splice(idx, 1)[0];
+      const oriented = Math.hypot(c[0].x - tail.x, c[0].y - tail.y) <= tol ? c : [...c].reverse();
+      loop = [...loop, ...oriented.slice(1)];
+      continue;
+    }
+    idx = rest.findIndex((c) => corner(prev, tail, c[0], c[1])
+      || corner(prev, tail, c[c.length - 1], c[c.length - 2]));
     if (idx < 0) return null;
     const c = rest.splice(idx, 1)[0];
-    const oriented = Math.hypot(c[0].x - tail.x, c[0].y - tail.y) <= tol ? c : [...c].reverse();
-    loop = [...loop, ...oriented.slice(1)];
+    const head = corner(prev, tail, c[0], c[1]);
+    const oriented = head ? c : [...c].reverse();
+    const joint = head ?? corner(prev, tail, oriented[0], oriented[1]);
+    if (!joint) return null;
+    loop = [...loop.slice(0, -1), joint, ...oriented.slice(1)];
   }
   if (rest.length) return null;
   if (Math.hypot(loop[loop.length - 1].x - loop[0].x,
-    loop[loop.length - 1].y - loop[0].y) > tol) return null;
+    loop[loop.length - 1].y - loop[0].y) > tol) {
+    // Close the final corner the same way (offset picked walls).
+    const joint = loop.length >= 4
+      ? corner(loop[loop.length - 2], loop[loop.length - 1], loop[0], loop[1])
+      : null;
+    if (!joint) return null;
+    loop = [...loop.slice(0, -1), joint];
+    if (Math.hypot(loop[loop.length - 1].x - loop[0].x,
+      loop[loop.length - 1].y - loop[0].y) <= tol) loop = loop.slice(0, -1);
+    else if (loop.length >= 3) {
+      // Replace the start point with the corner intersection too.
+      const startJoint = corner(loop[1], loop[0],
+        loop[loop.length - 1], loop[loop.length - 2]);
+      if (startJoint) loop = [startJoint, ...loop.slice(1, -1)];
+    }
+  }
   const pts = strip(loop);
   return pts.length >= 3 ? pts : null;
 }

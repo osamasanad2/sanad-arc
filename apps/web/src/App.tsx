@@ -364,7 +364,7 @@ export default function App(): JSX.Element {
   const [sketchMode, setSketchMode] = useState<SketchMode>('line');
   // SA-066: sketch bar anchors directly under the active ribbon tool
   const ribbonWrapRef = useRef<HTMLDivElement | null>(null);
-  const [, setSketchWallIds] = useState<string[]>([]);
+  const [sketchWallIds, setSketchWallIds] = useState<string[]>([]);
   // First click of rectangle/circle; clicks collected for arc.
   const [sketchAnchor, setSketchAnchor] = useState<Point | null>(null);
   const [arcClicks, setArcClicks] = useState<Point[]>([]);
@@ -2354,24 +2354,56 @@ export default function App(): JSX.Element {
         return true;
       }
       case 'pickLines': case 'pickWalls': {
+        // SA-098: scale-aware tolerance (a wall face must be pickable
+        // zoomed out), visible success/duplicate feedback, and a
+        // bottom error-list entry on a miss — never silent.
+        const pickTol = Math.max(0.5, 18 / view.scale);
         if (drawTool === 'pickWalls') {
           const near = nearestWall(raw);
-          if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
-            setHint(ar ? 'اختر جدارًا موجودًا' : 'Pick an existing wall'); return true;
+          if (!near || near.d > pickTol || near.wall.kind.kind !== 'wall') {
+            const msg = ar
+              ? 'اختر جدران: لا جدار تحت المؤشر — انقر على جدار موجود لإضافة خطه'
+              : 'Pick Walls: no wall under the cursor — click an existing wall to add its line.';
+            setHint(msg);
+            pushError('warning', msg, ar ? 'اختر جدران' : 'Pick Walls');
+            return true;
           }
-          setSketchWallIds((ids) => ids.includes(near.wall.id) ? ids : [...ids, near.wall.id]);
-          commitChain([near.wall.kind.start, near.wall.kind.end], false);
+          if (sketchWallIds.includes(near.wall.id)) {
+            setHint(ar
+              ? `«${near.wall.name}» مختار بالفعل — اختر جدارًا آخر أو ✓ إنهاء`
+              : `"${near.wall.name}" is already picked — pick another wall or ✓ Finish.`);
+            return true;
+          }
+          setSketchWallIds((ids) => [...ids, near.wall.id]);
+          if (commitChain([near.wall.kind.start, near.wall.kind.end], false)) {
+            const n = sketchWallIds.length + 1;
+            setHint(ar
+              ? `أُضيف خط «${near.wall.name}» (${n}) — اختر جدارًا آخر أو ✓ إنهاء`
+              : `Added "${near.wall.name}" line (${n}) — pick another wall or ✓ Finish.`);
+          }
           return true;
         }
-        let bestSeg: [Point, Point] | null = null; let bestD = tol;
+        let bestSeg: [Point, Point] | null = null; let bestD = pickTol;
+        let bestName = '';
         for (const el of state?.elements ?? []) {
           for (const seg of elementSegments(el)) {
             const d = segmentProjection(raw, seg[0], seg[1]).d;
-            if (d < bestD) { bestD = d; bestSeg = seg; }
+            if (d < bestD) { bestD = d; bestSeg = seg; bestName = el.name; }
           }
         }
-        if (!bestSeg) { setHint(ar ? 'اختر خط عنصر موجودًا' : 'Pick an existing element line'); return true; }
-        commitChain([bestSeg[0], bestSeg[1]], false);
+        if (!bestSeg) {
+          const msg = ar
+            ? 'اختر خطوطًا: لا خط عنصر تحت المؤشر — انقر على خط عنصر موجود'
+            : 'Pick Lines: no element line under the cursor — click an existing element line.';
+          setHint(msg);
+          pushError('warning', msg, ar ? 'اختر خطوطًا' : 'Pick Lines');
+          return true;
+        }
+        if (commitChain([bestSeg[0], bestSeg[1]], false)) {
+          setHint(ar
+            ? `أُضيف خط «${bestName}» — اختر خطًا آخر أو ✓ إنهاء`
+            : `Added "${bestName}" line — pick another line or ✓ Finish.`);
+        }
         return true;
       }
       default:
@@ -2379,7 +2411,7 @@ export default function App(): JSX.Element {
     }
   }, [lang, sketchModifyArm, applySketchModify, sketchClicks, view.scale,
     drawTool, commitChain, sketchOpts.sides, sketchOpts.filletRadius,
-    sketchChains, state]);
+    sketchChains, state, sketchWallIds]);
 
   // Live preview points for the in-progress shape.
   const sketchPreview = useCallback((): Point[] | null => {
@@ -4443,8 +4475,18 @@ export default function App(): JSX.Element {
     // SA-080 sketch session owns plan clicks while active
     // (snapping/inference via snap()).
     if (sketchCtxRef.current?.target === 'opening' && !openingSketchWall) {
+      // SA-098: Pick Walls/Lines cannot add plan lines to a wall-face
+      // opening profile; say so instead of silently picking a host.
+      if (drawTool === 'pickWalls' || drawTool === 'pickLines') {
+        const msg = lang === 'ar'
+          ? 'اختر جدران لا ينطبق على واجهة الحائط — انقر الحائط المضيف ثم ارسم شكل الفتحة بأدوات الرسم'
+          : 'Pick Walls does not apply on a wall face — click the host wall, then draw the opening profile with the Draw tools.';
+        setHint(msg);
+        pushError('warning', msg, lang === 'ar' ? 'فتحة حائط' : 'Wall Opening');
+        return;
+      }
       const near = nearestWall(raw);
-      if (!near || near.d > 0.6) { setHint(t.hintClickWall); return; }
+      if (!near || near.d > Math.max(0.6, 18 / view.scale)) { setHint(t.hintClickWall); return; }
       setOpeningSketchWall(near.wall.id);
       setHint(lang === 'ar'
         ? 'ارسم شكل الفتحة على واجهة الحائط بأدوات الرسم — ✓ إنهاء'
@@ -4776,9 +4818,13 @@ export default function App(): JSX.Element {
       const ar = lang === 'ar';
       if (sketchMode === 'pickWalls') {
         const near = nearestWall(raw);
-        if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
-          setHint(ar ? 'اختر جدارًا: انقر جدارًا موجودًا لنسخه مزاحًا بسماكته'
-            : 'Pick Walls: click an existing wall to copy it offset by its thickness.');
+        if (!near || near.d > Math.max(0.5, 18 / view.scale)
+            || near.wall.kind.kind !== 'wall') {
+          const msg = ar
+            ? 'اختر جدران: لا جدار تحت المؤشر — انقر جدارًا موجودًا لنسخه مزاحًا بسماكته'
+            : 'Pick Walls: no wall under the cursor — click an existing wall to copy it offset by its thickness.';
+          setHint(msg);
+          pushError('warning', msg, ar ? 'اختر جدران' : 'Pick Walls');
           return;
         }
         const { start, end } = near.wall.kind;
@@ -4950,8 +4996,14 @@ export default function App(): JSX.Element {
       }
       if (sketchMode === 'pickWalls') {
         const near = nearestWall(raw);
-        if (!near || near.d > 0.5 || near.wall.kind.kind !== 'wall') {
-          setHint(lang === 'ar' ? 'اختر جدارًا لإضافة خط حدوده المرتبط' : 'Pick Walls: click a wall to add its linked boundary line.'); return;
+        if (!near || near.d > Math.max(0.5, 18 / view.scale)
+            || near.wall.kind.kind !== 'wall') {
+          const msg = lang === 'ar'
+            ? 'اختر جدران: لا جدار تحت المؤشر — انقر جدارًا لإضافة خط حدوده المرتبط'
+            : 'Pick Walls: no wall under the cursor — click a wall to add its linked boundary line.';
+          setHint(msg);
+          pushError('warning', msg, lang === 'ar' ? 'اختر جدران' : 'Pick Walls');
+          return;
         }
         const { start, end } = near.wall.kind;
         setSketchWallIds((ids) => ids.includes(near.wall.id) ? ids : [...ids, near.wall.id]);
@@ -4962,7 +5014,9 @@ export default function App(): JSX.Element {
             <= Math.hypot(end.x - last.x, end.y - last.y);
           return [...points, nearStart ? end : start];
         });
-        setHint('Wall line linked — pick more walls, Enter / Finish creates.');
+        setHint(lang === 'ar'
+          ? `أُضيف خط «${near.wall.name}» — اختر جدرانًا أخرى، Enter / إنهاء للإنشاء`
+          : `Added "${near.wall.name}" line — pick more walls, Enter / Finish creates.`);
         return;
       }
       if (floorPoints.length >= 3 && dist(p, floorPoints[0]) <= Math.max(0.25, 12 / view.scale)) {
@@ -8091,6 +8145,44 @@ export default function App(): JSX.Element {
                       </text>
                     </g>
                   )}
+                  {/* SA-098 Pick Walls/Lines hover: highlight + name */}
+                  {sketchCtx && cursor && !sketchModifyArm
+                    && (drawTool === 'pickWalls' || drawTool === 'pickLines')
+                    && (() => {
+                      const pickTol = Math.max(0.5, 18 / view.scale);
+                      let seg: [Point, Point] | null = null; let label = '';
+                      if (drawTool === 'pickWalls') {
+                        const near = nearestWall(cursor);
+                        if (near && near.d <= pickTol && near.wall.kind.kind === 'wall') {
+                          seg = [near.wall.kind.start, near.wall.kind.end];
+                          label = sketchWallIds.includes(near.wall.id)
+                            ? `${near.wall.name} ✓` : near.wall.name;
+                        }
+                      } else {
+                        let bestD = pickTol;
+                        for (const el of state?.elements ?? []) {
+                          for (const s2 of elementSegments(el)) {
+                            const d = segmentProjection(cursor, s2[0], s2[1]).d;
+                            if (d < bestD) { bestD = d; seg = s2; label = el.name; }
+                          }
+                        }
+                      }
+                      if (!seg) return null;
+                      const a = toScreen(seg[0]); const b = toScreen(seg[1]);
+                      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+                      return (
+                        <g pointerEvents="none" data-testid="pick-hover">
+                          <line {...lineProps(a, b)} stroke="#f59e0b"
+                            strokeWidth={7} strokeOpacity={0.45}
+                            strokeLinecap="round" />
+                          <line {...lineProps(a, b)} stroke="#d97706"
+                            strokeWidth={2.5} strokeDasharray="8 4"
+                            strokeLinecap="round" />
+                          <text x={mid.x + 8} y={mid.y - 8} fontSize={12}
+                            fontWeight={700} fill="#b45309">{label}</text>
+                        </g>
+                      );
+                    })()}
                   {/* SA-080 sketch session geometry */}
                   {sketchCtx && sketchLoop && (
                     <polygon className="sa-sketch-layer" points={sketchLoop.map((q) => toScreen(q))
@@ -8099,9 +8191,17 @@ export default function App(): JSX.Element {
                   )}
                   {sketchCtx && sketchChains.map((c, ci) => (
                     <g key={`sketch-chain-${ci}`} className="sa-sketch-layer" pointerEvents="none">
+                      {/* SA-098 white casing: a picked wall line lies
+                          exactly on the dimmed wall and must stay
+                          unmistakably visible. */}
                       <polyline points={(c.closed ? [...c.pts, c.pts[0]] : c.pts)
                         .map((q) => toScreen(q)).map((pt) => `${pt.x},${pt.y}`).join(' ')}
-                        fill="none" stroke="#059669" strokeWidth={2.4}
+                        fill="none" stroke="#ffffff" strokeWidth={5}
+                        strokeOpacity={0.85}
+                        strokeLinejoin="round" strokeLinecap="round" />
+                      <polyline points={(c.closed ? [...c.pts, c.pts[0]] : c.pts)
+                        .map((q) => toScreen(q)).map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                        fill="none" stroke="#059669" strokeWidth={2.8}
                         strokeLinejoin="round" strokeLinecap="round" />
                       {c.pts.map((q, i) => (
                         <circle key={i} {...circleProps(toScreen(q))} r={3.5}
