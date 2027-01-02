@@ -15,6 +15,11 @@ import {
   OPENING_SHAPES, openingArea, openingHeight, openingShapeLabel,
   openingWidth, presetShape, resizeShape, type OpeningShapeTag,
 } from '../opening';
+import {
+  DOOR_FAMILIES, QAMARIYA_SHAPES, WINDOW_FAMILIES, defaultDoorSpec,
+  defaultWindowSpec, openingLabel,
+} from './openingFamilies';
+import type { DoorFamily, WindowFamily } from '../model';
 
 export interface LiveDimField {
   key: string; label: string; metres?: number; raw?: number; editable: boolean;
@@ -515,6 +520,122 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                 )}
               </Group>
 
+              {type && (type.kind.family === 'door' || type.kind.family === 'window') && (() => {
+                const ar = p.rtl;
+                const tk = type.kind;
+                const isDoor = tk.family === 'door';
+                const spec = isDoor
+                  ? { ...defaultDoorSpec('single'), ...tk.spec }
+                  : { ...defaultWindowSpec('casement'), ...tk.spec };
+                const setSpec = (patch: Record<string, unknown>) =>
+                  updType({ ...tk, spec: { ...spec, ...patch } } as TypeKind);
+                const sel = (label: string, value: string, options: string[],
+                  onChange: (v: string) => void) => (
+                  <label key={label} className="block">
+                    <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      {label}
+                    </span>
+                    <select value={value} aria-label={label} className={inputCls}
+                      onChange={(e) => onChange(e.target.value)}>
+                      {options.map((o) => (
+                        <option key={o} value={o}>{openingLabel(o, ar)}</option>
+                      ))}
+                    </select>
+                  </label>
+                );
+                const computed = (state?.openings?.items ?? [])
+                  .find((c) => c.element_id === selected.id);
+                return (
+                  <Group title={ar ? 'عائلة الباب/النافذة/القمرية' : 'Door / Window / Qamariya family'}>
+                    <div className="grid grid-cols-2 gap-2.5" data-testid="opening-family-editor">
+                      {sel(ar ? 'العائلة' : 'Family', spec.family,
+                        isDoor ? DOOR_FAMILIES : WINDOW_FAMILIES,
+                        (v) => setSpec(isDoor
+                          ? defaultDoorSpec(v as DoorFamily)
+                          : defaultWindowSpec(v as WindowFamily)))}
+                      {!isDoor && spec.family === 'qamariya' && sel(
+                        ar ? 'شكل القمرية' : 'Qamariya shape',
+                        (spec as { qamariya_shape?: string }).qamariya_shape ?? 'semicircular',
+                        QAMARIYA_SHAPES,
+                        (v) => setSpec({ qamariya_shape: v }))}
+                      {sel(ar ? 'مادة الإطار' : 'Frame material', spec.frame_material,
+                        ['aluminum', 'black_steel', 'steel', 'wood', 'upvc', 'gypsum'],
+                        (v) => setSpec({ frame_material: v }))}
+                      {sel(ar ? 'قطاع الإطار' : 'Frame profile', spec.frame_profile,
+                        ['slim', 'standard', 'deep', 'traditional'],
+                        (v) => setSpec({ frame_profile: v }))}
+                      {sel(ar ? 'مادة الضلفة/اللوح' : 'Leaf / panel material', spec.leaf_material,
+                        ['wood', 'painted_wood', 'laminate', 'metal', 'glass', 'gypsum'],
+                        (v) => setSpec({ leaf_material: v }))}
+                      {sel(ar ? 'الزجاج' : 'Glass', spec.glass,
+                        ['clear', 'frosted', 'tinted', 'colored', 'alabaster', 'none'],
+                        (v) => setSpec({ glass: v }))}
+                      {sel(ar ? 'المقبض' : 'Handle', spec.handle,
+                        ['lever', 'knob', 'pull_bar', 'recessed', 'none'],
+                        (v) => setSpec({ handle: v }))}
+                      {sel(ar ? 'اتجاه الفتح' : 'Opening direction', spec.direction,
+                        ['left_in', 'right_in', 'left_out', 'right_out',
+                          'slide_left', 'slide_right', 'up', 'down', 'none'],
+                        (v) => setSpec({ direction: v }))}
+                      <NumField label={ar ? 'عرض الإطار' : 'Frame width'}
+                        metres={spec.frame_width}
+                        onCommit={(v) => setSpec({ frame_width: v })} />
+                      <NumField label={ar ? 'عدد الضلف/الألواح' : 'Panels'}
+                        raw={spec.panel_count}
+                        onCommit={(v) => setSpec({
+                          panel_count: Math.max(1, Math.min(8, Math.round(v))) })} />
+                      {(spec.family === 'arch'
+                        || (spec as { qamariya_shape?: string }).qamariya_shape === 'semicircular'
+                        || (spec as { qamariya_shape?: string }).qamariya_shape === 'arched') && (
+                        <NumField label={ar ? 'ارتفاع القوس' : 'Arch rise'}
+                          metres={spec.arch_radius ?? tk.width / 2}
+                          onCommit={(v) => setSpec({ arch_radius: v })} />
+                      )}
+                      {!isDoor && (
+                        <NumField label={ar ? 'عمق العتبة' : 'Sill depth'}
+                          metres={(spec as { sill_depth?: number }).sill_depth ?? 0.15}
+                          onCommit={(v) => setSpec({ sill_depth: v })} />
+                      )}
+                      {isDoor && (
+                        <label className="flex items-center gap-2 text-[13px]">
+                          <input type="checkbox"
+                            checked={(spec as { threshold?: boolean }).threshold ?? true}
+                            onChange={(e) => setSpec({ threshold: e.target.checked })} />
+                          {ar ? 'عتبة سفلية' : 'Threshold'}
+                        </label>
+                      )}
+                      {!isDoor && (spec.glass === 'colored' || spec.glass === 'alabaster'
+                        || spec.family === 'qamariya') && (
+                        <label className="block">
+                          <span className="mb-0.5 block text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                            {ar ? 'لون الزجاج/المرمر' : 'Glass / alabaster colour'}
+                          </span>
+                          <input type="color" aria-label={ar ? 'لون الزجاج' : 'Glass colour'}
+                            value={(spec as { glass_color?: string | null }).glass_color ?? '#1d9e75'}
+                            onChange={(e) => setSpec({ glass_color: e.target.value })}
+                            className="h-9 w-full cursor-pointer rounded-lg border border-slate-300 bg-white px-1" />
+                        </label>
+                      )}
+                    </div>
+                    {computed && (
+                      <dl className="mt-2" data-testid="opening-computed">
+                        <Row k={ar ? 'مساحة الفتحة' : 'Opening area'}
+                          v={`${computed.area_m2.toFixed(3)} m²`} />
+                        <Row k={ar ? 'مساحة الزجاج' : 'Glass area'}
+                          v={`${computed.glass_area_m2.toFixed(3)} m²`} />
+                        <Row k={ar ? 'طول الإطار' : 'Frame length'}
+                          v={`${computed.frame_length_m.toFixed(2)} m`} />
+                      </dl>
+                    )}
+                    <p className="mt-2 text-[11px] text-slate-400">
+                      {ar
+                        ? 'معلمات النوع تنطبق على كل عنصر من هذا النوع؛ القيم محسوبة في النواة.'
+                        : 'Type parameters apply to every element of this type; values are core-computed.'}
+                    </p>
+                  </Group>
+                );
+              })()}
+
               {constraints}
 
               {fields.length > 0 && (
@@ -540,6 +661,9 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                 </form>
                 <dl>
                   <Row k="Id" v={selected.id.slice(0, 8)} />
+                  {selected.ifc_global_id && (
+                    <Row k="IFC GlobalId" v={selected.ifc_global_id} />
+                  )}
                   {p.infoRows.map(([k, v]) => <Row key={k} k={k} v={v} />)}
                 </dl>
               </Group>
@@ -604,6 +728,62 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                       <span dir="ltr" className="font-mono">{c.load_w.toFixed(0)} W</span>
                     </li>
                   ))}
+                </ul>
+              </div>
+            )}
+            {state?.openings && state.openings.totals.length > 0 && (
+              <div data-testid="opening-quantities-panel" className="mt-3">
+                <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                  {p.rtl ? 'كميات الأبواب والنوافذ والقمرية (النواة)'
+                    : 'Door / window / qamariya quantities (core)'}
+                </div>
+                <ul className="space-y-0.5 text-[12.5px] text-slate-700">
+                  {state.openings.totals.map((tot, i) => (
+                    <li key={i} className="flex justify-between gap-2">
+                      <span>
+                        {openingLabel(tot.qamariya_shape ?? tot.family, p.rtl)} ×{tot.count}
+                      </span>
+                      <span dir="ltr" className="font-mono">
+                        {tot.area_m2.toFixed(2)} m² · ⧉{tot.glass_area_m2.toFixed(2)} · {tot.frame_length_m.toFixed(1)} m
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {/* SA-108 terrain/site quantities (core site report). */}
+            {state?.site && (state.site.has_terrain
+              || state.site.boundary_area_m2 > 0) && (
+              <div data-testid="site-quantities-panel" className="mt-3">
+                <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                  {p.rtl ? 'كميات الموقع والتضاريس (النواة)'
+                    : 'Site / terrain quantities (core)'}
+                </div>
+                <ul className="space-y-0.5 text-[12.5px] text-slate-700">
+                  {state.site.has_terrain && (<>
+                    <li className="flex justify-between gap-2">
+                      <span>{p.rtl ? 'سطح التضاريس' : 'Terrain surface'}</span>
+                      <span dir="ltr" className="font-mono">{state.site.surface_area_m2.toFixed(2)} m²</span>
+                    </li>
+                    <li className="flex justify-between gap-2">
+                      <span>{p.rtl ? 'قطع / ردم' : 'Cut / fill'}</span>
+                      <span dir="ltr" className="font-mono">
+                        {state.site.cut_volume_m3.toFixed(2)} / {state.site.fill_volume_m3.toFixed(2)} m³
+                      </span>
+                    </li>
+                    <li className="flex justify-between gap-2">
+                      <span>{p.rtl ? 'الصافي' : 'Net'}</span>
+                      <span dir="ltr" className="font-mono">{state.site.net_volume_m3.toFixed(2)} m³</span>
+                    </li>
+                  </>)}
+                  {state.site.boundary_area_m2 > 0 && (
+                    <li className="flex justify-between gap-2">
+                      <span>{p.rtl ? 'مساحة/محيط الحد' : 'Boundary area/perimeter'}</span>
+                      <span dir="ltr" className="font-mono">
+                        {state.site.boundary_area_m2.toFixed(2)} m² · {state.site.boundary_perimeter_m.toFixed(2)} m
+                      </span>
+                    </li>
+                  )}
                 </ul>
               </div>
             )}

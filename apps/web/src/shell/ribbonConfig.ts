@@ -57,6 +57,10 @@ const modifyPanel: RibbonPanel = {
     live('measure', 'measure', 'modify:measure', 'MEA'),
     live('paint', 'paint', 'modify:paint', 'PAINT'),
     live('editProfile', 'editProfile', 'modify:editProfile', 'EP'),
+    // SA-108 mesh refinement on the selected mesh/mass element.
+    live('refineMesh', 'meshBox', 'mesh:refine'),
+    live('smoothMesh', 'meshBox', 'mesh:smooth'),
+    live('decimateMesh', 'meshBox', 'mesh:decimate'),
     live('delete', 'delete', 'delete', 'E'),
   ],
 };
@@ -204,8 +208,11 @@ export const RIBBON: RibbonTab[] = [
     modifyPanel,
   ] },
   { id: 'civil', panels: [
-    { id: 'site', tools: [live('terrain', 'terrain', 'discipline:terrain'), planned('grading', 'terrain', 'M9'),
-      planned('propertyLine', 'room', 'M9')] },
+    // SA-108: terrain grid + cut/fill datum + boundary all live in
+    // the Site panel (core site model), so all three tools open it.
+    { id: 'site', tools: [live('terrain', 'terrain', 'site:open'),
+      live('grading', 'terrain', 'site:open'),
+      live('propertyLine', 'room', 'site:open')] },
     { id: 'transport', tools: [live('road', 'road', 'discipline:road'), planned('bridge', 'bridge', 'M9'),
       planned('tunnel', 'road', 'M9')] },
     { id: 'utilities', tools: [live('drainage', 'pipe', 'discipline:network_pipe:sewer'),
@@ -291,7 +298,9 @@ export const RIBBON: RibbonTab[] = [
       planned('projectInfo', 'file', 'M5'),
       planned('parameters', 'type', 'M4')] },
     { id: 'ifc', tools: [live('exportIfc', 'export', 'exportIfc'),
-      live('importIfc', 'import', 'import:open')] },
+      live('importIfc', 'import', 'import:open'),
+      live('bcfTool', 'constraint', 'interop:bcf'),
+      live('idsTool', 'check', 'interop:ids')] },
   ] },
   { id: 'view', panels: [
     { id: 'create', tools: [

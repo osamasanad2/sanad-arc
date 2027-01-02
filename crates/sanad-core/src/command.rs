@@ -13,7 +13,9 @@ use crate::constraints::{propagate, Constraint, ConstraintId, ConstraintKind};
 use crate::flow::{column_section_key, evaluate as evaluate_flow, FlowGeometry, FlowGraph};
 use crate::import::ImportPlan;
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
+use crate::interop::BcfTopic;
 use crate::mep::{build_route_elements, MepConnection, MepConnectionId, MepPort, MepSystem};
+use crate::site::{SiteInfo, Terrain};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
 use crate::structure::{
@@ -535,6 +537,35 @@ pub enum Command {
     RemoveSteelConnection {
         id: SteelConnectionId,
     },
+    /// SA-108 create/replace (or clear with `None`) the terrain
+    /// height-field grid. One undo step; candidate-validated.
+    SetTerrain {
+        terrain: Option<Terrain>,
+    },
+    /// SA-108 replace site datum info (boundary polygon, north
+    /// angle, base/survey points, lat/long, datum elevation).
+    SetSiteInfo {
+        info: SiteInfo,
+    },
+    /// SA-108 add a BCF coordination topic (viewpoint references
+    /// element IFC GlobalIds). Idempotent replay like AddConstraint.
+    AddBcfTopic {
+        topic: BcfTopic,
+    },
+    /// SA-108 replace a BCF topic (status/priority/assignee/
+    /// description/comments/element references).
+    UpdateBcfTopic {
+        topic: BcfTopic,
+    },
+    /// SA-108 delete a BCF topic by id.
+    DeleteBcfTopic {
+        id: Uuid,
+    },
+    /// SA-108 import BCF topics from a .bcfzip as one batch:
+    /// topics with an existing id replace it, new ids are added.
+    ImportBcfTopics {
+        topics: Vec<BcfTopic>,
+    },
 }
 
 /// Build every element a `BakeFlow` command would add, or the stable
@@ -758,6 +789,7 @@ fn import_candidate(
         && plan.rebar_sets.is_empty()
         && plan.steel_members.is_empty()
         && plan.steel_connections.is_empty()
+        && plan.site.is_none()
     {
         return Err("import.empty: import plan contains no elements".into());
     }
@@ -1010,12 +1042,19 @@ fn import_candidate(
                 shape: shape.clone(),
             },
         };
-        elements.push(Element::with_kind(
-            imported.id,
-            imported.name.clone(),
-            kind,
-            imported.parameters.clone(),
-        ));
+        elements.push(
+            Element::with_kind(
+                imported.id,
+                imported.name.clone(),
+                kind,
+                imported.parameters.clone(),
+            )
+            .with_ifc_global_id(imported.ifc_global_id.clone()),
+        );
+    }
+    // SA-108: restored terrain/site rides the same atomic batch.
+    if let Some(site) = &plan.site {
+        candidate.set_site(site.clone());
     }
     Ok((candidate, elements))
 }
@@ -2407,6 +2446,12 @@ fn pin_guard(command: &Command, project: &Project) -> Option<ValidationResult> {
         | Command::AddSteelConnection { .. }
         | Command::UpdateSteelConnection { .. }
         | Command::RemoveSteelConnection { .. }
+        | Command::SetTerrain { .. }
+        | Command::SetSiteInfo { .. }
+        | Command::AddBcfTopic { .. }
+        | Command::UpdateBcfTopic { .. }
+        | Command::DeleteBcfTopic { .. }
+        | Command::ImportBcfTopics { .. }
         | Command::ImportBatch { .. } => Vec::new(),
         Command::ConnectMep { a, b, .. } => vec![*a, *b],
         Command::AddRebarSet { set } | Command::UpdateRebarSet { set } => vec![set.host],
@@ -3770,6 +3815,89 @@ impl Command {
                 }
             }
 
+            Command::SetTerrain { terrain } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let terrain = terrain.clone();
+                validate_candidate(project, |c| {
+                    let mut site = c.site().clone();
+                    site.terrain = terrain;
+                    c.set_site(site);
+                })
+            }
+            Command::SetSiteInfo { info } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                let info = info.clone();
+                validate_candidate(project, |c| {
+                    let mut site = c.site().clone();
+                    site.info = info;
+                    c.set_site(site);
+                })
+            }
+            Command::AddBcfTopic { topic } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if let Some(existing) = project.bcf_topics().iter().find(|t| t.id == topic.id) {
+                    return if existing == topic {
+                        ValidationResult::Ok // idempotent replay
+                    } else {
+                        invalid(
+                            "id.duplicate: BCF topic id already exists with different data"
+                                .into(),
+                        )
+                    };
+                }
+                if project.id_exists(topic.id) {
+                    return invalid(format!(
+                        "id.duplicate: id {} is already used in this project",
+                        topic.id
+                    ));
+                }
+                let topic = topic.clone();
+                validate_candidate(project, |c| c.add_bcf_topic(topic))
+            }
+            Command::UpdateBcfTopic { topic } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if !project.bcf_topics().iter().any(|t| t.id == topic.id) {
+                    return invalid("bcf.topic_not_found: BCF topic not found".into());
+                }
+                let topic = topic.clone();
+                validate_candidate(project, |c| {
+                    c.replace_bcf_topic(topic);
+                })
+            }
+            Command::DeleteBcfTopic { id } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.bcf_topics().iter().any(|t| t.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("bcf.topic_not_found: BCF topic not found".into())
+                }
+            }
+            Command::ImportBcfTopics { topics } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if topics.is_empty() {
+                    return invalid("bcf.no_topics: import contains no topics".into());
+                }
+                let topics = topics.clone();
+                validate_candidate(project, |c| {
+                    for topic in topics {
+                        if !c.replace_bcf_topic(topic.clone()) {
+                            c.add_bcf_topic(topic);
+                        }
+                    }
+                })
+            }
             // SA-078 variants are handled by modify_plan_for above.
             Command::ScaleElements { .. }
             | Command::StretchElements { .. }
@@ -4377,6 +4505,21 @@ impl CommandBus {
             Command::ImportBatch { plan } => {
                 let (mut candidate, elements) = import_candidate(project, plan)
                     .expect("validation guaranteed the import merges");
+                if elements
+                    .iter()
+                    .all(|el| project.elements().iter().any(|e| e.id() == el.id()))
+                    && candidate.site() == project.site()
+                {
+                    return ValidationResult::Ok; // idempotent re-import
+                }
+                // Re-import with a restored site but existing
+                // elements: apply the site, add nothing twice.
+                let existing: std::collections::HashSet<ElementId> =
+                    project.elements().iter().map(|e| e.id()).collect();
+                let elements: Vec<Element> = elements
+                    .into_iter()
+                    .filter(|el| !existing.contains(&el.id()))
+                    .collect();
                 for element in elements {
                     if !candidate.elements().iter().any(|e| e.id() == element.id()) {
                         candidate.add_element(element);
@@ -4507,6 +4650,42 @@ impl CommandBus {
             }
             Command::RemoveSteelConnection { id } => {
                 project.remove_steel_connection(*id);
+                ValidationResult::Ok
+            }
+            Command::SetTerrain { terrain } => {
+                let mut site = project.site().clone();
+                site.terrain = terrain.clone();
+                project.set_site(site);
+                ValidationResult::Ok
+            }
+            Command::SetSiteInfo { info } => {
+                let mut site = project.site().clone();
+                site.info = info.clone();
+                project.set_site(site);
+                ValidationResult::Ok
+            }
+            Command::AddBcfTopic { topic } => {
+                if !project.bcf_topics().iter().any(|t| t.id == topic.id) {
+                    project.add_bcf_topic(topic.clone());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateBcfTopic { topic } => {
+                let replaced = project.replace_bcf_topic(topic.clone());
+                debug_assert!(replaced);
+                ValidationResult::Ok
+            }
+            Command::DeleteBcfTopic { id } => {
+                let removed = project.remove_bcf_topic(*id);
+                debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::ImportBcfTopics { topics } => {
+                for topic in topics {
+                    if !project.replace_bcf_topic(topic.clone()) {
+                        project.add_bcf_topic(topic.clone());
+                    }
+                }
                 ValidationResult::Ok
             }
             // SA-078 variants are handled by modify_plan_for above.

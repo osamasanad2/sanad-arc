@@ -522,6 +522,7 @@ fn door_window_material_slot_sa042() {
                 width: q(0.9),
                 height: q(2.1),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
         (
@@ -531,6 +532,7 @@ fn door_window_material_slot_sa042() {
                 height: q(1.2),
                 sill_height: q(0.9),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
     ] {

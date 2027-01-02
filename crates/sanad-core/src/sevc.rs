@@ -480,6 +480,7 @@ impl Repository {
             ("rebar_set", "rebar_sets"),
             ("steel_member", "steel_members"),
             ("steel_connection", "steel_connections"),
+            ("bcf_topic", "bcf_topics"),
         ] {
             if let Some(items) = raw.get(field).and_then(Value::as_array) {
                 for (order, item) in items.iter().enumerate() {
@@ -491,6 +492,18 @@ impl Repository {
                     put(&mut self.objects, &mut tree, kind, &id, order, item.clone());
                 }
             }
+        }
+        // SA-108: site/terrain singleton entity (diff/merge/checkout
+        // carry it like any other entity).
+        if let Some(site) = raw.get("site") {
+            put(
+                &mut self.objects,
+                &mut tree,
+                "site",
+                "site",
+                0,
+                site.clone(),
+            );
         }
         let tree_value = Value::Object(
             tree.iter()
@@ -556,6 +569,10 @@ impl Repository {
                 "rebar_set" => arrays.entry("rebar_sets").or_default().push(item),
                 "steel_member" => arrays.entry("steel_members").or_default().push(item),
                 "steel_connection" => arrays.entry("steel_connections").or_default().push(item),
+                "bcf_topic" => arrays.entry("bcf_topics").or_default().push(item),
+                "site" => {
+                    fields.insert("site".into(), data);
+                }
                 other => return Err(err("unknown_entity_kind", other)),
             }
             let _ = key;
@@ -573,6 +590,7 @@ impl Repository {
             "rebar_sets",
             "steel_members",
             "steel_connections",
+            "bcf_topics",
         ] {
             let mut items = arrays.remove(field).unwrap_or_default();
             // Creation order first; id tie-break keeps merged trees

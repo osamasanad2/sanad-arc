@@ -31,6 +31,11 @@
 //!   types/elements export as `IfcCurtainWallType`/`IfcCurtainWall`
 //!   with grid spacings in a `SanadCurtainWall` property set —
 //!   panels/mullions are not separate elements (stated in the pset).
+//! - SA-107 door/window families: IfcDoorType operation /
+//!   IfcWindowType partitioning from the family spec, full spec in
+//!   `SanadDoorFamily` / `SanadWindowFamily` psets (type + instance),
+//!   arch/qamariya openings as faceted outline profiles (real void),
+//!   glass area + frame length in the base quantities.
 //! - SA-106 structure: rebar sets as `IfcReinforcingBar` (swept-disk
 //!   geometry + `SanadRebarSet` pset, aggregated to the host), steel
 //!   members as `IfcBeam`/`IfcColumn`/`IfcMember` with parametric
@@ -49,6 +54,15 @@
 //!   geometry as `sanad_core::quantities` (gross at intersections,
 //!   openings deducted from host wall net area/volume), and instance /
 //!   type parameters as `SanadParameters` property sets.
+//! - SA-108 site/terrain: `IfcSite` carries RefLatitude/RefLongitude
+//!   (compound angle), RefElevation and a `SanadSite` property set
+//!   (boundary, north angle, base/survey points, datum, exact terrain
+//!   grid); the terrain itself exports as an `IfcGeographicElement`
+//!   (.TERRAIN.) with an `IfcTriangulatedFaceSet`, contained in the
+//!   site. The representation context TrueNorth follows the site
+//!   north angle. Element GlobalIds are stable: a stored foreign
+//!   GlobalId (from IFC import) is re-exported verbatim, native
+//!   elements compress deterministically from their model UUID.
 //! - SI units (metre / square metre / cubic metre / radian), GlobalIds
 //!   deterministically compressed from the model UUIDs, and fully
 //!   deterministic output: same project + same options ⇒ byte-identical
@@ -126,20 +140,11 @@ pub fn export_ifc_with_options(
     Ok(writer.finish(project, options))
 }
 
-const IFC_GUID_ALPHABET: &[u8; 64] =
-    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
-
 /// Compress a UUID to the 22-character IFC `GlobalId` form
 /// (2 bits in the first character, 6 bits in each of the other 21).
+/// SA-108: the codec lives in the core so import/BCF/IDS agree.
 pub fn global_id(uuid: Uuid) -> String {
-    let mut value = uuid.as_u128();
-    let mut chars = [b'0'; 22];
-    for i in (1..22).rev() {
-        chars[i] = IFC_GUID_ALPHABET[(value & 0x3f) as usize];
-        value >>= 6;
-    }
-    chars[0] = IFC_GUID_ALPHABET[(value & 0x03) as usize];
-    String::from_utf8(chars.to_vec()).expect("alphabet is ASCII")
+    sanad_core::interop::global_id(uuid)
 }
 
 /// Deterministic derived UUID for entities that have no model identity
@@ -569,7 +574,10 @@ impl Writer {
             refs(&[length_unit, area_unit, volume_unit, angle_unit]),
         );
         let world_axis = self.axis3((0.0, 0.0, 0.0), None, None);
-        let north = self.direction3(0.0, 1.0, 0.0);
+        // SA-108 TrueNorth from the site north angle (degrees
+        // clockwise from plan +y).
+        let north_rad = project.site().info.north_angle_deg.to_radians();
+        let north = self.direction3(north_rad.sin(), north_rad.cos(), 0.0);
         let context = self.add(
             "IFCGEOMETRICREPRESENTATIONCONTEXT",
             format!("'Model','Model',3,1.E-5,#{world_axis},#{north}"),
@@ -593,14 +601,36 @@ impl Writer {
 
         // Spatial structure: site → building → storeys (one per level).
         let site_placement = self.placement(None, (0.0, 0.0, 0.0), None);
+        let site_info = &project.site().info;
+        let compound_angle = |degrees: Option<f64>| -> String {
+            match degrees {
+                None => "$".into(),
+                Some(value) => {
+                    let sign = if value < 0.0 { -1i64 } else { 1 };
+                    let abs = value.abs();
+                    let deg = abs.floor() as i64;
+                    let minutes_full = (abs - deg as f64) * 60.0;
+                    let min = minutes_full.floor() as i64;
+                    let seconds_full = (minutes_full - min as f64) * 60.0;
+                    let sec = seconds_full.floor() as i64;
+                    let micro = ((seconds_full - sec as f64) * 1_000_000.0).round() as i64;
+                    format!("({},{min},{sec},{micro})", sign * deg)
+                }
+            }
+        };
         let site = self.add(
             "IFCSITE",
             format!(
-                "{},#{},'Site',$,$,#{site_placement},$,$,.ELEMENT.,$,$,$,$",
+                "{},#{},'Site',$,$,#{site_placement},$,$,.ELEMENT.,{},{},{},$,$",
                 self.gid(derived(project.id(), "site")),
-                self.owner
+                self.owner,
+                compound_angle(site_info.latitude_deg),
+                compound_angle(site_info.longitude_deg),
+                step_real(site_info.elevation_offset_m)
             ),
         );
+        // SA-108 SanadSite pset + terrain geographic element.
+        self.export_site(project, site, site_placement);
         let building_placement = self.placement(Some(site_placement), (0.0, 0.0, 0.0), None);
         let building = self.add(
             "IFCBUILDING",
@@ -749,6 +779,30 @@ impl Writer {
                     pset_ids.push(pset);
                 }
             }
+            // SA-107 family spec pset on door/window types.
+            match &element_type.kind {
+                TypeKind::Door { spec, .. } => {
+                    if let Some(pset) = self.property_set(
+                        element_type.id.value(),
+                        "pset:door-family",
+                        "SanadDoorFamily",
+                        &sanad_core::openings::door_pset(spec),
+                    ) {
+                        pset_ids.push(pset);
+                    }
+                }
+                TypeKind::Window { spec, .. } => {
+                    if let Some(pset) = self.property_set(
+                        element_type.id.value(),
+                        "pset:window-family",
+                        "SanadWindowFamily",
+                        &sanad_core::openings::window_pset(spec),
+                    ) {
+                        pset_ids.push(pset);
+                    }
+                }
+                _ => {}
+            }
             let psets = if pset_ids.is_empty() {
                 "$".into()
             } else {
@@ -775,13 +829,19 @@ impl Writer {
                     self.add("IFCCOLUMNTYPE", format!("{head},$,$,.COLUMN."))
                 }
                 TypeKind::Beam { .. } => self.add("IFCBEAMTYPE", format!("{head},$,$,.BEAM.")),
-                TypeKind::Door { .. } => self.add(
+                TypeKind::Door { spec, .. } => self.add(
                     "IFCDOORTYPE",
-                    format!("{head},$,$,.DOOR.,.SINGLE_SWING_LEFT.,.T.,$"),
+                    format!(
+                        "{head},$,$,.DOOR.,{},.T.,$",
+                        sanad_core::openings::door_ifc_operation(spec)
+                    ),
                 ),
-                TypeKind::Window { .. } => self.add(
+                TypeKind::Window { spec, .. } => self.add(
                     "IFCWINDOWTYPE",
-                    format!("{head},$,$,.WINDOW.,.SINGLE_PANEL.,.T.,$"),
+                    format!(
+                        "{head},$,$,.WINDOW.,{},.T.,$",
+                        sanad_core::openings::window_ifc_partitioning(spec)
+                    ),
                 ),
                 TypeKind::Stair { .. } => {
                     self.add("IFCSTAIRTYPE", format!("{head},$,$,.STRAIGHT_RUN_STAIR."))
@@ -1518,6 +1578,154 @@ impl Writer {
         }
     }
 
+
+    /// SA-108: `SanadSite` property set on the IfcSite (exact site
+    /// datum + terrain grid for round-trip) and the terrain as an
+    /// IfcGeographicElement with a triangulated face set contained
+    /// in the site (geometry other tools can read).
+    fn export_site(&mut self, project: &Project, site: usize, site_placement: usize) {
+        let site_data = project.site();
+        if site_data.is_empty() {
+            return;
+        }
+        let info = &site_data.info;
+        let mut params = Parameters::new();
+        let put_num = |params: &mut Parameters, key: &str, value: f64| {
+            params.insert(key.into(), ParameterValue::Number(value));
+        };
+        put_num(&mut params, "north_angle_deg", info.north_angle_deg);
+        put_num(&mut params, "datum_elevation_m", info.datum_elevation_m);
+        put_num(&mut params, "elevation_offset_m", info.elevation_offset_m);
+        if let Some(lat) = info.latitude_deg {
+            put_num(&mut params, "latitude_deg", lat);
+        }
+        if let Some(lon) = info.longitude_deg {
+            put_num(&mut params, "longitude_deg", lon);
+        }
+        let point_text = |p: [f64; 3]| format!("{},{},{}", p[0], p[1], p[2]);
+        params.insert(
+            "base_point".into(),
+            ParameterValue::Text(point_text(info.base_point)),
+        );
+        params.insert(
+            "survey_point".into(),
+            ParameterValue::Text(point_text(info.survey_point)),
+        );
+        if !info.boundary.is_empty() {
+            let boundary = info
+                .boundary
+                .iter()
+                .map(|p| format!("{},{}", p.x.value(), p.y.value()))
+                .collect::<Vec<_>>()
+                .join(";");
+            params.insert("boundary".into(), ParameterValue::Text(boundary));
+        }
+        if let Some(terrain) = &site_data.terrain {
+            put_num(&mut params, "terrain_rows", f64::from(terrain.rows));
+            put_num(&mut params, "terrain_cols", f64::from(terrain.cols));
+            put_num(&mut params, "terrain_spacing_x", terrain.spacing_x);
+            put_num(&mut params, "terrain_spacing_y", terrain.spacing_y);
+            put_num(&mut params, "terrain_origin_x", terrain.origin.x.value());
+            put_num(&mut params, "terrain_origin_y", terrain.origin.y.value());
+            let heights = terrain
+                .heights
+                .iter()
+                .map(|h| h.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            params.insert("terrain_heights".into(), ParameterValue::Text(heights));
+        }
+        if let Some(pset) = self.property_set(project.id(), "pset:site", "SanadSite", &params) {
+            self.rel_defines_by_properties(project.id(), "rel:site-pset", site, pset);
+        }
+        if let Some(terrain) = &site_data.terrain {
+            // Triangulated face set over the grid points.
+            let mut coords = Vec::new();
+            for row in 0..terrain.rows {
+                for col in 0..terrain.cols {
+                    let p = terrain.point(row, col);
+                    coords.push(format!(
+                        "({},{},{})",
+                        step_real(p[0]),
+                        step_real(p[1]),
+                        step_real(p[2])
+                    ));
+                }
+            }
+            let point_list = self.add(
+                "IFCCARTESIANPOINTLIST3D",
+                format!("({})", coords.join(",")),
+            );
+            let mut faces = Vec::new();
+            let index = |row: u32, col: u32| row * terrain.cols + col + 1;
+            for row in 0..terrain.rows - 1 {
+                for col in 0..terrain.cols - 1 {
+                    faces.push(format!(
+                        "({},{},{})",
+                        index(row, col),
+                        index(row, col + 1),
+                        index(row + 1, col + 1)
+                    ));
+                    faces.push(format!(
+                        "({},{},{})",
+                        index(row, col),
+                        index(row + 1, col + 1),
+                        index(row + 1, col)
+                    ));
+                }
+            }
+            let face_set = self.add(
+                "IFCTRIANGULATEDFACESET",
+                format!("#{point_list},$,$,({}),$", faces.join(",")),
+            );
+            let rep = self.add(
+                "IFCSHAPEREPRESENTATION",
+                format!(
+                    "#{},'Body','Tessellation',{}",
+                    self.body_context,
+                    refs(&[face_set])
+                ),
+            );
+            let shape = self.add("IFCPRODUCTDEFINITIONSHAPE", format!("$,$,{}", refs(&[rep])));
+            let placement = self.placement(Some(site_placement), (0.0, 0.0, 0.0), None);
+            let terrain_entity = self.add(
+                "IFCGEOGRAPHICELEMENT",
+                format!(
+                    "{},#{},'Terrain',$,$,#{placement},#{shape},$,.TERRAIN.",
+                    self.gid(derived(project.id(), "terrain")),
+                    self.owner
+                ),
+            );
+            self.add(
+                "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+                format!(
+                    "{},#{},$,$,{},#{site}",
+                    self.gid(derived(project.id(), "rel:site-terrain")),
+                    self.owner,
+                    refs(&[terrain_entity])
+                ),
+            );
+            // Terrain quantities (surface/plan/cut/fill vs datum).
+            let report = project.site_report();
+            let qto = self.quantities(
+                derived(project.id(), "terrain"),
+                "Qto_TerrainBaseQuantities",
+                &[
+                    ("SurfaceArea", "area", report.surface_area_m2),
+                    ("PlanArea", "area", report.plan_area_m2),
+                    ("CutVolume", "volume", report.cut_volume_m3),
+                    ("FillVolume", "volume", report.fill_volume_m3),
+                ],
+            );
+            self.rel_defines_by_properties(
+                derived(project.id(), "terrain"),
+                "rel:terrain-qto",
+                terrain_entity,
+                qto,
+            );
+        }
+    }
+
     fn aggregate(&mut self, base: Uuid, role: &str, relating: usize, related: &[usize]) {
         self.add(
             "IFCRELAGGREGATES",
@@ -1546,7 +1754,7 @@ impl Writer {
         let id = element.id().value();
         let head = format!(
             "{},#{},{},$,$",
-            self.gid(id),
+            step_string(&sanad_core::interop::element_global_id(element)),
             self.owner,
             step_string(element.name())
         );
@@ -2436,10 +2644,32 @@ impl Writer {
         let wall = &walls[&host_wall.value().to_string()];
         let center_x = offset + width / 2.0;
         let _ = (wall.length, wall.height); // validated fit in the core
+        // SA-107: family outline (arch/qamariya shapes are a faceted
+        // profile, a real void — not the bbox rectangle).
+        let outline_shape = match element
+            .kind()
+            .type_id()
+            .and_then(|t| project.type_by_id(t))
+            .map(|t| &t.kind)
+        {
+            Some(TypeKind::Door { spec, .. }) => spec.outline(width),
+            Some(TypeKind::Window { spec, .. }) => spec.outline(width),
+            _ => sanad_core::openings::OutlineShape::Rectangle,
+        };
+        let outline_pts: Vec<(f64, f64)> =
+            sanad_core::openings::outline_polygon(outline_shape, width, height)
+                .into_iter()
+                .map(|(u, v)| (u - width / 2.0, sill + v))
+                .collect();
+        let is_rect = outline_shape == sanad_core::openings::OutlineShape::Rectangle;
 
         // Opening element voiding the host wall, extruded through it.
         let opening_placement = self.placement(Some(wall.placement), (center_x, 0.0, 0.0), None);
-        let profile = self.rect_profile(width, height, (0.0, sill + height / 2.0));
+        let profile = if is_rect {
+            self.rect_profile(width, height, (0.0, sill + height / 2.0))
+        } else {
+            self.poly_profile(&outline_pts)
+        };
         // Profile plane XZ: solid Z = wall-local Y (through thickness).
         // Profile plane XZ with profile Y = world Z (sill up):
         // solid Z (extrusion) = -Y through the wall thickness.
@@ -2471,7 +2701,11 @@ impl Writer {
 
         // The door/window filling the opening (thin leaf/glazing solid).
         let placement = self.placement(Some(wall.placement), (center_x, 0.0, 0.0), None);
-        let profile = self.rect_profile(width, height, (0.0, sill + height / 2.0));
+        let profile = if is_rect {
+            self.rect_profile(width, height, (0.0, sill + height / 2.0))
+        } else {
+            self.poly_profile(&outline_pts)
+        };
         let pos = self.axis3(
             (0.0, 0.025, 0.0),
             Some((0.0, -1.0, 0.0)),
@@ -2480,33 +2714,55 @@ impl Writer {
         let shape = self.body_shape(profile, pos, 0.05);
         let head = format!(
             "{},#{},{},$,$,#{placement},#{shape},$",
-            self.gid(id),
+            step_string(&sanad_core::interop::element_global_id(element)),
             self.owner,
             step_string(element.name())
         );
+        // SA-107 operation/partitioning from the family spec.
+        let type_kind = element
+            .kind()
+            .type_id()
+            .and_then(|t| project.type_by_id(t))
+            .map(|t| &t.kind);
         let (entity, qto_name) = match element.kind() {
-            ElementKind::Door { .. } => (
-                self.add(
-                    "IFCDOOR",
-                    format!(
-                        "{head},{},{},.DOOR.,.SINGLE_SWING_LEFT.,$",
-                        step_real(height),
-                        step_real(width)
+            ElementKind::Door { .. } => {
+                let operation = match type_kind {
+                    Some(TypeKind::Door { spec, .. }) => {
+                        sanad_core::openings::door_ifc_operation(spec)
+                    }
+                    _ => ".SINGLE_SWING_LEFT.",
+                };
+                (
+                    self.add(
+                        "IFCDOOR",
+                        format!(
+                            "{head},{},{},.DOOR.,{operation},$",
+                            step_real(height),
+                            step_real(width)
+                        ),
                     ),
-                ),
-                "Qto_DoorBaseQuantities",
-            ),
-            _ => (
-                self.add(
-                    "IFCWINDOW",
-                    format!(
-                        "{head},{},{},.WINDOW.,.SINGLE_PANEL.,$",
-                        step_real(height),
-                        step_real(width)
+                    "Qto_DoorBaseQuantities",
+                )
+            }
+            _ => {
+                let partitioning = match type_kind {
+                    Some(TypeKind::Window { spec, .. }) => {
+                        sanad_core::openings::window_ifc_partitioning(spec)
+                    }
+                    _ => ".SINGLE_PANEL.",
+                };
+                (
+                    self.add(
+                        "IFCWINDOW",
+                        format!(
+                            "{head},{},{},.WINDOW.,{partitioning},$",
+                            step_real(height),
+                            step_real(width)
+                        ),
                     ),
-                ),
-                "Qto_WindowBaseQuantities",
-            ),
+                    "Qto_WindowBaseQuantities",
+                )
+            }
         };
         self.add(
             "IFCRELFILLSELEMENT",
@@ -2518,14 +2774,26 @@ impl Writer {
                 entity
             ),
         );
+        // SA-107 exact outline quantities + glass/frame (core report).
+        let computed = sanad_core::openings::opening_computed(project, element.id());
+        let (area, glass, frame) = computed
+            .as_ref()
+            .map(|c| (c.area_m2, c.glass_area_m2, c.frame_length_m))
+            .unwrap_or((width * height, 0.0, 2.0 * (width + height)));
         let qto = self.quantities(
             id,
             qto_name,
             &[
                 ("Width", "length", width),
                 ("Height", "length", height),
-                ("Perimeter", "length", 2.0 * (width + height)),
-                ("Area", "area", width * height),
+                (
+                    "Perimeter",
+                    "length",
+                    sanad_core::openings::outline_perimeter(outline_shape, width, height),
+                ),
+                ("Area", "area", area),
+                ("GlassArea", "area", glass),
+                ("FrameLength", "length", frame),
             ],
         );
         self.rel_defines_by_properties(id, "rel:qto", entity, qto);
@@ -2546,6 +2814,26 @@ impl Writer {
             element.parameters(),
         ) {
             self.rel_defines_by_properties(id, "rel:pset", entity, pset);
+        }
+        // SA-107 family spec pset on the instance too (import reads
+        // either; type pset is in HasPropertySets).
+        let family_pset = match type_kind {
+            Some(TypeKind::Door { spec, .. }) => self.property_set(
+                id,
+                "pset:door-family",
+                "SanadDoorFamily",
+                &sanad_core::openings::door_pset(spec),
+            ),
+            Some(TypeKind::Window { spec, .. }) => self.property_set(
+                id,
+                "pset:window-family",
+                "SanadWindowFamily",
+                &sanad_core::openings::window_pset(spec),
+            ),
+            _ => None,
+        };
+        if let Some(pset) = family_pset {
+            self.rel_defines_by_properties(id, "rel:family-pset", entity, pset);
         }
     }
 
@@ -2591,7 +2879,7 @@ impl Writer {
             "IFCOPENINGELEMENT",
             format!(
                 "{},#{},{},$,$,#{placement},#{shape_entity},$,.OPENING.",
-                self.gid(id),
+                step_string(&sanad_core::interop::element_global_id(element)),
                 self.owner,
                 step_string(element.name())
             ),
@@ -2684,7 +2972,10 @@ impl Writer {
 fn opening_area(project: &Project, element: &Element) -> f64 {
     match element.kind() {
         ElementKind::WallOpening { shape, .. } => shape.area_m2(),
-        _ => opening_dimensions(project, element).map_or(0.0, |(w, h, _)| w * h),
+        // SA-107 exact outline area (arch/qamariya != bbox).
+        _ => sanad_core::openings::opening_computed(project, element.id())
+            .map(|c| c.area_m2)
+            .unwrap_or(0.0),
     }
 }
 
@@ -2811,6 +3102,7 @@ mod tests {
                     width: len(1.0),
                     height: len(2.1),
                     material_id: None,
+                    spec: Default::default(),
                 },
             ),
             (
@@ -2821,6 +3113,7 @@ mod tests {
                     height: len(1.2),
                     sill_height: len(0.9),
                     material_id: None,
+                    spec: Default::default(),
                 },
             ),
         ];
@@ -2989,7 +3282,10 @@ mod tests {
             assert_eq!(gid.len(), 22);
             let mut value: u128 = 0;
             for (i, ch) in gid.bytes().enumerate() {
-                let digit = IFC_GUID_ALPHABET.iter().position(|&c| c == ch).unwrap() as u128;
+                let digit = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+                    .iter()
+                    .position(|&c| c == ch)
+                    .unwrap() as u128;
                 if i == 0 {
                     assert!(digit < 4);
                     value = digit;

@@ -555,6 +555,10 @@ fn element_quantities_with(
             }
         }
         ElementKind::Door { .. } | ElementKind::Window { .. } | ElementKind::WallOpening { .. } => {
+            // SA-107: exact outline area (arch/qamariya shapes deduct
+            // their real shape from the host wall) + frame length.
+            // Glass area lives in the openings report / schedules so
+            // takeoff Area totals never double-count.
             lines.push(line(
                 id,
                 type_id,
@@ -562,6 +566,15 @@ fn element_quantities_with(
                 Measure::Area,
                 opening_area(project, id),
             ));
+            if let Some(c) = crate::openings::opening_computed(project, id) {
+                lines.push(line(
+                    id,
+                    type_id,
+                    material_id,
+                    Measure::Length,
+                    c.frame_length_m,
+                ));
+            }
             lines.push(line(id, type_id, material_id, Measure::Count, 1.0));
         }
     }
@@ -576,16 +589,10 @@ fn opening_area(project: &Project, id: ElementId) -> f64 {
     if let ElementKind::WallOpening { shape, .. } = element.kind() {
         return shape.area_m2();
     }
-    match element
-        .kind()
-        .type_id()
-        .and_then(|t| project.type_by_id(t))
-        .map(|t| &t.kind)
-    {
-        Some(TypeKind::Door { width, height, .. })
-        | Some(TypeKind::Window { width, height, .. }) => width.value() * height.value(),
-        _ => 0.0,
-    }
+    // SA-107: exact family outline area (arch/qamariya != bbox).
+    crate::openings::opening_computed(project, id)
+        .map(|c| c.area_m2)
+        .unwrap_or(0.0)
 }
 
 /// Whole-project takeoff: every element's quantity lines.

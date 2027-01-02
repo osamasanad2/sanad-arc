@@ -216,6 +216,14 @@ pub enum MeshOperation {
     /// SA-072 facade panelization: split every quad face into a
     /// u x v grid of panels (non-quad faces subdivided once).
     Panelize { u: u32, v: u32 },
+    /// SA-108 mesh refinement: midpoint subdivision `iterations`
+    /// (1..=2) preserving shape exactly (new vertices lie on edges /
+    /// face centroids, so planar faces keep their area and closed
+    /// solids keep their volume), optionally followed each iteration
+    /// by Laplacian smoothing with factor `smooth_lambda` (0 = off,
+    /// shape-preserving). Refused with `mesh.refine_too_large` when
+    /// the result would exceed the mesh vertex/face caps.
+    Refine { iterations: u32, smooth_lambda: f64 },
 }
 
 const EPS: f64 = 1e-9;
@@ -1161,31 +1169,44 @@ pub fn apply_operation(
             Ok((out_v, out_f))
         }
         MeshOperation::Decimate { tolerance } => {
+            // SA-108 vertex clustering: vertices fall into a regular
+            // grid of cell size `tolerance`; each occupied cell
+            // collapses to the centroid of its vertices
+            // (deterministic BTreeMap order). Faces that degenerate
+            // or duplicate after clustering are dropped.
             if !tolerance.is_finite() || *tolerance <= 0.0 {
                 return Err(err(
                     "mesh.decimate_invalid",
                     "tolerance must be finite and > 0",
                 ));
             }
-            let mut reps: Vec<V3> = Vec::new();
-            let mut remap = vec![0u32; vertices.len()];
-            for (i, v) in vertices.iter().enumerate() {
+            let cell = *tolerance;
+            let mut clusters: BTreeMap<[i64; 3], (V3, usize)> = BTreeMap::new();
+            let mut keys: Vec<[i64; 3]> = Vec::with_capacity(vertices.len());
+            for v in vertices {
                 let p = v.to_array();
-                let found = reps.iter().position(|r| norm(sub(*r, p)) <= *tolerance);
-                remap[i] = match found {
-                    Some(j) => j as u32,
-                    None => {
-                        reps.push(p);
-                        reps.len() as u32 - 1
-                    }
-                };
+                let key = [
+                    (p[0] / cell).floor() as i64,
+                    (p[1] / cell).floor() as i64,
+                    (p[2] / cell).floor() as i64,
+                ];
+                keys.push(key);
+                let entry = clusters.entry(key).or_insert(([0.0; 3], 0));
+                entry.0 = add(entry.0, p);
+                entry.1 += 1;
             }
-            let out_v = reps
-                .iter()
-                .map(|p| MeshVertex::from_array(*p))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| err("mesh.decimate_invalid", e))?;
-            let mut out_f = Vec::new();
+            let mut cluster_index: BTreeMap<[i64; 3], u32> = BTreeMap::new();
+            let mut out_v: Vec<MeshVertex> = Vec::with_capacity(clusters.len());
+            for (key, (sum, count)) in &clusters {
+                cluster_index.insert(*key, out_v.len() as u32);
+                out_v.push(
+                    MeshVertex::from_array(scale(*sum, 1.0 / *count as f64))
+                        .map_err(|e| err("mesh.decimate_invalid", e))?,
+                );
+            }
+            let remap: Vec<u32> = keys.iter().map(|k| cluster_index[k]).collect();
+            let mut out_f: Vec<Vec<u32>> = Vec::new();
+            let mut seen_faces: std::collections::BTreeSet<Vec<u32>> = Default::default();
             for f in faces {
                 let mut nf: Vec<u32> = Vec::new();
                 for &i in f {
@@ -1197,7 +1218,16 @@ pub fn apply_operation(
                 if nf.len() > 1 && nf.first() == nf.last() {
                     nf.pop();
                 }
-                if nf.len() >= 3 {
+                let unique: HashSet<u32> = nf.iter().copied().collect();
+                if nf.len() < 3 || unique.len() != nf.len() {
+                    continue;
+                }
+                if face_area(&out_v, &nf) <= 1e-9 {
+                    continue;
+                }
+                let mut sorted = nf.clone();
+                sorted.sort_unstable();
+                if seen_faces.insert(sorted) {
                     out_f.push(nf);
                 }
             }
@@ -1207,7 +1237,22 @@ pub fn apply_operation(
                     "decimation removed every face; lower tolerance",
                 ));
             }
-            Ok((out_v, out_f))
+            // Compact to vertices actually used by kept faces.
+            let mut used: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut compact_v: Vec<MeshVertex> = Vec::new();
+            for f in &out_f {
+                for &i in f {
+                    if !used.contains_key(&i) {
+                        used.insert(i, compact_v.len() as u32);
+                        compact_v.push(out_v[i as usize]);
+                    }
+                }
+            }
+            let compact_f: Vec<Vec<u32>> = out_f
+                .iter()
+                .map(|f| f.iter().map(|i| used[i]).collect())
+                .collect();
+            Ok((compact_v, compact_f))
         }
 
         MeshOperation::SubdivideSmooth { iterations } => {
@@ -1219,6 +1264,45 @@ pub fn apply_operation(
                 cur_v = sv; cur_f = sf;
                 if cur_v.len() > MAX_MESH_VERTICES || cur_f.len() > MAX_MESH_FACES {
                     return Err(err("mesh.too_large","smooth subdivision exceeds mesh limits"));
+                }
+            }
+            Ok((cur_v, cur_f))
+        }
+        MeshOperation::Refine { iterations, smooth_lambda } => {
+            if !(1..=2).contains(iterations)
+                || !smooth_lambda.is_finite()
+                || !(0.0..=1.0).contains(smooth_lambda)
+            {
+                return Err(err(
+                    "mesh.refine_invalid",
+                    "iterations must be 1..=2 and smooth_lambda within 0..=1",
+                ));
+            }
+            let mut cur_v = vertices.to_vec();
+            let mut cur_f = faces.to_vec();
+            for _ in 0..*iterations {
+                let (nv, nf) = apply_operation(&cur_v, &cur_f, &MeshOperation::Subdivide)?;
+                if nv.len() > MAX_MESH_VERTICES || nf.len() > MAX_MESH_FACES {
+                    return Err(err(
+                        "mesh.refine_too_large",
+                        format!(
+                            "refinement would produce {} vertices / {} faces, over the {MAX_MESH_VERTICES}/{MAX_MESH_FACES} cap; decimate first or refine fewer iterations",
+                            nv.len(),
+                            nf.len()
+                        ),
+                    ));
+                }
+                if *smooth_lambda > 0.0 {
+                    let (sv, sf) = apply_operation(
+                        &nv,
+                        &nf,
+                        &MeshOperation::Smooth { iterations: 1, lambda: *smooth_lambda },
+                    )?;
+                    cur_v = sv;
+                    cur_f = sf;
+                } else {
+                    cur_v = nv;
+                    cur_f = nf;
                 }
             }
             Ok((cur_v, cur_f))

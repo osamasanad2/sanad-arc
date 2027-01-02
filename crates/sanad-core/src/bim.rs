@@ -307,6 +307,10 @@ pub enum TypeKind {
         /// SA-042 material slot (serde default: older saves load).
         #[serde(default)]
         material_id: Option<MaterialId>,
+        /// SA-107 parametric family spec (serde default: legacy door
+        /// types load as single swing doors).
+        #[serde(default)]
+        spec: crate::openings::DoorSpec,
     },
     Window {
         width: Quantity<Length>,
@@ -314,6 +318,9 @@ pub enum TypeKind {
         sill_height: Quantity<Length>,
         #[serde(default)]
         material_id: Option<MaterialId>,
+        /// SA-107 parametric family spec (legacy = casement window).
+        #[serde(default)]
+        spec: crate::openings::WindowSpec,
     },
     /// SA-030/SA-055 professional stair type. Riser count is derived
     /// in core from base/top level difference and desired riser;
@@ -1536,6 +1543,7 @@ impl Project {
             || self.rebar_sets().iter().any(|s| s.id.value() == id)
             || self.steel_members().iter().any(|m| m.id.value() == id)
             || self.steel_connections().iter().any(|c| c.id.value() == id)
+            || self.bcf_topics().iter().any(|t| t.id == id)
     }
 
     pub fn level(&self, id: LevelId) -> Option<&Level> {
@@ -1623,26 +1631,29 @@ impl Project {
     /// door/window type, which validation reports separately).
     pub fn hosted_opening_polygon(&self, element_id: ElementId) -> Option<Vec<(f64, f64)>> {
         let element = self.elements().iter().find(|e| e.id() == element_id)?;
-        let rect = |offset: f64, sill: f64, width: f64, height: f64| {
-            vec![
-                (offset, sill),
-                (offset + width, sill),
-                (offset + width, sill + height),
-                (offset, sill + height),
-            ]
-        };
         match element.kind() {
             ElementKind::Door {
                 type_id,
                 offset_along_wall,
                 ..
             } => match self.type_by_id(*type_id).map(|t| &t.kind) {
-                Some(TypeKind::Door { width, height, .. }) => Some(rect(
-                    offset_along_wall.value(),
-                    0.0,
-                    width.value(),
-                    height.value(),
-                )),
+                // SA-107: arch doors cut their arch outline; other
+                // families are the type rectangle.
+                Some(TypeKind::Door {
+                    width,
+                    height,
+                    spec,
+                    ..
+                }) => Some(
+                    crate::openings::outline_polygon(
+                        spec.outline(width.value()),
+                        width.value(),
+                        height.value(),
+                    )
+                    .into_iter()
+                    .map(|(u, v)| (u + offset_along_wall.value(), v))
+                    .collect(),
+                ),
                 _ => None,
             },
             ElementKind::Window {
@@ -1650,17 +1661,26 @@ impl Project {
                 offset_along_wall,
                 ..
             } => match self.type_by_id(*type_id).map(|t| &t.kind) {
+                // SA-107: arch/qamariya windows cut their real shape
+                // outline through the host wall (not a decal).
                 Some(TypeKind::Window {
                     width,
                     height,
                     sill_height,
+                    spec,
                     ..
-                }) => Some(rect(
-                    offset_along_wall.value(),
-                    sill_height.value(),
-                    width.value(),
-                    height.value(),
-                )),
+                }) => Some(
+                    crate::openings::outline_polygon(
+                        spec.outline(width.value()),
+                        width.value(),
+                        height.value(),
+                    )
+                    .into_iter()
+                    .map(|(u, v)| {
+                        (u + offset_along_wall.value(), v + sill_height.value())
+                    })
+                    .collect(),
+                ),
                 _ => None,
             },
             ElementKind::WallOpening {
@@ -1699,6 +1719,8 @@ impl Project {
                 || !self.rebar_sets().is_empty()
                 || !self.steel_members().is_empty()
                 || !self.steel_connections().is_empty()
+                || !self.site().is_empty()
+                || !self.bcf_topics().is_empty()
             {
                 return Err(err(
                     "project.uninitialized_populated",
@@ -1934,18 +1956,26 @@ impl Project {
                         }
                     }
                 }
-                TypeKind::Door { width, height, .. } => {
+                TypeKind::Door {
+                    width,
+                    height,
+                    spec,
+                    ..
+                } => {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.height_invalid", "height", *height)?;
+                    spec.validate(width.value(), height.value())?;
                 }
                 TypeKind::Window {
                     width,
                     height,
                     sill_height,
+                    spec,
                     ..
                 } => {
                     check_positive("type.width_invalid", "width", *width)?;
                     check_positive("type.height_invalid", "height", *height)?;
+                    spec.validate(width.value(), height.value())?;
                     if !sill_height.is_finite() || sill_height.value() < 0.0 {
                         return Err(err(
                             "type.sill_height_invalid",
@@ -1992,6 +2022,36 @@ impl Project {
         }
         for connection in self.steel_connections() {
             claim(connection.id.value(), "steel_connection")?;
+        }
+        for topic in self.bcf_topics() {
+            claim(topic.id, "bcf_topic")?;
+            topic.validate()?;
+        }
+        // SA-108: site invariants + stable IFC identity. Effective
+        // GlobalIds (stored foreign id, else compressed UUID) must
+        // be well-formed and unique, so BCF/IDS references are
+        // unambiguous.
+        self.site().validate()?;
+        let mut global_ids = HashSet::new();
+        for element in self.elements() {
+            if let Some(gid) = element.ifc_global_id() {
+                if !crate::interop::is_valid_global_id(gid) {
+                    return Err(err(
+                        "element.ifc_global_id_invalid",
+                        format!(
+                            "element '{}' stored GlobalId '{gid}' is not a 22-character IFC GlobalId",
+                            element.name()
+                        ),
+                    ));
+                }
+            }
+            let gid = crate::interop::element_global_id(element);
+            if !global_ids.insert(gid.clone()) {
+                return Err(err(
+                    "element.ifc_global_id_duplicate",
+                    format!("IFC GlobalId {gid} is used by more than one element"),
+                ));
+            }
         }
         // Room numbers unique when set (instance parameter "number").
         let mut room_numbers = HashSet::new();

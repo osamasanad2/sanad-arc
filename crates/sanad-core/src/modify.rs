@@ -718,21 +718,25 @@ fn scaled_type_kind(ty: &ElementType, factor: f64) -> Result<Option<TypeKind>, S
             width,
             height,
             material_id,
+            spec,
         } => TypeKind::Door {
             width: s(*width)?,
             height: s(*height)?,
             material_id: *material_id,
+            spec: spec.clone(),
         },
         TypeKind::Window {
             width,
             height,
             sill_height,
             material_id,
+            spec,
         } => TypeKind::Window {
             width: s(*width)?,
             height: s(*height)?,
             sill_height: s(*sill_height)?,
             material_id: *material_id,
+            spec: spec.clone(),
         },
         TypeKind::Stair {
             width,

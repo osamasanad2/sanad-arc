@@ -11,6 +11,7 @@ import type { ProjectState, StateDelta, StateDeltaEntry } from '../model';
 const KEYED: Record<string, string> = {
   elements: 'id', levels: 'id', grids: 'id', materials: 'id',
   types: 'id', dimensions: 'id', room_tags: 'id', constraints: 'id',
+  bcf_topics: 'id',
   wall_footprints: 'element_id', rooms: 'element_id',
   stairs: 'element_id', roofs: 'element_id', ramps: 'element_id',
   ceilings: 'element_id', components: 'element_id',
@@ -55,6 +56,7 @@ export function applyStateDelta(
   }
   if (delta.warnings) next.warnings = delta.warnings.replace;
   if (delta.mep) next.mep = delta.mep.replace;
+  if (delta.openings) next.openings = delta.openings.replace;
   if (delta.structure?.replace) {
     // SA-106: delta payloads omit the static steel catalog; keep
     // the one from the first full state.
@@ -65,5 +67,6 @@ export function applyStateDelta(
         : (prev.structure?.steel_catalog ?? []),
     };
   }
+  if (delta.site) next.site = delta.site.replace;
   return next;
 }

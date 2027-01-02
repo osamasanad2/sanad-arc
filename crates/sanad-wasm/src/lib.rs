@@ -35,7 +35,9 @@ use sanad_core::components::{component_catalog, ComponentCatalogEntry, Component
 use sanad_core::disciplines::{discipline_catalog, DisciplineCatalogEntry, DisciplineComputed};
 use sanad_core::flow::{evaluate as evaluate_flow, FlowEvaluation, FlowGraph};
 use sanad_core::history::CommandHistory;
-use sanad_core::import::{decode_base64, parse_import, ImportOptions, ImportReport};
+use sanad_core::import::{decode_base64, encode_base64, parse_import, ImportOptions, ImportReport};
+use sanad_core::interop::{BcfTopic, IdsReport};
+use sanad_core::site::{SiteInfo, SiteReport, Terrain};
 use sanad_core::joins::{wall_footprints, WallFootprint};
 use sanad_core::mesh::{MeshComputed, MeshOperation, MeshPrimitive};
 use sanad_core::model::{ElementId, Project};
@@ -157,6 +159,9 @@ struct Request {
     /// (autosave/export request it explicitly, off the command path).
     #[serde(default)]
     include_project_json: Option<bool>,
+    /// SA-108 IDS XML for validate_ids (read-only op).
+    #[serde(default)]
+    ids_xml: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -502,6 +507,26 @@ enum CommandDto {
     },
     RemoveSteelConnection {
         id: Uuid,
+    },
+    // Additive within contract v1 (SA-108 site/terrain + BCF).
+    SetTerrain {
+        #[serde(default)]
+        terrain: Option<Terrain>,
+    },
+    SetSiteInfo {
+        info: SiteInfo,
+    },
+    AddBcfTopic {
+        topic: BcfTopic,
+    },
+    UpdateBcfTopic {
+        topic: BcfTopic,
+    },
+    DeleteBcfTopic {
+        id: Uuid,
+    },
+    ImportBcfTopics {
+        topics: Vec<BcfTopic>,
     },
 }
 
@@ -984,6 +1009,12 @@ impl From<CommandDto> for Command {
             CommandDto::RemoveSteelConnection { id } => Command::RemoveSteelConnection {
                 id: sanad_core::structure::SteelConnectionId::new(id),
             },
+            CommandDto::SetTerrain { terrain } => Command::SetTerrain { terrain },
+            CommandDto::SetSiteInfo { info } => Command::SetSiteInfo { info },
+            CommandDto::AddBcfTopic { topic } => Command::AddBcfTopic { topic },
+            CommandDto::UpdateBcfTopic { topic } => Command::UpdateBcfTopic { topic },
+            CommandDto::DeleteBcfTopic { id } => Command::DeleteBcfTopic { id },
+            CommandDto::ImportBcfTopics { topics } => Command::ImportBcfTopics { topics },
         }
     }
 }
@@ -994,6 +1025,8 @@ struct ElementDto {
     name: String,
     kind: ElementKind,
     parameters: Parameters,
+    /// SA-108 stable IFC GlobalId (stored foreign id or compressed UUID).
+    ifc_global_id: String,
 }
 
 /// SA-021: dimension annotation with core-computed associative value
@@ -1043,8 +1076,14 @@ struct StateDto {
     disciplines: Vec<DisciplineComputed>,
     /// SA-105 MEP network report (systems/segments/fittings/flow).
     mep: sanad_core::mep::MepReport,
+    /// SA-107 door/window family report (computed + family totals).
+    openings: sanad_core::openings::OpeningReport,
     /// SA-106 rebar/BBS + steel sections/members/connections report.
     structure: sanad_core::structure::StructureReport,
+    /// SA-108 terrain/site report (quantities + contours).
+    site: SiteReport,
+    /// SA-108 BCF coordination topics.
+    bcf_topics: Vec<BcfTopic>,
     /// SA-047 engineering warnings (execute-but-warn).
     warnings: Vec<sanad_core::warnings::EngineeringWarning>,
 }
@@ -1172,6 +1211,15 @@ struct Response {
     /// SA-097 Saudi SBC 1101 residential stair reports (sbc1101_report only).
     #[serde(skip_serializing_if = "Option::is_none")]
     sbc1101: Option<Vec<Sbc1101StairReport>>,
+    /// SA-108 BCF .bcfzip (base64), export_bcf only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bcf_base64: Option<String>,
+    /// SA-108 IDS XML text, export_ids only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ids: Option<String>,
+    /// SA-108 IDS validation report, validate_ids only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ids_report: Option<IdsReport>,
     can_undo: bool,
     can_redo: bool,
 }
@@ -1222,6 +1270,9 @@ pub struct SessionCore {
     last_adk: Option<Vec<AdkStairReport>>,
     last_aisc: Option<Vec<AiscSteelReport>>,
     last_sbc1101: Option<Vec<Sbc1101StairReport>>,
+    last_bcf_base64: Option<String>,
+    last_ids: Option<String>,
+    last_ids_report: Option<IdsReport>,
     /// SA-096: fingerprint of the last sevc_json actually sent.
     last_sevc_sent: std::cell::RefCell<Option<String>>,
     /// SA-102: last full state JSON sent to this client + its
@@ -1265,6 +1316,9 @@ impl SessionCore {
             last_adk: None,
             last_aisc: None,
             last_sbc1101: None,
+            last_bcf_base64: None,
+            last_ids: None,
+            last_ids_report: None,
             last_sevc_sent: std::cell::RefCell::new(None),
             last_sent_state: std::cell::RefCell::new(None),
             response_wants_delta: std::cell::Cell::new(false),
@@ -1637,6 +1691,89 @@ impl SessionCore {
                     Err(message) => self.respond("invalid", Some(message)),
                 }
             }
+            // SA-108 BCF export (read-only) / import (one Command
+            // Bus batch) and IDS export/validate (read-only).
+            "export_bcf" => {
+                if !self.history.project().is_initialized() {
+                    self.respond(
+                        "invalid",
+                        Some("project.not_initialized: create a project before exporting BCF".into()),
+                    )
+                } else {
+                    self.last_bcf_base64 = Some(encode_base64(&sanad_core::interop::export_bcf(
+                        self.history.project(),
+                    )));
+                    let r = self.respond("ok", None);
+                    self.last_bcf_base64 = None;
+                    r
+                }
+            }
+            "import_bcf" => {
+                let Some(encoded) = request.content_base64.clone() else {
+                    return self.respond(
+                        "malformed",
+                        Some("import_bcf requires content_base64".into()),
+                    );
+                };
+                let Some(bytes) = decode_base64(&encoded) else {
+                    return self.respond(
+                        "malformed",
+                        Some("import_bcf content_base64 is not valid base64".into()),
+                    );
+                };
+                match sanad_core::interop::import_bcf(&bytes) {
+                    Ok(topics) => {
+                        let before = self.history.project().clone();
+                        let command = Command::ImportBcfTopics { topics };
+                        match self.history.execute(&command) {
+                            ValidationResult::Ok => {
+                                if *self.history.project() != before {
+                                    self.revision += 1;
+                                    self.pending.push(command);
+                                }
+                                self.respond("ok", None)
+                            }
+                            ValidationResult::Invalid(message) => {
+                                self.respond("invalid", Some(message))
+                            }
+                        }
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                }
+            }
+            "export_ids" => {
+                if !self.history.project().is_initialized() {
+                    self.respond(
+                        "invalid",
+                        Some("project.not_initialized: create a project before exporting IDS".into()),
+                    )
+                } else {
+                    self.last_ids = Some(sanad_core::interop::export_ids(
+                        self.history.project(),
+                    ));
+                    let r = self.respond("ok", None);
+                    self.last_ids = None;
+                    r
+                }
+            }
+            "validate_ids" => match &request.ids_xml {
+                Some(xml) => match sanad_core::interop::validate_ids(
+                    self.history.project(),
+                    xml,
+                ) {
+                    Ok(report) => {
+                        self.last_ids_report = Some(report);
+                        let r = self.respond("ok", None);
+                        self.last_ids_report = None;
+                        r
+                    }
+                    Err(message) => self.respond("invalid", Some(message)),
+                },
+                None => self.respond(
+                    "malformed",
+                    Some("validate_ids requires ids_xml".into()),
+                ),
+            },
             op if op.starts_with("sevc_") => self.handle_sevc(op, &request),
             other => self.respond("malformed", Some(format!("unknown op: {other}"))),
         }
@@ -1925,6 +2062,9 @@ impl SessionCore {
             adk: self.last_adk.clone(),
             aisc: self.last_aisc.clone(),
             sbc1101: self.last_sbc1101.clone(),
+            bcf_base64: self.last_bcf_base64.clone(),
+            ids: self.last_ids.clone(),
+            ids_report: self.last_ids_report.clone(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
         };
@@ -1951,6 +2091,7 @@ fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde
         ("dimensions", "id"),
         ("room_tags", "id"),
         ("constraints", "id"),
+        ("bcf_topics", "id"),
         ("wall_footprints", "element_id"),
         ("rooms", "element_id"),
         ("stairs", "element_id"),
@@ -2035,6 +2176,12 @@ fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde
             json!({ "replace": next.get("mep").cloned().unwrap_or(Value::Null) }),
         );
     }
+    if base.get("openings") != next.get("openings") {
+        delta.insert(
+            "openings".into(),
+            json!({ "replace": next.get("openings").cloned().unwrap_or(Value::Null) }),
+        );
+    }
     // SA-106: structure report replaces wholesale; the static steel
     // catalog rides the first full state (client preserves it), so
     // it is excluded from the comparison and the payload.
@@ -2053,6 +2200,12 @@ fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde
                 json!({ "replace": next_structure }),
             );
         }
+    }
+    if base.get("site") != next.get("site") {
+        delta.insert(
+            "site".into(),
+            json!({ "replace": next.get("site").cloned().unwrap_or(Value::Null) }),
+        );
     }
     if base.get("warnings") != next.get("warnings") {
         delta.insert(
@@ -2082,6 +2235,7 @@ fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
                 name: e.name().to_string(),
                 kind: e.kind().clone(),
                 parameters: e.parameters().clone(),
+                ifc_global_id: sanad_core::interop::element_global_id(e),
             })
             .collect(),
         levels: project.levels().to_vec(),
@@ -2122,6 +2276,7 @@ fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
         },
         disciplines: project.disciplines_computed(),
         mep: project.mep_report(),
+        openings: project.openings_report(),
         structure: {
             let mut report = project.structure_report();
             if !catalogs {
@@ -2129,6 +2284,8 @@ fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
             }
             report
         },
+        site: project.site_report(),
+        bcf_topics: project.bcf_topics().to_vec(),
         warnings: project.engineering_warnings(),
         room_tags: project.room_tags().to_vec(),
         constraints: project.constraints().to_vec(),

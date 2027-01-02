@@ -509,46 +509,40 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                     } => (*host_wall, offset_along_wall.value()),
                     _ => continue,
                 };
-                // SA-079: custom openings report bbox + sill + shape
-                // tag + exact shape area; doors/windows are rectangles.
-                let (width, height, sill, shape_tag, area) = match element.kind() {
-                    ElementKind::WallOpening {
-                        sill_height, shape, ..
-                    } => (
-                        shape.width_m(),
-                        shape.height_m(),
-                        sill_height.value(),
-                        shape.tag(),
-                        shape.area_m2(),
-                    ),
-                    _ => match element
-                        .kind()
-                        .type_id()
-                        .and_then(|id| project.type_by_id(id))
-                        .map(|t| &t.kind)
-                    {
-                        Some(TypeKind::Door { width, height, .. }) => (
-                            width.value(),
-                            height.value(),
-                            0.0,
-                            "rectangle",
-                            width.value() * height.value(),
-                        ),
-                        Some(TypeKind::Window {
-                            width,
-                            height,
-                            sill_height,
-                            ..
-                        }) => (
-                            width.value(),
-                            height.value(),
+                // SA-107: doors/windows report family (+ qamariya
+                // shape), exact outline area, glass area and frame
+                // length from the core openings report; custom
+                // openings keep bbox + shape tag + exact area.
+                let computed = crate::openings::opening_computed(project, element.id());
+                let (width, height, sill, shape_tag, area, glass, frame) =
+                    match element.kind() {
+                        ElementKind::WallOpening {
+                            sill_height, shape, ..
+                        } => (
+                            shape.width_m(),
+                            shape.height_m(),
                             sill_height.value(),
-                            "rectangle",
-                            width.value() * height.value(),
+                            shape.tag().to_string(),
+                            shape.area_m2(),
+                            0.0,
+                            0.0,
                         ),
-                        _ => (0.0, 0.0, 0.0, "rectangle", 0.0),
-                    },
-                };
+                        _ => match &computed {
+                            Some(c) => (
+                                c.width_m,
+                                c.height_m,
+                                c.sill_m,
+                                match c.qamariya_shape {
+                                    Some(shape) => format!("{}:{}", c.family, shape),
+                                    None => c.family.to_string(),
+                                },
+                                c.area_m2,
+                                c.glass_area_m2,
+                                c.frame_length_m,
+                            ),
+                            None => (0.0, 0.0, 0.0, "rectangle".into(), 0.0, 0.0, 0.0),
+                        },
+                    };
                 rows.push(vec![
                     element.name().to_string(),
                     element.kind().tag().to_string(),
@@ -561,8 +555,10 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                         .map(|h| h.name().to_string())
                         .unwrap_or_else(|| "—".into()),
                     fmt(offset),
-                    shape_tag.to_string(),
+                    shape_tag,
                     fmt(area),
+                    fmt(glass),
+                    fmt(frame),
                 ]);
             }
             Ok(table(
@@ -580,8 +576,10 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                     "Sill (m)",
                     "Host Wall",
                     "Offset (m)",
-                    "Shape",
+                    "Family / Shape",
                     "Area (m²)",
+                    "Glass (m²)",
+                    "Frame (m)",
                 ],
                 rows,
             ))
