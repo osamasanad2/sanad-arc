@@ -40,6 +40,9 @@ pub struct ImportedElement {
     pub kind: ElementKind,
     #[serde(default)]
     pub parameters: Parameters,
+    /// SA-108 preserved foreign IFC GlobalId (identity round-trip).
+    #[serde(default)]
+    pub ifc_global_id: Option<String>,
 }
 
 /// Something in the source file that was not mapped into the model.
@@ -83,6 +86,10 @@ pub struct ImportPlan {
     #[serde(default)]
     pub steel_connections: Vec<SteelConnection>,
     pub report: ImportReport,
+    /// SA-108 terrain/site restored from IFC (IfcSite + SanadSite
+    /// pset + terrain face set); applied with the batch.
+    #[serde(default)]
+    pub site: Option<crate::site::Site>,
 }
 
 /// Caller options. `unit_scale` multiplies source coordinates before
@@ -265,6 +272,7 @@ pub(crate) struct PlanBuilder {
     pub steel_members: Vec<SteelMember>,
     pub steel_connections: Vec<SteelConnection>,
     pub report: ImportReport,
+    pub site: Option<crate::site::Site>,
     level_id: LevelId,
     default_level_id: LevelId,
 }
@@ -297,6 +305,7 @@ impl PlanBuilder {
             steel_members: Vec::new(),
             steel_connections: Vec::new(),
             report: ImportReport::default(),
+            site: None,
             level_id,
             default_level_id: level_id,
         }
@@ -456,6 +465,7 @@ impl PlanBuilder {
                 faces,
             },
             parameters: source_params(format, &self.source_name, extra_params),
+            ifc_global_id: None,
         });
     }
 
@@ -469,6 +479,7 @@ impl PlanBuilder {
             steel_members: self.steel_members,
             steel_connections: self.steel_connections,
             report: self.report,
+            site: self.site,
         }
     }
 }
@@ -884,6 +895,7 @@ fn parse_dxf(
                 end: pt(b[0], b[1]),
             },
             parameters: source_params("dxf", source_name, &[("layer", &layer)]),
+            ifc_global_id: None,
         });
     }
     if added == 0 {
@@ -1436,4 +1448,32 @@ pub fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
 #[allow(dead_code)]
 fn _room_boundary_default() -> BoundaryLocation {
     BoundaryLocation::FinishFace
+}
+
+/// Minimal base64 encoder (WASM transport for binary exports such
+/// as BCF .bcfzip, SA-108).
+pub fn encode_base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        out.push(ALPHABET[(b[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((b[0] & 0x3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(((b[1] & 0xf) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

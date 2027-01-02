@@ -456,6 +456,17 @@ pub fn parse_ifc(
         importer.builder.levels.clear();
     }
     importer.run(options);
+    // SA-108 identity: preserve each element's source GlobalId as
+    // its stable IFC identity (re-export / BCF keep referencing it).
+    for element in &mut importer.builder.elements {
+        if let Some(ParameterValue::Text(gid)) =
+            element.parameters.get("source_global_id").cloned()
+        {
+            if crate::interop::is_valid_global_id(&gid) {
+                element.ifc_global_id = Some(gid);
+            }
+        }
+    }
     if importer.builder.elements.is_empty() && importer.builder.levels.is_empty() {
         // Keep the seeded level out; parse_import reports no_geometry
         // with the first unmapped reason.
@@ -526,6 +537,7 @@ impl IfcImporter {
         self.collect_relationships();
         self.collect_quantities();
         self.collect_property_sets();
+        self.collect_site();
 
         // Walls first (openings host on them), then the rest, then
         // doors/windows.
@@ -582,6 +594,15 @@ impl IfcImporter {
                 "IFCCOLUMN" => self.import_column(*id),
                 "IFCBEAM" => self.import_beam(*id),
                 "IFCSPACE" => self.import_space(*id),
+                // SA-108: terrain restored into the site model is not
+                // also imported as a duplicate mesh.
+                "IFCGEOGRAPHICELEMENT"
+                    if self
+                        .builder
+                        .site
+                        .as_ref()
+                        .map(|site| site.terrain.is_some())
+                        .unwrap_or(false) => {}
                 _ if is_product(&kind) => self.import_as_mesh(*id),
                 _ => {}
             }
@@ -604,6 +625,176 @@ impl IfcImporter {
             "IFC import: walls (incl. curtain walls)/slabs/roofs/ceilings/columns/beams/doors/windows/openings/spaces are editable BIM, with compound material layer sets preserved as assembly layers; other geometry-bearing products are editable Mesh; Sanad rebar sets/steel members/descriptive connections are recovered from their property sets. Check the unmapped list for anything not carried over."
                 .into(),
         );
+    }
+
+
+    /// SA-108: restore terrain/site basics from IfcSite +
+    /// `SanadSite` property set (exact grid) and, failing that,
+    /// reconstruct a regular height grid from an
+    /// IfcGeographicElement triangulated face set when its points
+    /// form one. Foreign terrain that is not a regular grid stays
+    /// an editable Mesh via the normal product path (honest limit).
+    fn collect_site(&mut self) {
+        use crate::site::{Site, SiteInfo, Terrain};
+        let site_entity = self
+            .entities
+            .iter()
+            .find(|(_, e)| e.kind == "IFCSITE")
+            .map(|(id, e)| (*id, e.clone()));
+        let mut info = SiteInfo::default();
+        let mut terrain: Option<Terrain> = None;
+        let mut found = false;
+        if let Some((site_id, entity)) = &site_entity {
+            // IfcSite RefLatitude/RefLongitude (compound angle) and
+            // RefElevation at args 9/10/11.
+            let compound = |value: Option<&Value>| -> Option<f64> {
+                let parts = value?.as_list()?;
+                let nums: Vec<f64> = parts.iter().filter_map(|v| v.as_num()).collect();
+                if nums.is_empty() {
+                    return None;
+                }
+                let sign = if nums[0] < 0.0 { -1.0 } else { 1.0 };
+                let deg = nums[0].abs()
+                    + nums.get(1).copied().unwrap_or(0.0).abs() / 60.0
+                    + nums.get(2).copied().unwrap_or(0.0).abs() / 3600.0
+                    + nums.get(3).copied().unwrap_or(0.0).abs() / 3_600_000_000.0;
+                Some(sign * deg)
+            };
+            info.latitude_deg = compound(entity.args.get(9));
+            info.longitude_deg = compound(entity.args.get(10));
+            if let Some(elevation) = entity.args.get(11).and_then(|v| v.as_num()) {
+                info.elevation_offset_m = elevation * self.scale;
+                found = true;
+            }
+            if info.latitude_deg.is_some() || info.longitude_deg.is_some() {
+                found = true;
+            }
+            // SanadSite pset: exact site datum + terrain grid.
+            let props: Vec<(String, ParameterValue)> = self
+                .property_sets
+                .get(site_id)
+                .map(|sets| {
+                    sets.iter()
+                        .filter(|(pset, _, _)| pset == "SanadSite")
+                        .map(|(_, name, value)| (name.clone(), value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let num = |key: &str| -> Option<f64> {
+                props.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+                    ParameterValue::Number(n) => Some(*n),
+                    ParameterValue::Length(q) => Some(q.value()),
+                    ParameterValue::Text(t) => t.parse().ok(),
+                    ParameterValue::Bool(_) => None,
+                })
+            };
+            let text = |key: &str| -> Option<String> {
+                props.iter().find(|(k, _)| k == key).and_then(|(_, v)| match v {
+                    ParameterValue::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+            };
+            if !props.is_empty() {
+                found = true;
+                if let Some(v) = num("north_angle_deg") {
+                    info.north_angle_deg = v;
+                }
+                if let Some(v) = num("datum_elevation_m") {
+                    info.datum_elevation_m = v;
+                }
+                if let Some(v) = num("elevation_offset_m") {
+                    info.elevation_offset_m = v;
+                }
+                if let Some(v) = num("latitude_deg") {
+                    info.latitude_deg = Some(v);
+                }
+                if let Some(v) = num("longitude_deg") {
+                    info.longitude_deg = Some(v);
+                }
+                let parse_point = |raw: Option<String>| -> Option<[f64; 3]> {
+                    let raw = raw?;
+                    let parts: Vec<f64> = raw
+                        .split(',')
+                        .filter_map(|p| p.trim().parse().ok())
+                        .collect();
+                    (parts.len() == 3).then(|| [parts[0], parts[1], parts[2]])
+                };
+                if let Some(point) = parse_point(text("base_point")) {
+                    info.base_point = point;
+                }
+                if let Some(point) = parse_point(text("survey_point")) {
+                    info.survey_point = point;
+                }
+                if let Some(raw) = text("boundary") {
+                    let boundary: Vec<crate::bim::Point2> = raw
+                        .split(';')
+                        .filter_map(|pair| {
+                            let mut it = pair.split(',');
+                            let x: f64 = it.next()?.trim().parse().ok()?;
+                            let y: f64 = it.next()?.trim().parse().ok()?;
+                            Some(pt(x, y))
+                        })
+                        .collect();
+                    if boundary.len() >= 3 {
+                        info.boundary = boundary;
+                    }
+                }
+                if let (Some(rows), Some(cols), Some(sx), Some(sy), Some(heights_raw)) = (
+                    num("terrain_rows"),
+                    num("terrain_cols"),
+                    num("terrain_spacing_x"),
+                    num("terrain_spacing_y"),
+                    text("terrain_heights"),
+                ) {
+                    let heights: Vec<f64> = heights_raw
+                        .split(',')
+                        .filter_map(|h| h.trim().parse().ok())
+                        .collect();
+                    let candidate = Terrain {
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        spacing_x: sx,
+                        spacing_y: sy,
+                        origin: pt(
+                            num("terrain_origin_x").unwrap_or(0.0),
+                            num("terrain_origin_y").unwrap_or(0.0),
+                        ),
+                        heights,
+                    };
+                    if candidate.validate().is_ok() {
+                        terrain = Some(candidate);
+                    }
+                }
+            }
+        }
+        if terrain.is_none() {
+            // Foreign triangulated terrain: reconstruct when the
+            // geographic element's points form a regular grid.
+            let geographic: Vec<(usize, Entity)> = self
+                .entities
+                .iter()
+                .filter(|(_, e)| e.kind == "IFCGEOGRAPHICELEMENT")
+                .map(|(id, e)| (*id, e.clone()))
+                .collect();
+            for (_, entity) in geographic {
+                let solids = self.geometry(&entity);
+                let Some(solid) = solids.first() else { continue };
+                if let Some(grid) = grid_from_points(&solid.vertices) {
+                    terrain = Some(grid);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if found || terrain.is_some() {
+            let site = Site { terrain, info };
+            if site.validate().is_ok() {
+                self.builder.site = Some(site);
+                self.builder.report.guidance.push(
+                    "IFC site/terrain restored into the site model (boundary, north, base/survey points, datum, terrain grid).".into(),
+                );
+            }
+        }
     }
 
     fn collect_storeys(&mut self, options: &ImportOptions) {
@@ -2361,6 +2552,7 @@ impl IfcImporter {
                 },
             },
             parameters,
+            ifc_global_id: None,
         });
         Some(WallGeom {
             element_id,
@@ -2543,6 +2735,7 @@ impl IfcImporter {
             name,
             kind: element_kind,
             parameters,
+            ifc_global_id: None,
         });
     }
 
@@ -2606,6 +2799,7 @@ impl IfcImporter {
                 rotation: ang(rotation),
             },
             parameters: self.params(id, &entity),
+            ifc_global_id: None,
         });
     }
 
@@ -2680,6 +2874,7 @@ impl IfcImporter {
                 elevation_offset: len(elevation_offset),
             },
             parameters: self.params(id, &entity),
+            ifc_global_id: None,
         });
     }
 
@@ -2747,7 +2942,120 @@ impl IfcImporter {
                 boundary_location: BoundaryLocation::FinishFace,
             },
             parameters,
+            ifc_global_id: None,
         });
+    }
+
+    /// SA-107 family spec from SanadDoorFamily/SanadWindowFamily
+    /// psets (instance wins over type), else from the IFC operation /
+    /// partitioning enums. Defaults stay honest single/casement.
+    fn door_spec_for(&self, id: usize, entity: &Entity) -> crate::openings::DoorSpec {
+        use crate::openings::{DoorFamily, DoorSpec, OpeningDirection};
+        // Instance pset first: first match wins in *_spec_from_pset,
+        // so an instance override beats the type pset.
+        let mut props: Vec<(String, String, ParameterValue)> = Vec::new();
+        if let Some(found) = self.property_sets.get(&id) {
+            props.extend(found.iter().filter(|(pset, _, _)| pset == "SanadDoorFamily").cloned());
+        }
+        if let Some(type_id) = self.type_of.get(&id) {
+            if let Some(found) = self.property_sets.get(type_id) {
+                props.extend(found.iter().filter(|(pset, _, _)| pset == "SanadDoorFamily").cloned());
+            }
+        }
+        if let Some(spec) = crate::openings::door_spec_from_pset(&props) {
+            return spec;
+        }
+        let operation = match entity.args.get(11) {
+            Some(Value::Enum(name)) => Some(name.clone()),
+            _ => self
+                .type_of
+                .get(&id)
+                .and_then(|t| self.entities.get(t))
+                .and_then(|e| match e.args.get(9) {
+                    Some(Value::Enum(name)) => Some(name.clone()),
+                    _ => None,
+                }),
+        };
+        let mut spec = DoorSpec::default();
+        match operation.as_deref() {
+            Some("DOUBLE_SWING_LEFT") => {
+                spec.family = DoorFamily::Double;
+                spec.panel_count = 2;
+            }
+            Some("DOUBLE_SWING_RIGHT") => {
+                spec.family = DoorFamily::Double;
+                spec.panel_count = 2;
+                spec.direction = OpeningDirection::RightIn;
+            }
+            Some("SINGLE_SLIDING") => {
+                spec.family = DoorFamily::Sliding;
+                spec.panel_count = 2;
+                spec.direction = OpeningDirection::SlideLeft;
+            }
+            Some("DOUBLE_SLIDING") => {
+                spec.family = DoorFamily::Sliding;
+                spec.panel_count = 4;
+                spec.direction = OpeningDirection::SlideLeft;
+            }
+            Some("FOLDING_TO_LEFT") => {
+                spec.family = DoorFamily::Folding;
+                spec.panel_count = 4;
+                spec.direction = OpeningDirection::SlideLeft;
+            }
+            Some("FOLDING_TO_RIGHT") => {
+                spec.family = DoorFamily::Folding;
+                spec.panel_count = 4;
+                spec.direction = OpeningDirection::SlideRight;
+            }
+            Some("SINGLE_SWING_RIGHT") => spec.direction = OpeningDirection::RightIn,
+            _ => {}
+        }
+        spec
+    }
+
+    fn window_spec_for(&self, id: usize, entity: &Entity) -> crate::openings::WindowSpec {
+        use crate::openings::{OpeningDirection, WindowFamily, WindowSpec};
+        // Instance pset first: first match wins in *_spec_from_pset,
+        // so an instance override beats the type pset.
+        let mut props: Vec<(String, String, ParameterValue)> = Vec::new();
+        if let Some(found) = self.property_sets.get(&id) {
+            props.extend(found.iter().filter(|(pset, _, _)| pset == "SanadWindowFamily").cloned());
+        }
+        if let Some(type_id) = self.type_of.get(&id) {
+            if let Some(found) = self.property_sets.get(type_id) {
+                props.extend(found.iter().filter(|(pset, _, _)| pset == "SanadWindowFamily").cloned());
+            }
+        }
+        if let Some(spec) = crate::openings::window_spec_from_pset(&props) {
+            return spec;
+        }
+        let partitioning = match entity.args.get(11) {
+            Some(Value::Enum(name)) => Some(name.clone()),
+            _ => self
+                .type_of
+                .get(&id)
+                .and_then(|t| self.entities.get(t))
+                .and_then(|e| match e.args.get(9) {
+                    Some(Value::Enum(name)) => Some(name.clone()),
+                    _ => None,
+                }),
+        };
+        let mut spec = WindowSpec::default();
+        match partitioning.as_deref() {
+            Some("DOUBLE_PANEL_HORIZONTAL") | Some("DOUBLE_PANEL_VERTICAL") => {
+                spec.panel_count = 2;
+            }
+            Some("TRIPLE_PANEL_HORIZONTAL") | Some("TRIPLE_PANEL_VERTICAL")
+            | Some("TRIPLE_PANEL_BOTTOM") | Some("TRIPLE_PANEL_TOP")
+            | Some("TRIPLE_PANEL_LEFT") | Some("TRIPLE_PANEL_RIGHT") => {
+                spec.panel_count = 3;
+            }
+            _ => {}
+        }
+        // Sliding/awning/hopper have no partitioning enum; a foreign
+        // USERDEFINED window stays casement honestly (no guessing).
+        let _ = (WindowFamily::Casement, OpeningDirection::LeftIn);
+        spec
     }
 
     fn import_opening(&mut self, id: usize, walls: &BTreeMap<usize, WallGeom>) {
@@ -2839,24 +3147,37 @@ impl IfcImporter {
             ),
         );
         let type_id = if is_door {
+            let spec = self.door_spec_for(id, &entity);
             self.cached_type(
-                format!("door:{type_name}:{width:.4}:{height:.4}"),
+                format!(
+                    "door:{type_name}:{width:.4}:{height:.4}:{}:{}",
+                    spec.family.tag(),
+                    spec.panel_count
+                ),
                 type_name,
                 TypeKind::Door {
                     width: len(width.max(0.01)),
                     height: len(height.max(0.01)),
                     material_id: material,
+                    spec,
                 },
             )
         } else {
+            let spec = self.window_spec_for(id, &entity);
             self.cached_type(
-                format!("window:{type_name}:{width:.4}:{height:.4}:{sill:.4}"),
+                format!(
+                    "window:{type_name}:{width:.4}:{height:.4}:{sill:.4}:{}:{}:{}",
+                    spec.family.tag(),
+                    spec.qamariya_shape.map(|s| s.tag()).unwrap_or("-"),
+                    spec.panel_count
+                ),
                 type_name,
                 TypeKind::Window {
                     width: len(width.max(0.01)),
                     height: len(height.max(0.01)),
                     sill_height: len(sill),
                     material_id: material,
+                    spec,
                 },
             )
         };
@@ -2878,6 +3199,7 @@ impl IfcImporter {
             name,
             kind,
             parameters: self.params(id, &entity),
+            ifc_global_id: None,
         });
     }
 
@@ -2988,6 +3310,7 @@ impl IfcImporter {
                 shape: OpeningShape::Polygon { points },
             },
             parameters: self.params(id, &entity),
+            ifc_global_id: None,
         });
     }
 
@@ -3279,6 +3602,57 @@ fn title_case(kind: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
+}
+
+
+/// SA-108: reconstruct a regular height grid from triangulated
+/// terrain points; `None` when the points are not a full regular
+/// grid (the caller then keeps the editable-Mesh import).
+fn grid_from_points(points: &[[f64; 3]]) -> Option<crate::site::Terrain> {
+    if points.len() < 4 {
+        return None;
+    }
+    let axis = |index: usize| -> Vec<f64> {
+        let mut values: Vec<f64> = points.iter().map(|p| p[index]).collect();
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        values.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        values
+    };
+    let xs = axis(0);
+    let ys = axis(1);
+    if xs.len() < 2 || ys.len() < 2 || xs.len() * ys.len() != points.len() {
+        return None;
+    }
+    let spacing = |values: &[f64]| -> Option<f64> {
+        let step = values[1] - values[0];
+        if step <= 0.0 {
+            return None;
+        }
+        values
+            .windows(2)
+            .all(|w| ((w[1] - w[0]) - step).abs() < 1e-6)
+            .then_some(step)
+    };
+    let spacing_x = spacing(&xs)?;
+    let spacing_y = spacing(&ys)?;
+    let mut heights = vec![f64::NAN; xs.len() * ys.len()];
+    for point in points {
+        let col = xs.iter().position(|x| (x - point[0]).abs() < 1e-9)?;
+        let row = ys.iter().position(|y| (y - point[1]).abs() < 1e-9)?;
+        heights[row * xs.len() + col] = point[2];
+    }
+    if heights.iter().any(|h| !h.is_finite()) {
+        return None;
+    }
+    let terrain = crate::site::Terrain {
+        rows: ys.len() as u32,
+        cols: xs.len() as u32,
+        spacing_x,
+        spacing_y,
+        origin: pt(xs[0], ys[0]),
+        heights,
+    };
+    terrain.validate().ok().map(|()| terrain)
 }
 
 fn is_product(kind: &str) -> bool {

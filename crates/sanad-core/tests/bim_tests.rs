@@ -130,6 +130,7 @@ fn setup() -> CommandHistory {
                 width: q(1.0),
                 height: q(2.1),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
         (
@@ -140,6 +141,7 @@ fn setup() -> CommandHistory {
                 height: q(1.2),
                 sill_height: q(0.9),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
     ];
@@ -759,7 +761,10 @@ fn quantities_wall_with_door_known_answer() {
     assert!((get(Measure::Volume) - 2.58).abs() < 1e-9);
     let door_lines = element_quantities(h.project(), ElementId::new(uuid(101)));
     assert!((door_lines[0].value - 2.1).abs() < 1e-9);
-    assert_eq!(door_lines[1].measure, Measure::Count);
+    // SA-107: frame length line (perimeter 2*(1.0+2.1)) before count.
+    assert_eq!(door_lines[1].measure, Measure::Length);
+    assert!((door_lines[1].value - 6.2).abs() < 1e-9);
+    assert_eq!(door_lines[2].measure, Measure::Count);
 }
 
 #[test]

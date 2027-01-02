@@ -3,8 +3,12 @@ import * as THREE from 'three';
 import type { SkyPalette } from './themes';
 import type { RenderSettings } from './render';
 import type {
-  AnalysisOverlay, AssemblyLayer, CurtainGrid, LayerFunction, OpeningShape,
+  AnalysisOverlay, AssemblyLayer, CurtainGrid, DoorSpec, LayerFunction,
+  OpeningShape, SiteReportState, WindowSpec,
 } from './model';
+import {
+  familyOutlinePoints, frameColor, glassColor, leafColor, specShapeTag,
+} from './shell/openingFamilies';
 import { openingHeight, openingOutline, openingWidth } from './opening';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { uLen } from './units';
@@ -79,8 +83,10 @@ type TypeKind =
   | { family: 'floor'; thickness: number; material_id: string | null;
       layers?: AssemblyLayer[] }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
-  | { family: 'door'; width: number; height: number; material_id: string | null }
-  | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
+  | { family: 'door'; width: number; height: number; material_id: string | null;
+      spec?: DoorSpec }
+  | { family: 'window'; width: number; height: number; sill_height: number;
+      material_id: string | null; spec?: WindowSpec }
   | { family: 'stair'; width: number; material_id: string | null }
   | { family: 'roof' | 'ceiling'; thickness: number; material_id: string | null;
       layers?: AssemblyLayer[] }
@@ -137,6 +143,8 @@ export type View3DState = {
       plate_thickness_mm: number; plate_width_mm: number;
       plate_length_mm: number }[];
   };
+  /** SA-108 terrain/site report (terrain mesh + boundary in 3D). */
+  site?: SiteReportState;
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -2428,6 +2436,71 @@ function buildModel(
     }
   };
 
+  // SA-108 terrain: triangulated height-field mesh with height
+  // vertex colours (low green -> high tan), boundary line loop and a
+  // north arrow. World mapping (x, z, -y) like every other element.
+  const siteTerrain = state.site?.terrain ?? null;
+  if (siteTerrain) {
+    const t = siteTerrain;
+    const positions: number[] = [];
+    const colors: number[] = [];
+    const minH = state.site?.min_height_m ?? Math.min(...t.heights);
+    const maxH = state.site?.max_height_m ?? Math.max(...t.heights);
+    const span = Math.max(1e-9, maxH - minH);
+    const low = new THREE.Color(0x4d7c0f);
+    const high = new THREE.Color(0xd6c48a);
+    const vertex = (row: number, col: number) => {
+      const h = t.heights[row * t.cols + col];
+      positions.push(
+        t.origin.x + col * t.spacing_x, h,
+        -(t.origin.y + row * t.spacing_y));
+      const c = low.clone().lerp(high, (h - minH) / span);
+      colors.push(c.r, c.g, c.b);
+    };
+    for (let row = 0; row + 1 < t.rows; row++) {
+      for (let col = 0; col + 1 < t.cols; col++) {
+        // Same fixed diagonal as the core triangulation.
+        vertex(row, col); vertex(row, col + 1); vertex(row + 1, col + 1);
+        vertex(row, col); vertex(row + 1, col + 1); vertex(row + 1, col);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position',
+      new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('color',
+      new THREE.Float32BufferAttribute(colors, 3));
+    geometry.computeVertexNormals();
+    const terrainMesh = new THREE.Mesh(geometry,
+      new THREE.MeshStandardMaterial({
+        vertexColors: true, roughness: 0.95, metalness: 0,
+        side: THREE.DoubleSide, flatShading: true,
+      }));
+    terrainMesh.receiveShadow = true;
+    terrainMesh.name = 'sa-terrain';
+    model.add(terrainMesh);
+    const boundary = state.site?.info.boundary ?? [];
+    if (boundary.length >= 3) {
+      const pts = [...boundary, boundary[0]].map((pt) =>
+        new THREE.Vector3(pt.x, (state.site?.info.datum_elevation_m ?? 0) + 0.05, -pt.y));
+      const line = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(pts),
+        new THREE.LineBasicMaterial({ color: 0xdc2626 }));
+      line.name = 'sa-site-boundary';
+      model.add(line);
+    }
+    const northRad = (state.site?.info.north_angle_deg ?? 0) * Math.PI / 180;
+    const arrowBase = new THREE.Vector3(
+      t.origin.x + (t.cols - 1) * t.spacing_x + 1.5,
+      maxH + 0.1,
+      -(t.origin.y + (t.rows - 1) * t.spacing_y - 1.5));
+    const arrowDir = new THREE.Vector3(
+      Math.sin(northRad), 0, -Math.cos(northRad));
+    const arrow = new THREE.ArrowHelper(
+      arrowDir, arrowBase, 2.4, 0x0f766e, 0.7, 0.4);
+    arrow.name = 'sa-north-arrow';
+    model.add(arrow);
+  }
+
   for (const el of state.elements) {
     const k = el.kind;
     const selected = selectedSet.has(el.id);
@@ -2511,21 +2584,27 @@ function buildModel(
             return { id: o.id, kind: o.kind.kind, offset: o.kind.offset_along_wall,
               width: openingWidth(o.kind.shape),
               oHeight: openingHeight(o.kind.shape),
-              sill: o.kind.sill_height, shape: o.kind.shape as OpeningShape | undefined };
+              sill: o.kind.sill_height, shape: o.kind.shape as OpeningShape | undefined,
+              spec: undefined as DoorSpec | WindowSpec | undefined };
           }
           const ok = o.kind as Extract<ElementKind, { kind: 'door' | 'window' }>;
           const ot = typeById(ok.type_id);
           const width = ot && 'width' in ot.kind ? ot.kind.width : 0;
           const oHeight = ot && 'height' in ot.kind ? ot.kind.height : 0;
           const sill = ot?.kind.family === 'window' ? ot.kind.sill_height : 0;
+          const spec = ot && (ot.kind.family === 'door' || ot.kind.family === 'window')
+            ? ot.kind.spec : undefined;
           return { id: o.id, kind: ok.kind, offset: ok.offset_along_wall, width, oHeight, sill,
-            shape: undefined as OpeningShape | undefined };
+            shape: undefined as OpeningShape | undefined, spec };
         })
         .sort((a, b) => a.offset - b.offset);
       // SA-079: a wall with custom openings is one extruded solid with
       // real holes cut through its thickness (shape outlines as holes;
       // arch/circle faceted), not a decal on a solid box.
-      const hasCustom = openings.some((o) => o.kind === 'wall_opening');
+      // SA-107: arch/qamariya door/window outlines also cut the real
+      // shape through the wall (extruded solid with holes).
+      const hasCustom = openings.some((o) => o.kind === 'wall_opening'
+        || specShapeTag(o.spec) !== 'rectangle');
       // SA-103: compound/curtain walls use the piece decomposition
       // below (layer prisms / glazed panels), not the footprint solid.
       if (!openings.length && !layers.length && wallKind !== 'curtain'
@@ -2559,9 +2638,9 @@ function buildModel(
         wallShape.closePath();
         for (const o of openings) {
           const hole = new THREE.Path();
-          const outline = o.shape ? openingOutline(o.shape) : [
-            { u: 0, v: 0 }, { u: o.width, v: 0 },
-            { u: o.width, v: o.oHeight }, { u: 0, v: o.oHeight }];
+          const outline = o.shape ? openingOutline(o.shape)
+            : familyOutlinePoints(specShapeTag(o.spec), o.width, o.oHeight,
+                o.spec?.arch_radius ?? null);
           outline.forEach((pt, i) => {
             const x = o.offset + pt.u;
             const y = o.sill + pt.v;
@@ -2653,61 +2732,296 @@ function buildModel(
           cursor = opening.offset + opening.width;
           continue;
         }
-        // Leaf/glass inset, framed: aluminum frame + mullion for
-        // windows; wood leaf with raised panels + brass handles for
-        // doors. All detail parts carry the opening's elementId.
+        // SA-107 family filler: frames/leaves/panels/glass/handles
+        // per spec; arch + qamariya fill their real outline shape
+        // (gypsum tracery + coloured glass/alabaster for qamariya).
         const openingSelected = selectedSet.has(opening.id);
+        const spec = opening.spec;
+        const family = spec?.family
+          ?? (opening.kind === 'door' ? 'single' : 'casement');
+        const panels = Math.max(1, spec?.panel_count ?? 1);
+        const frameW = spec?.frame_width ?? 0.055;
         const leafDepth = Math.min(0.05, thickness);
         const frameDepth = Math.max(leafDepth, Math.min(thickness * 0.92, 0.14));
-        const frameW = 0.055;
         const cy = opening.sill + opening.oHeight / 2;
-        // SA-041: door leaf hangs on a hinge pivot so animation can
-        // swing it; windows stay fixed in the frame.
-        const leafParent = new THREE.Group();
-        if (opening.kind === 'door') {
-          leafParent.position.set(opening.offset, 0, 0);
-          leafParent.userData.doorPivot = true;
-          group.add(leafParent);
-          box(leafParent, opening.id, opening.kind, openingSelected,
-            opening.width, opening.oHeight, leafDepth, opening.width / 2, cy, 0);
-        } else {
-          box(group, opening.id, opening.kind, openingSelected,
-            opening.width, opening.oHeight, leafDepth, cx, cy, 0);
-        }
-        for (const sideSign of [-1, 1]) {
-          box(group, opening.id, 'frame', openingSelected,
-            frameW, opening.oHeight, frameDepth,
-            cx + sideSign * (opening.width / 2 - frameW / 2), cy, 0);
-        }
-        box(group, opening.id, 'frame', openingSelected,
-          opening.width, frameW, frameDepth,
-          cx, opening.sill + opening.oHeight - frameW / 2, 0);
-        if (opening.kind === 'window') {
-          box(group, opening.id, 'frame', openingSelected,
-            opening.width, frameW, frameDepth, cx, opening.sill + frameW / 2, 0);
-          if (opening.width > 0.7) {
-            box(group, opening.id, 'frame', openingSelected,
-              0.04, opening.oHeight - frameW * 2, frameDepth * 0.8, cx, cy, 0);
-          }
-        } else {
-          for (const panelY of [0.32, 0.72]) {
-            box(leafParent, opening.id, 'doorPanel', openingSelected,
-              opening.width * 0.6, opening.oHeight * 0.3, leafDepth + 0.018,
-              opening.width / 2, opening.sill + opening.oHeight * panelY, 0);
-          }
+        const stdMat = (color: string, opacity = 1, rough = 0.6, metal = 0.1) => {
+          const m = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(color), roughness: rough, metalness: metal,
+            transparent: opacity < 1, opacity,
+          });
+          if (opacity < 1) m.side = THREE.DoubleSide;
+          m.userData.saSelEmissiveIntensity = 0.42;
+          return m;
+        };
+        const frameMat = stdMat(frameColor(spec?.frame_material), 1, 0.45, 0.35);
+        const leafMat = stdMat(leafColor(spec?.leaf_material), 1, 0.62, 0.02);
+        const glassOpacity = spec?.glass === 'frosted' ? 0.78
+          : spec?.glass === 'tinted' ? 0.55
+          : spec?.glass === 'colored' ? 0.68
+          : spec?.glass === 'alabaster' ? 0.92 : 0.42;
+        const glassMat = stdMat(
+          glassColor(spec?.glass,
+            (spec as WindowSpec | undefined)?.glass_color ?? null),
+          glassOpacity, 0.08, 0.1);
+        const shapeTag = specShapeTag(spec);
+        const addBox = (
+          parent: THREE.Object3D, sx: number, sy: number, sz: number,
+          x: number, y: number, z: number, mat: THREE.MeshStandardMaterial,
+          rotY = 0, rotX = 0,
+        ) => {
+          if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
+          const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+          mesh.position.set(x, y, z);
+          mesh.rotation.y = rotY;
+          mesh.rotation.x = rotX;
+          mesh.castShadow = mat !== glassMat;
+          mesh.receiveShadow = true;
+          mesh.userData.elementId = opening.id;
+          mesh.userData.saOutline = true;
+          parent.add(mesh);
+        };
+        const addHandle = (parent: THREE.Object3D, x: number, y: number) => {
+          const style = spec?.handle ?? 'lever';
+          if (style === 'none') return;
           for (const sideSign of [-1, 1]) {
-            const handle = new THREE.Mesh(
-              new THREE.SphereGeometry(0.035, 16, 12),
-              material('handle', openingSelected),
-            );
-            handle.position.set(
-              opening.width - 0.13,
-              Math.min(1.02, opening.sill + opening.oHeight * 0.48),
-              sideSign * (leafDepth / 2 + 0.035),
-            );
-            handle.castShadow = true;
-            handle.userData.elementId = opening.id;
-            leafParent.add(handle);
+            const z = sideSign * (leafDepth / 2 + 0.035);
+            if (style === 'pull_bar') {
+              const bar = new THREE.Mesh(
+                new THREE.CylinderGeometry(0.014, 0.014, 0.55, 10),
+                material('handle', openingSelected));
+              bar.position.set(x, y, sideSign * (leafDepth / 2 + 0.05));
+              bar.userData.elementId = opening.id;
+              parent.add(bar);
+            } else if (style === 'knob') {
+              const knob = new THREE.Mesh(
+                new THREE.SphereGeometry(0.035, 16, 12),
+                material('handle', openingSelected));
+              knob.position.set(x, y, z);
+              knob.userData.elementId = opening.id;
+              parent.add(knob);
+            } else if (style === 'lever') {
+              addBox(parent, 0.13, 0.022, 0.022, x, y, z,
+                material('handle', openingSelected));
+            }
+          }
+        };
+        if (shapeTag !== 'rectangle') {
+          // Outline filler: glass/leaf shape + frame ring (inset hole)
+          // + qamariya gypsum tracery spokes/rings/medallion.
+          const pts = familyOutlinePoints(shapeTag, opening.width,
+            opening.oHeight, spec?.arch_radius ?? null);
+          const shape = new THREE.Shape();
+          pts.forEach((pt, i) => {
+            const x = opening.offset + pt.u;
+            const y = opening.sill + pt.v;
+            if (i === 0) shape.moveTo(x, y); else shape.lineTo(x, y);
+          });
+          shape.closePath();
+          const fillMat = family === 'qamariya' || spec?.glass !== 'none'
+            ? glassMat : leafMat;
+          const fill = new THREE.Mesh(
+            new THREE.ExtrudeGeometry(shape, {
+              depth: leafDepth, bevelEnabled: false,
+            }), fillMat);
+          fill.position.z = -leafDepth / 2;
+          fill.userData.elementId = opening.id;
+          fill.userData.saOutline = true;
+          group.add(fill);
+          // Frame ring: outline shape with inset hole (centroid inset).
+          const cxO = opening.offset + opening.width / 2;
+          const cyO = opening.sill + opening.oHeight / 2;
+          const ring = new THREE.Shape(shape.getPoints(4));
+          const hole = new THREE.Path();
+          pts.forEach((pt, i) => {
+            const x0 = opening.offset + pt.u;
+            const y0 = opening.sill + pt.v;
+            const dx = cxO - x0; const dy = cyO - y0;
+            const d = Math.hypot(dx, dy) || 1;
+            const x = x0 + (dx / d) * frameW;
+            const y = y0 + (dy / d) * frameW;
+            if (i === 0) hole.moveTo(x, y); else hole.lineTo(x, y);
+          });
+          hole.closePath();
+          ring.holes.push(hole);
+          const ringMesh = new THREE.Mesh(
+            new THREE.ExtrudeGeometry(ring, {
+              depth: frameDepth, bevelEnabled: false,
+            }), frameMat);
+          ringMesh.position.z = -frameDepth / 2;
+          ringMesh.castShadow = true;
+          ringMesh.userData.elementId = opening.id;
+          ringMesh.userData.saOutline = true;
+          group.add(ringMesh);
+          if (family === 'qamariya') {
+            // Gypsum tracery: radial spokes + concentric rings +
+            // medallion, both faces, over the coloured glass.
+            const gypsum = stdMat('#f8f3e6', 1, 0.85, 0);
+            const baseY = opening.sill + opening.oHeight * 0.08;
+            const R = Math.max(opening.width, opening.oHeight);
+            for (const zSign of [-1, 1]) {
+              const z = zSign * (leafDepth / 2 + 0.012);
+              for (const deg of [-70, -45, -22, 0, 22, 45, 70]) {
+                const a = ((deg) * Math.PI) / 180;
+                const len = R * 0.92;
+                const spoke = new THREE.Mesh(
+                  new THREE.CylinderGeometry(0.016, 0.016, len, 8), gypsum);
+                spoke.position.set(
+                  cxO + Math.sin(a) * len / 2,
+                  baseY + Math.cos(a) * len / 2, z);
+                spoke.rotation.z = -a;
+                spoke.userData.elementId = opening.id;
+                group.add(spoke);
+              }
+              for (const f of [0.34, 0.58, 0.82]) {
+                const torus = new THREE.Mesh(
+                  new THREE.TorusGeometry(R * f * 0.62, 0.015, 8, 40), gypsum);
+                torus.position.set(cxO, baseY, z);
+                torus.userData.elementId = opening.id;
+                group.add(torus);
+              }
+              const medallion = new THREE.Mesh(
+                new THREE.CylinderGeometry(
+                  Math.min(opening.width, opening.oHeight) * 0.13,
+                  Math.min(opening.width, opening.oHeight) * 0.13,
+                  0.025, 24), gypsum);
+              medallion.rotation.x = Math.PI / 2;
+              medallion.position.set(cxO,
+                opening.sill + opening.oHeight * 0.58, z);
+              medallion.userData.elementId = opening.id;
+              group.add(medallion);
+            }
+          }
+          if (opening.kind === 'door') addHandle(group,
+            opening.offset + opening.width - 0.16, Math.min(1.02, cy));
+        } else {
+          // Rectangular families: per-panel leaves/sashes.
+          const leafParent = new THREE.Group();
+          if (opening.kind === 'door' && family !== 'sliding'
+              && family !== 'folding') {
+            // SA-041 hinge pivot for animation (single/double/pivot...).
+            leafParent.position.set(opening.offset, 0, 0);
+            leafParent.userData.doorPivot = true;
+            group.add(leafParent);
+          } else {
+            leafParent.position.set(0, 0, 0);
+            group.add(leafParent);
+          }
+          const inLeaf = opening.kind === 'door' && family !== 'sliding'
+            && family !== 'folding';
+          const ox = inLeaf ? 0 : opening.offset;
+          const panelW = opening.width / panels;
+          const isGlassPanel = opening.kind === 'window'
+            || spec?.leaf_material === 'glass'
+            || family === 'glass' || family === 'sliding' || family === 'folding';
+          for (let i = 0; i < panels; i++) {
+            const px = ox + panelW * (i + 0.5);
+            const zOff = family === 'sliding'
+              ? (i % 2 ? 1 : -1) * leafDepth * 0.7 : 0;
+            const rotY = family === 'folding'
+              ? (i % 2 ? -1 : 1) * 0.32 : 0;
+            const tiltX = family === 'awning' ? -0.18
+              : family === 'hopper' ? 0.18 : 0;
+            addBox(leafParent, panelW - frameW * 0.6,
+              opening.oHeight - frameW * 0.6, leafDepth,
+              px, cy, zOff, isGlassPanel ? glassMat : leafMat, rotY, tiltX);
+            // Panel frame stiles/rails around glass panels.
+            if (isGlassPanel) {
+              for (const sSign of [-1, 1]) {
+                addBox(leafParent, frameW * 0.8, opening.oHeight, frameDepth,
+                  px + sSign * (panelW / 2 - frameW * 0.4), cy, zOff, frameMat, rotY);
+              }
+              addBox(leafParent, panelW, frameW * 0.8, frameDepth,
+                px, opening.sill + opening.oHeight - frameW * 0.4, zOff, frameMat);
+              addBox(leafParent, panelW, frameW * 0.8, frameDepth,
+                px, opening.sill + frameW * 0.4, zOff, frameMat);
+            }
+            if (family === 'panel') {
+              for (const panelY of [0.3, 0.72]) {
+                addBox(leafParent, panelW * 0.62, opening.oHeight * 0.3,
+                  leafDepth + 0.018, px,
+                  opening.sill + opening.oHeight * panelY, 0,
+                  stdMat('#00000022', 1, 0.6, 0));
+              }
+            }
+            if (opening.kind === 'door' && spec?.glass !== 'none'
+                && !isGlassPanel) {
+              addBox(leafParent, panelW * 0.6, opening.oHeight * 0.34,
+                leafDepth + 0.012, px,
+                opening.sill + opening.oHeight * 0.72, 0, glassMat);
+            }
+          }
+          // Outer frame jambs + head (+ sill rail for windows).
+          for (const sideSign of [-1, 1]) {
+            addBox(group, frameW, opening.oHeight, frameDepth,
+              cx + sideSign * (opening.width / 2 - frameW / 2), cy, 0, frameMat);
+          }
+          addBox(group, opening.width, frameW, frameDepth,
+            cx, opening.sill + opening.oHeight - frameW / 2, 0, frameMat);
+          if (opening.kind === 'window') {
+            addBox(group, opening.width, frameW, frameDepth,
+              cx, opening.sill + frameW / 2, 0, frameMat);
+            // Sill board projecting from the wall face.
+            const sillDepth = (spec as WindowSpec | undefined)?.sill_depth ?? 0.15;
+            if (sillDepth > 0.01) {
+              addBox(group, opening.width + 0.08, 0.035,
+                thickness / 2 + sillDepth, cx,
+                opening.sill - 0.018, sillDepth / 2, frameMat);
+            }
+            if (family === 'curtain_panel') {
+              for (const f of [0.33, 0.66]) {
+                addBox(group, opening.width, frameW * 0.8, frameDepth,
+                  cx, opening.sill + opening.oHeight * f, 0, frameMat);
+              }
+            }
+            if (family === 'bay') {
+              // Trapezoid projection: angled side lights + front.
+              const proj = 0.45;
+              for (const sSign of [-1, 1]) {
+                addBox(group, opening.width * 0.3, opening.oHeight - frameW,
+                  leafDepth,
+                  cx + sSign * opening.width * 0.42, cy,
+                  thickness / 2 + proj / 2, glassMat, sSign * 0.7);
+              }
+              addBox(group, opening.width * 0.62, opening.oHeight - frameW,
+                leafDepth, cx, cy, thickness / 2 + proj, glassMat);
+              addBox(group, opening.width * 0.7, 0.05, proj + thickness / 2,
+                cx, opening.sill - 0.03, (thickness / 2 + proj) / 2, frameMat);
+            }
+            if (family === 'corner') {
+              // Return light wrapping the corner (honest: hosted on
+              // this wall; the return face is rendered geometry).
+              addBox(group, leafDepth, opening.oHeight - frameW,
+                opening.width * 0.45,
+                opening.offset + opening.width - frameW / 2, cy,
+                thickness / 2 + opening.width * 0.22, glassMat);
+            }
+            if ((spec as WindowSpec | undefined)?.qamariya_shape === 'cylindrical') {
+              const bow = new THREE.Mesh(
+                new THREE.CylinderGeometry(opening.width * 0.72,
+                  opening.width * 0.72, opening.oHeight, 24, 1, true,
+                  Math.PI * 0.78, Math.PI * 0.44), glassMat);
+              bow.position.set(cx, cy, -opening.width * 0.52);
+              bow.userData.elementId = opening.id;
+              group.add(bow);
+            }
+          } else {
+            const threshold = (spec as DoorSpec | undefined)?.threshold ?? true;
+            if (threshold) {
+              addBox(group, opening.width, 0.025, thickness * 0.9,
+                cx, opening.sill + 0.012, 0, frameMat);
+            }
+            if (family === 'sliding') {
+              addBox(group, opening.width * 1.5, 0.05, frameDepth,
+                cx, opening.sill + opening.oHeight + 0.03, 0, frameMat);
+            }
+            addHandle(leafParent,
+              (inLeaf ? opening.width : opening.offset + opening.width) - 0.14,
+              Math.min(1.02, opening.sill + opening.oHeight * 0.48));
+            if (family === 'double') {
+              addHandle(leafParent,
+                (inLeaf ? opening.width / 2 : cx) + 0.12,
+                Math.min(1.02, opening.sill + opening.oHeight * 0.48));
+            }
           }
         }
         cursor = opening.offset + opening.width;

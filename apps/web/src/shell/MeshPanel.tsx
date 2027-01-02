@@ -44,6 +44,10 @@ export default function MeshPanel({
   const [modKind, setModKind] = useState('mirror');
   const [panelU, setPanelU] = useState(3);
   const [panelV, setPanelV] = useState(2);
+  // SA-108 refine/smooth/decimate controls.
+  const [refineIterations, setRefineIterations] = useState(1);
+  const [smoothLambda, setSmoothLambda] = useState(0);
+  const [decimateTolerance, setDecimateTolerance] = useState(0.1);
   const addModifier = () => {
     const ops: Record<string, MeshOperation> = {
       mirror: { operation: 'mirror', axis },
@@ -199,6 +203,45 @@ export default function MeshPanel({
         <span className="text-slate-500">
           {rtl ? 'Boolean: تقرير تعارض فقط حاليًا' : 'Boolean: clash report only for now'}
         </span>
+      </span>
+      {/* SA-108 refinement: midpoint refine (shape-preserving at
+          lambda 0), Laplacian smooth, vertex-clustering decimate.
+          Core caps vertices/faces and errors honestly. */}
+      <span className="flex flex-wrap items-center gap-1" data-testid="mesh-refine-controls">
+        <span className="font-semibold">{rtl ? 'التكرير' : 'Refinement'}:</span>
+        <select value={refineIterations} className={num}
+          aria-label={rtl ? 'تكرار التكرير' : 'Refine iterations'}
+          onChange={(e) => setRefineIterations(Number(e.target.value))}>
+          <option value={1}>×1</option>
+          <option value={2}>×2</option>
+        </select>
+        <label className="flex items-center gap-1">
+          {rtl ? 'تنعيم λ' : 'smooth λ'}
+          <input type="number" min={0} max={1} step={0.1} value={smoothLambda}
+            className={num} dir="ltr"
+            aria-label={rtl ? 'عامل التنعيم' : 'Smooth factor'}
+            onChange={(e) => setSmoothLambda(Number(e.target.value))} />
+        </label>
+        <button type="button" className={btn} data-testid="mesh-refine"
+          onClick={() => onEdit({ operation: 'refine',
+            iterations: refineIterations, smooth_lambda: smoothLambda })}>
+          {rtl ? 'كرّر المش' : 'Refine'}
+        </button>
+        <button type="button" className={btn} data-testid="mesh-smooth"
+          onClick={() => onEdit({ operation: 'smooth', iterations: 2, lambda: 0.5 })}>
+          {rtl ? 'نعّم' : 'Smooth'}
+        </button>
+        <label className="flex items-center gap-1">
+          {rtl ? 'تسامح التبسيط م' : 'decimate tol m'}
+          <input type="number" min={0.01} step={0.05} value={decimateTolerance}
+            className={num} dir="ltr"
+            aria-label={rtl ? 'تسامح التبسيط' : 'Decimate tolerance'}
+            onChange={(e) => setDecimateTolerance(Number(e.target.value))} />
+        </label>
+        <button type="button" className={btn} data-testid="mesh-decimate"
+          onClick={() => onEdit({ operation: 'decimate', tolerance: decimateTolerance })}>
+          {rtl ? 'بسّط' : 'Decimate'}
+        </button>
       </span>
       {/* SA-072 freeform mass: smooth subdivision, facade
           panelization, curvature shading, Revit-style conversion. */}

@@ -55,6 +55,8 @@ import AdkPanel from './shell/AdkPanel';
 import SheetsPanel, { type SectionMarker } from './shell/SheetsPanel';
 import ConstraintsPanel, { constraintErrorAr } from './shell/ConstraintsPanel';
 import StructurePanel, { structureErrorAr, type StructureTab } from './shell/StructurePanel';
+import SitePanel, { siteErrorAr } from './shell/SitePanel';
+import InteropPanel from './shell/InteropPanel';
 import { MepEditor, isMepElement } from './shell/MepEditor';
 import {
   isMepSegmentItem, mepSystemLabel, mepSystemMeta, systemsForItem,
@@ -89,6 +91,10 @@ import SketchTab, { type SketchModifyOp, type SketchOpts } from './shell/SketchT
 import AnimationPanel, { type AnimSunFrame } from './shell/AnimationPanel';
 import type { AnimPreset } from './shell/animation';
 import { DOOR_PRESETS, WALL_PRESETS, WINDOW_PRESETS, materialAppearance, materialColor } from './shell/typeCatalog';
+import OpeningCatalog from './shell/OpeningCatalog';
+import {
+  defaultDoorSpec, defaultWindowSpec, openingLabel, type CatalogEntry,
+} from './shell/openingFamilies';
 import type { AiMode } from './ai';
 import { THEMES, loadTheme, themeById, type ThemeId } from './themes';
 import { loadRender, RENDER_KEY, type RenderSettings } from './render';
@@ -821,6 +827,12 @@ export default function App(): JSX.Element {
     setLayout(defaultLayout(layoutKnown.tabIds));
   }, [layoutKnown]);
   const suppressClickRef = useRef(false);
+  // SA-107: selection as it was before the current pointer-down, so
+  // click-cycling only fires on a genuine re-click of an already
+  // selected element — not on the click that completes the very
+  // press that selected a hosted door/window (which cycled straight
+  // to its host wall, making openings unselectable in plan).
+  const preDownSelectionRef = useRef<string | null>(null);
   const [hint, setHintRaw] = useState<string | null>(null);
   // SA-081: rejection/failure hints are also recorded in the error
   // list below everything, so they never vanish silently.
@@ -872,6 +884,9 @@ export default function App(): JSX.Element {
   const [constraintsOpen, setConstraintsOpen] = useState(false);
   // SA-106 rebar/steel/connections panel (null = closed).
   const [structureTab, setStructureTab] = useState<StructureTab | null>(null);
+  // SA-108 site/terrain + BCF/IDS interoperability panels.
+  const [siteOpen, setSiteOpen] = useState(false);
+  const [interopTab, setInteropTab] = useState<'bcf' | 'ids' | null>(null);
   const [sectionMarker, setSectionMarker] = useState<SectionMarker | null>(() => {
     try {
       const raw = window.localStorage.getItem('sanad-arc-section-marker');
@@ -881,6 +896,9 @@ export default function App(): JSX.Element {
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
   const [componentsPanel, setComponentsPanel] = useState<
     { mode: PanelMode; category?: string } | null>(null);
+  // SA-107 door/window/qamariya family catalog.
+  const [openingCatalog, setOpeningCatalog] = useState<
+    'door' | 'window' | 'qamariya' | null>(null);
   const clipboardRef = useRef<string[]>([]);
   const [pendingComponent, setPendingComponent] = useState<
     { entry: ComponentCatalogEntry; rotationDeg: number;
@@ -1079,6 +1097,7 @@ export default function App(): JSX.Element {
         'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
         'sheet_view', 'schedule', 'analysis_run', 'planning_report',
         'adk_report', 'aisc_report', 'sbc1101_report', 'export_ifc',
+        'export_bcf', 'export_ids', 'validate_ids',
       ];
       if (!readOnly.includes(op)) {
         const ar = window.localStorage.getItem(LANG_KEY) === 'ar';
@@ -1100,6 +1119,7 @@ export default function App(): JSX.Element {
         'dry_run', 'sun_position', 'flow_evaluate', 'clash_report',
         'sheet_view', 'schedule', 'analysis_run', 'planning_report',
         'adk_report', 'aisc_report', 'sbc1101_report', 'export_ifc',
+        'export_bcf', 'export_ids', 'validate_ids',
       ];
       if (!readOnly.includes(op)) {
         setPreviewBlocked(true);
@@ -1227,10 +1247,20 @@ export default function App(): JSX.Element {
       ['wall_opening.host_not_found', 'الحائط المضيف غير موجود'],
       ['wall_opening.host_not_wall', 'العنصر المختار ليس حائطًا'],
       ['opening.overlap', 'الفتحة تتداخل مع فتحة أو باب أو نافذة أخرى على نفس الحائط'],
+      ['door.exceeds_wall_length', 'الباب يتجاوز طول الحائط — صغّر العرض أو حرّكه للداخل'],
+      ['door.exceeds_wall_height', 'الباب يتجاوز ارتفاع الحائط — صغّر الارتفاع'],
+      ['window.exceeds_wall_length', 'النافذة/القمرية تتجاوز طول الحائط — صغّر العرض أو حرّكها للداخل'],
+      ['window.exceeds_wall_height', 'النافذة/القمرية تتجاوز ارتفاع الحائط — صغّر الارتفاع أو العتبة'],
+      ['door.spec_invalid', 'مواصفات عائلة الباب غير صالحة'],
+      ['window.spec_invalid', 'مواصفات عائلة النافذة/القمرية غير صالحة'],
+      ['door.host_not_found', 'الحائط المضيف للباب غير موجود'],
+      ['window.host_not_found', 'الحائط المضيف للنافذة غير موجود'],
       ['wall_opening.', 'شكل الفتحة غير صالح'],
     ];
     const hit = map.find(([code]) => rawError.includes(code));
-    return hit ? `${hit[1]} (${rawError})` : rawError;
+    if (hit) return `${hit[1]} (${rawError})`;
+    const siteMsg = siteErrorAr(rawError);
+    return siteMsg ? `${siteMsg} (${rawError})` : rawError;
   })() : rawError;
 
   // SA-081: core rejections and engineering warnings are recorded in
@@ -1441,12 +1471,14 @@ export default function App(): JSX.Element {
       for (const preset of DOOR_PRESETS)
         if (!types.some((ty) => ty.name === preset.name))
           execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
-            kind: { family: 'door', width: preset.width, height: preset.height, material_id: null } });
+            kind: { family: 'door', width: preset.width, height: preset.height, material_id: null,
+              spec: { ...defaultDoorSpec((preset.spec?.family as never) ?? 'single'), ...preset.spec } } });
       for (const preset of WINDOW_PRESETS)
         if (!types.some((ty) => ty.name === preset.name))
           execute({ type: 'CreateType', id: crypto.randomUUID(), name: preset.name,
             kind: { family: 'window', width: preset.width, height: preset.height,
-              sill_height: preset.sill ?? 0.9, material_id: null } });
+              sill_height: preset.sill ?? 0.9, material_id: null,
+              spec: { ...defaultWindowSpec((preset.spec?.family as never) ?? 'casement'), ...preset.spec } } });
     },
     [execute, state],
   );
@@ -1568,6 +1600,32 @@ export default function App(): JSX.Element {
     const types = (state?.types ?? []).filter((ty) => ty.kind.family === family);
     return types.find((ty) => ty.id === typeChoice[family]) ?? types[0];
   }, [state?.types, typeChoice]);
+
+  // SA-107: pick a catalog family -> create/reuse its core type with
+  // the parametric spec, arm hosted placement on a wall.
+  const pickOpeningFamily = useCallback((entry: CatalogEntry) => {
+    const existing = (state?.types ?? []).find(
+      (ty) => ty.name === entry.name && ty.kind.family === entry.kind);
+    let typeId = existing?.id;
+    if (!typeId) {
+      typeId = crypto.randomUUID();
+      execute({
+        type: 'CreateType', id: typeId, name: entry.name,
+        kind: entry.kind === 'door'
+          ? { family: 'door', width: entry.width, height: entry.height,
+              material_id: null, spec: entry.doorSpec }
+          : { family: 'window', width: entry.width, height: entry.height,
+              sill_height: entry.sill ?? 0.9, material_id: null,
+              spec: entry.windowSpec },
+      });
+    }
+    setTypeChoice((c) => ({ ...c, [entry.kind]: typeId }));
+    setOpeningCatalog(null);
+    activateToolRef.current(entry.kind);
+    setHint(lang === 'ar'
+      ? `${entry.nameAr} — انقر على جدار لوضعها`
+      : `${entry.name} — click a wall to place it`);
+  }, [state?.types, execute, lang]);
 
 
   // SA-067 live dimensions in Properties while drawing (owner:
@@ -4332,6 +4390,44 @@ export default function App(): JSX.Element {
       else setHint(s.needProject);
       return;
     }
+    if (action === 'site:open') {
+      if (state?.initialized) setSiteOpen(true);
+      else setHint(s.needProject);
+      return;
+    }
+    if (action === 'interop:bcf' || action === 'interop:ids') {
+      if (state?.initialized) setInteropTab(action === 'interop:bcf' ? 'bcf' : 'ids');
+      else setHint(s.needProject);
+      return;
+    }
+    if (action === 'mesh:refine' || action === 'mesh:smooth' || action === 'mesh:decimate') {
+      // SA-108: refine/smooth/decimate the selected mesh/mass via
+      // EditMesh (Command Bus, one undo). No mesh selected = honest
+      // hint + bottom error, never a silent no-op.
+      const wanted = selectedIds.length ? selectedIds : (selectedId ? [selectedId] : []);
+      const mesh = (state?.elements ?? []).find(
+        (el) => wanted.includes(el.id) && el.kind.kind === 'mesh');
+      if (!mesh) {
+        const msg = lang === 'ar'
+          ? 'حدّد عنصر مش/كتلة أولاً ثم كرّر أو نعّم أو بسّط'
+          : 'Select a mesh/mass element first, then refine, smooth or decimate';
+        pushError('warning', msg, lang === 'ar' ? 'المش' : 'Mesh');
+        setHint(msg);
+        return;
+      }
+      const operation = action === 'mesh:refine'
+        ? { operation: 'refine', iterations: 1, smooth_lambda: 0 }
+        : action === 'mesh:smooth'
+          ? { operation: 'smooth', iterations: 2, lambda: 0.5 }
+          : { operation: 'decimate', tolerance: 0.1 };
+      const res = execute({ type: 'EditMesh', id: mesh.id, operation });
+      if (res?.status === 'ok') {
+        setHint(lang === 'ar'
+          ? `تم: ${mesh.name} — تراجع واحد يعيد الشكل السابق`
+          : `Done: ${mesh.name} — one undo restores the previous shape`);
+      }
+      return;
+    }
     if (action.startsWith('sheets:')) {
       if (state?.initialized) {
         setSheetView(action.slice(7) as 'plan' | 'elevation' | 'section');
@@ -4419,7 +4515,7 @@ export default function App(): JSX.Element {
     }
   }, [activateTool, createDefaults, newProject, saveNow, exportFile, exportIfc, dispatch,
     deleteSelected, openViews, activeViewId, defaults, openPlan, open3d,
-    activeLevelId, lang, selectedIds, selectedId, s, state, startSketch, blockSketchEdit]);
+    activeLevelId, lang, selectedIds, selectedId, s, state, startSketch, blockSketchEdit, execute]);
 
   // SA-021 command line: real commands only (tools/actions), honest
   // unknown-command echo; future AI entry point, no fake AI.
@@ -5292,7 +5388,12 @@ export default function App(): JSX.Element {
       let hitId = dim ? null : (hitTest(raw)?.id ?? null);
       // SA-083: clicking the same spot again cycles to the next
       // overlapping element (mass under/over other elements).
-      if (hitId && hitId === selectedId && !e.shiftKey) {
+      // SA-107: only when it was already selected before this
+      // press — pointer-down selects first, so without this guard
+      // the completing click cycled a just-selected hosted
+      // door/window straight to its host wall.
+      if (hitId && hitId === selectedId
+          && preDownSelectionRef.current === hitId && !e.shiftKey) {
         const next = hitTest(raw, new Set([hitId]));
         if (next) hitId = next.id;
       }
@@ -5764,6 +5865,7 @@ export default function App(): JSX.Element {
   }
 
   function onMouseDown(e: React.PointerEvent): void {
+    preDownSelectionRef.current = selectedId;
     if (tool === 'pan' || e.button === 1 || spaceRef.current) {
       const { px, py } = eventPoint(e);
       panRef.current = { px, py, view, moved: false };
@@ -6353,6 +6455,17 @@ export default function App(): JSX.Element {
       const type = typeById(k.type_id);
       if (type && 'height' in type.kind) {
         rows.push([t.props.size, `${uLen(type.kind.width)} × ${uLen(type.kind.height)}`]);
+      }
+      // SA-107 family + core-computed glass/frame.
+      const computed = (state?.openings?.items ?? [])
+        .find((c) => c.element_id === selected.id);
+      if (computed) {
+        rows.push([lang === 'ar' ? 'العائلة' : 'Family',
+          openingLabel(computed.qamariya_shape ?? computed.family, lang === 'ar')]);
+        rows.push([lang === 'ar' ? 'مساحة الزجاج' : 'Glass area',
+          uArea(computed.glass_area_m2)]);
+        rows.push([lang === 'ar' ? 'طول الإطار' : 'Frame length',
+          uLen(computed.frame_length_m)]);
       }
       rows.push([t.props.offset, uLen(k.offset_along_wall)]);
     }
@@ -7857,12 +7970,14 @@ export default function App(): JSX.Element {
                 } else if (toolFamily === 'door') {
                   const preset = DOOR_PRESETS.find((x) => x.key === key)!;
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
-                    kind: { family: 'door', width: preset.width, height: preset.height, material_id: null } });
+                    kind: { family: 'door', width: preset.width, height: preset.height, material_id: null,
+              spec: { ...defaultDoorSpec((preset.spec?.family as never) ?? 'single'), ...preset.spec } } });
                 } else if (toolFamily === 'window') {
                   const preset = WINDOW_PRESETS.find((x) => x.key === key)!;
                   execute({ type: 'CreateType', id: newTypeId, name: preset.name,
                     kind: { family: 'window', width: preset.width, height: preset.height,
-                      sill_height: preset.sill ?? 0.9, material_id: null } });
+                      sill_height: preset.sill ?? 0.9, material_id: null,
+                      spec: { ...defaultWindowSpec((preset.spec?.family as never) ?? 'casement'), ...preset.spec } } });
                 }
                 setTypeChoice((c) => ({ ...c, [toolFamily]: newTypeId }));
               }}
@@ -7898,6 +8013,13 @@ export default function App(): JSX.Element {
               )}
             </select>
           </label>
+        )}
+        {hasProject && viewMode === '2d' && (tool === 'door' || tool === 'window') && (
+          <button type="button" data-testid="opening-catalog-btn"
+            onClick={() => setOpeningCatalog(tool)}
+            className="sa-accent-bg rounded-full px-3 py-1 text-[13px] font-bold shadow">
+            {lang === 'ar' ? '▦ عائلات الأبواب والنوافذ والقمرية' : '▦ Door/Window/Qamariya Families'}
+          </button>
         )}
         {hasProject && selected?.kind.kind === 'wall' && (
           <button type="button" onClick={() => toggleUnjoin(selected.id)}
@@ -8719,6 +8841,87 @@ export default function App(): JSX.Element {
                       </g>
                     );
                   })()}
+                  {/* SA-108 site layer: terrain contours + extent,
+                      boundary, north arrow, base/survey points.
+                      Display only (pointer-events none). */}
+                  {state?.site && (state.site.has_terrain
+                    || state.site.info.boundary.length >= 3) && (() => {
+                    const site = state.site;
+                    const info = site.info;
+                    const terrain = site.terrain;
+                    const extent = terrain ? {
+                      x0: terrain.origin.x, y0: terrain.origin.y,
+                      x1: terrain.origin.x + (terrain.cols - 1) * terrain.spacing_x,
+                      y1: terrain.origin.y + (terrain.rows - 1) * terrain.spacing_y,
+                    } : null;
+                    const northRad = info.north_angle_deg * Math.PI / 180;
+                    const northBase = extent
+                      ? { x: extent.x1 + 1.5, y: extent.y1 - 1.5 }
+                      : { x: 14, y: 12 };
+                    const northTip = {
+                      x: northBase.x + Math.sin(northRad) * 2.4,
+                      y: northBase.y + Math.cos(northRad) * 2.4,
+                    };
+                    const nb = toScreen(northBase);
+                    const nt = toScreen(northTip);
+                    const bp = toScreen({ x: info.base_point[0], y: info.base_point[1] });
+                    const sp = toScreen({ x: info.survey_point[0], y: info.survey_point[1] });
+                    return (
+                      <g data-testid="site-plan-overlay" pointerEvents="none">
+                        {extent && (() => {
+                          const a = toScreen({ x: extent.x0, y: extent.y0 });
+                          const b = toScreen({ x: extent.x1, y: extent.y1 });
+                          return (
+                            <rect x={Math.min(a.x, b.x)} y={Math.min(a.y, b.y)}
+                              width={Math.abs(b.x - a.x)} height={Math.abs(b.y - a.y)}
+                              fill="#84cc16" fillOpacity={0.10}
+                              stroke="#65a30d" strokeWidth={1.2} />
+                          );
+                        })()}
+                        {site.contours.map((c, i) => {
+                          const a = toScreen({ x: c[0], y: c[1] });
+                          const b = toScreen({ x: c[2], y: c[3] });
+                          const major = Math.abs(c[4] % 1) < 1e-9;
+                          return (
+                            <line key={`contour-${i}`} x1={a.x} y1={a.y}
+                              x2={b.x} y2={b.y}
+                              stroke={major ? '#a16207' : '#ca8a04'}
+                              strokeWidth={major ? 1.4 : 0.8} opacity={0.75} />
+                          );
+                        })}
+                        {info.boundary.length >= 3 && (
+                          <>
+                            <polygon
+                              points={info.boundary.map((pt) => toScreen(pt))
+                                .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                              fill="none" stroke="#dc2626" strokeWidth={2}
+                              strokeDasharray="12 5 3 5" />
+                            <text
+                              x={toScreen(info.boundary[0]).x + 6}
+                              y={toScreen(info.boundary[0]).y - 6}
+                              fontSize={11} fontWeight="bold" fill="#dc2626">
+                              {lang === 'ar' ? 'حد الموقع' : 'Site boundary'}
+                            </text>
+                          </>
+                        )}
+                        <line x1={nb.x} y1={nb.y} x2={nt.x} y2={nt.y}
+                          stroke="#0f766e" strokeWidth={2.4} />
+                        <circle cx={nb.x} cy={nb.y} r={3} fill="#0f766e" />
+                        <text x={nt.x} y={nt.y - 6} textAnchor="middle"
+                          fontSize={13} fontWeight="bold" fill="#0f766e">
+                          {lang === 'ar' ? 'شمال' : 'N'}
+                        </text>
+                        <circle cx={bp.x} cy={bp.y} r={4} fill="none"
+                          stroke="#2563eb" strokeWidth={2} />
+                        <text x={bp.x + 7} y={bp.y - 5} fontSize={10}
+                          fontWeight="bold" fill="#2563eb">BP</text>
+                        <path d={`M ${sp.x} ${sp.y - 6} L ${sp.x + 5} ${sp.y + 4} L ${sp.x - 5} ${sp.y + 4} Z`}
+                          fill="none" stroke="#7c3aed" strokeWidth={2} />
+                        <text x={sp.x + 7} y={sp.y - 5} fontSize={10}
+                          fontWeight="bold" fill="#7c3aed">SP</text>
+                      </g>
+                    );
+                  })()}
                   {(state?.rooms ?? []).map((room) => {
                     const el = state!.elements.find((e) => e.id === room.element_id);
                     if (!el || !room.boundary) return null;
@@ -9211,9 +9414,152 @@ export default function App(): JSX.Element {
                             return <line key={along} x1={j1.x} y1={j1.y} x2={j2.x} y2={j2.y}
                               stroke={color} strokeWidth={1.6} />;
                           })}
-                          <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
-                            stroke={color}
-                            strokeWidth={2} strokeDasharray={k.kind === 'window' ? '4 2' : undefined} />
+                          {/* SA-107 family plan symbol (swing arcs,
+                              sliding tracks, folding zigzag, pivot,
+                              window mullions, bay/corner, qamariya). */}
+                          {(() => {
+                            const spec = type && (type.kind.family === 'door'
+                              || type.kind.family === 'window')
+                              ? type.kind.spec : undefined;
+                            const family = spec?.family
+                              ?? (k.kind === 'door' ? 'single' : 'casement');
+                            const dir = spec?.direction ?? 'left_in';
+                            const panels = Math.max(1, spec?.panel_count ?? 1);
+                            const L = (a1: number, s1: number, a2: number, s2: number,
+                              extra: Record<string, unknown> = {}) => {
+                              const q1 = at(a1, s1); const q2 = at(a2, s2);
+                              return <line key={`${a1}-${s1}-${a2}-${s2}`}
+                                x1={q1.x} y1={q1.y} x2={q2.x} y2={q2.y}
+                                stroke={color} strokeWidth={1.8} {...extra} />;
+                            };
+                            const arc = (hingeAlong: number, radius: number,
+                              sideSign: number, fromAlongSign: number) => {
+                              const pts: string[] = [];
+                              for (let i = 0; i <= 16; i++) {
+                                const t = (i / 16) * Math.PI / 2;
+                                const q = at(
+                                  hingeAlong + fromAlongSign * radius * Math.cos(t),
+                                  sideSign * radius * Math.sin(t));
+                                pts.push(`${q.x},${q.y}`);
+                              }
+                              return <polyline key={`arc-${hingeAlong}-${sideSign}`}
+                                points={pts.join(' ')} fill="none" stroke={color}
+                                strokeWidth={1.3} strokeDasharray="4 3" />;
+                            };
+                            const swingLeaf = (hingeAlong: number, leafW: number,
+                              sideSign: number, fromAlongSign: number) => (<>
+                              {L(hingeAlong, 0, hingeAlong, sideSign * leafW,
+                                { strokeWidth: 2.4 })}
+                              {arc(hingeAlong, leafW, sideSign, fromAlongSign)}
+                            </>);
+                            if (k.kind === 'door') {
+                              const sideSign = dir.endsWith('_out') ? -1 : 1;
+                              if (family === 'sliding') {
+                                const pw = oWidth / panels;
+                                return (<g data-testid="plan-door-sliding">
+                                  {L(oOffset - pw * 0.4, half * 0.9,
+                                    oOffset + oWidth + pw * 0.4, half * 0.9,
+                                    { strokeDasharray: '6 3', strokeWidth: 1.2 })}
+                                  {Array.from({ length: panels }, (_, i) =>
+                                    L(oOffset + i * pw, (i % 2 ? 1 : -1) * half * 0.45,
+                                      oOffset + (i + 1) * pw, (i % 2 ? 1 : -1) * half * 0.45,
+                                      { strokeWidth: 3 }))}
+                                </g>);
+                              }
+                              if (family === 'folding') {
+                                const pw = oWidth / panels;
+                                const pts = Array.from({ length: panels + 1 }, (_, i) => {
+                                  const q = at(oOffset + i * pw,
+                                    (i % 2 ? 1 : -1) * Math.min(0.28, pw * 0.8));
+                                  return `${q.x},${q.y}`;
+                                }).join(' ');
+                                return (<g data-testid="plan-door-folding">
+                                  <polyline points={pts} fill="none" stroke={color}
+                                    strokeWidth={2.6} strokeLinejoin="round" />
+                                </g>);
+                              }
+                              if (family === 'pivot') {
+                                const pivotAlong = oOffset + oWidth * 0.22;
+                                return (<g data-testid="plan-door-pivot">
+                                  {L(pivotAlong, -oWidth * 0.22, pivotAlong,
+                                    oWidth * 0.78, { strokeWidth: 2.6 })}
+                                  {arc(pivotAlong, oWidth * 0.78, 1, 1)}
+                                  {arc(pivotAlong, oWidth * 0.22, -1, -1)}
+                                  {(() => { const q = at(pivotAlong, 0);
+                                    return <circle cx={q.x} cy={q.y} r={3.2}
+                                      fill={color} />; })()}
+                                </g>);
+                              }
+                              if (family === 'double') {
+                                return (<g data-testid="plan-door-double">
+                                  {swingLeaf(oOffset, oWidth / 2, sideSign, 1)}
+                                  {swingLeaf(oOffset + oWidth, oWidth / 2, sideSign, -1)}
+                                </g>);
+                              }
+                              const hingeLeft = dir.startsWith('left');
+                              return (<g data-testid="plan-door-swing">
+                                {swingLeaf(hingeLeft ? oOffset : oOffset + oWidth,
+                                  oWidth, sideSign, hingeLeft ? 1 : -1)}
+                              </g>);
+                            }
+                            if (k.kind === 'window') {
+                              const qamariya = family === 'qamariya';
+                              const band = qamariya ? '#b45309' : color;
+                              const glassLine = qamariya
+                                ? ((spec as { glass_color?: string | null })?.glass_color ?? '#1d9e75')
+                                : color;
+                              return (<g data-testid={qamariya
+                                ? 'plan-qamariya' : 'plan-window'}>
+                                {[-half, 0, half].map((side) => {
+                                  const q1 = at(oOffset, side);
+                                  const q2 = at(oOffset + oWidth, side);
+                                  return <line key={side} x1={q1.x} y1={q1.y}
+                                    x2={q2.x} y2={q2.y}
+                                    stroke={side === 0 ? glassLine : band}
+                                    strokeWidth={side === 0 ? 2.6 : 1.7} />;
+                                })}
+                                {Array.from({ length: panels - 1 }, (_, i) =>
+                                  L(oOffset + (oWidth / panels) * (i + 1), -half,
+                                    oOffset + (oWidth / panels) * (i + 1), half,
+                                    { strokeWidth: 2 }))}
+                                {family === 'casement' && arc(
+                                  dir.startsWith('right') ? oOffset + oWidth : oOffset,
+                                  Math.min(oWidth, 0.9), 1,
+                                  dir.startsWith('right') ? -1 : 1)}
+                                {(family === 'awning' || family === 'hopper') &&
+                                  L(oOffset, (family === 'awning' ? 1 : -1) * 0.32,
+                                    oOffset + oWidth,
+                                    (family === 'awning' ? 1 : -1) * 0.32,
+                                    { strokeDasharray: '5 3' })}
+                                {family === 'bay' && (<>
+                                  {L(oOffset, half, oOffset + oWidth * 0.18, half + 0.45)}
+                                  {L(oOffset + oWidth * 0.18, half + 0.45,
+                                    oOffset + oWidth * 0.82, half + 0.45, { strokeWidth: 2.6 })}
+                                  {L(oOffset + oWidth * 0.82, half + 0.45,
+                                    oOffset + oWidth, half)}
+                                </>)}
+                                {family === 'corner' && (<>
+                                  {L(oOffset + oWidth, half, oOffset + oWidth, half + 0.5,
+                                    { strokeWidth: 2.6 })}
+                                  {L(oOffset + oWidth - half, half + 0.5,
+                                    oOffset + oWidth + half, half + 0.5)}
+                                </>)}
+                                {qamariya && (
+                                  <text x={(p1.x + p2.x) / 2}
+                                    y={(p1.y + p2.y) / 2 - gapPx / 2 - 4}
+                                    textAnchor="middle" fontSize={11}
+                                    fontWeight={700} fill="#92400e">
+                                    {lang === 'ar' ? 'قمرية' : 'Qamariya'}{' '}
+                                    {openingLabel(
+                                      (spec as { qamariya_shape?: string })?.qamariya_shape ?? '',
+                                      lang === 'ar')}
+                                  </text>
+                                )}
+                              </g>);
+                            }
+                            return <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
+                              stroke={color} strokeWidth={2} />;
+                          })()}
                           {k.kind === 'wall_opening' && (
                             <text x={(p1.x + p2.x) / 2} y={(p1.y + p2.y) / 2 - gapPx / 2 - 3}
                               textAnchor="middle" fontSize={10} fontWeight={600} fill={color}>
@@ -9967,6 +10313,11 @@ export default function App(): JSX.Element {
         selectedCount={selectedIds.length} activeLevelId={activeLevelId}
         onCopyFloor={copyFloor} onRotate={rotateSelected}
         onArray={arraySelected} onOffset={offsetSelected} />
+      {openingCatalog && (
+        <OpeningCatalog ar={lang === 'ar'} initialTab={openingCatalog}
+          onPick={pickOpeningFamily}
+          onClose={() => setOpeningCatalog(null)} />
+      )}
       {componentsPanel && (
         <ComponentsPanel response={response} lang={lang} mode={componentsPanel.mode}
           initialCategory={componentsPanel.category} selectedId={selectedId}
@@ -10083,7 +10434,25 @@ export default function App(): JSX.Element {
       )}
       {flagship === 'clash' && (
         <ClashPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}
-          onHighlight={(ids) => { setSelection(ids); setFlagship(null); }} />
+          onHighlight={(ids) => { setSelection(ids); setFlagship(null); }}
+          onCreateBcfTopic={(aId, bId, title) => {
+            const gids = (state?.elements ?? [])
+              .filter((el) => el.id === aId || el.id === bId)
+              .map((el) => el.ifc_global_id)
+              .filter((g): g is string => Boolean(g));
+            const res = execute({ type: 'AddBcfTopic', topic: {
+              id: crypto.randomUUID(), title, status: 'Open',
+              priority: 'High', assigned_to: '', description: '',
+              author: window.localStorage.getItem(AUTHOR_KEY) || 'Sanad Arc',
+              created: new Date().toISOString(),
+              element_global_ids: gids, comments: [],
+            } });
+            if (res?.status === 'ok') {
+              setSelection([aId, bId]);
+              setFlagship(null);
+              setInteropTab('bcf');
+            }
+          }} />
       )}
       {flagship === 'analysis' && state && (
         <AnalysisPanel lang={lang} state={state} dispatch={dispatch}
@@ -10115,6 +10484,29 @@ export default function App(): JSX.Element {
             const arMsg = lang === 'ar' ? structureErrorAr(message) : null;
             pushError('error', arMsg ? `${arMsg} (${message})` : message,
               lang === 'ar' ? 'التسليح والفولاذ' : 'Reinforcement & steel');
+            setHint(arMsg ?? message);
+          }} />
+      )}
+      {siteOpen && (
+        <SitePanel response={response} lang={lang} execute={execute}
+          onClose={() => setSiteOpen(false)}
+          onError={(message) => {
+            const arMsg = lang === 'ar' ? siteErrorAr(message) : null;
+            pushError('error', arMsg ? `${arMsg} (${message})` : message,
+              lang === 'ar' ? 'الموقع والتضاريس' : 'Site / Terrain');
+            setHint(arMsg ?? message);
+          }} />
+      )}
+      {interopTab && (
+        <InteropPanel response={response} lang={lang} execute={execute}
+          dispatch={(request) => dispatch({ contract_version: 1, ...request })}
+          selectedIds={selectedIds.length ? selectedIds : (selectedId ? [selectedId] : [])}
+          initialTab={interopTab}
+          onClose={() => setInteropTab(null)}
+          onError={(message) => {
+            const arMsg = lang === 'ar' ? siteErrorAr(message) : null;
+            pushError('error', arMsg ? `${arMsg} (${message})` : message,
+              lang === 'ar' ? 'التوافق BCF/IDS' : 'BCF/IDS');
             setHint(arMsg ?? message);
           }} />
       )}

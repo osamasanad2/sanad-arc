@@ -4,7 +4,9 @@ use uuid::Uuid;
 use crate::annotation::AlignedDimension;
 use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue, Parameters};
 use crate::constraints::Constraint;
+use crate::interop::BcfTopic;
 use crate::mep::MepConnection;
+use crate::site::Site;
 use crate::rooms::RoomTag;
 use crate::structure::{RebarSet, SteelConnection, SteelMember};
 
@@ -38,6 +40,14 @@ pub struct Element {
     name: String,
     kind: ElementKind,
     parameters: Parameters,
+    /// SA-108 stable IFC identity: the foreign GlobalId this element
+    /// arrived with (IFC import), preserved so re-export and BCF
+    /// viewpoints keep referencing the same identity. `None` for
+    /// native elements — their GlobalId is the deterministic
+    /// compression of `id` (see `crate::interop::element_global_id`).
+    /// Serde-defaulted so legacy project JSON still loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ifc_global_id: Option<String>,
 }
 
 impl<'de> serde::Deserialize<'de> for Element {
@@ -53,6 +63,8 @@ impl<'de> serde::Deserialize<'de> for Element {
             kind: ElementKind,
             #[serde(default)]
             parameters: Parameters,
+            #[serde(default)]
+            ifc_global_id: Option<String>,
         }
         let raw = ElementRaw::deserialize(deserializer)?;
         if raw.id.is_nil() {
@@ -68,6 +80,7 @@ impl<'de> serde::Deserialize<'de> for Element {
             name: raw.name,
             kind: raw.kind,
             parameters: raw.parameters,
+            ifc_global_id: raw.ifc_global_id,
         })
     }
 }
@@ -79,6 +92,7 @@ impl Element {
             name,
             kind: ElementKind::Generic,
             parameters: Parameters::new(),
+            ifc_global_id: None,
         }
     }
 
@@ -93,7 +107,18 @@ impl Element {
             name,
             kind,
             parameters,
+            ifc_global_id: None,
         }
+    }
+
+    /// SA-108: attach a preserved foreign IFC GlobalId (import path).
+    pub fn with_ifc_global_id(mut self, global_id: Option<String>) -> Self {
+        self.ifc_global_id = global_id;
+        self
+    }
+
+    pub fn ifc_global_id(&self) -> Option<&str> {
+        self.ifc_global_id.as_deref()
     }
 
     pub fn id(&self) -> ElementId {
@@ -158,6 +183,10 @@ pub struct Project {
     pub(crate) steel_members: Vec<SteelMember>,
     /// SA-106 descriptive bolted/welded connections.
     pub(crate) steel_connections: Vec<SteelConnection>,
+    /// SA-108 terrain/site (serde-default for legacy JSON).
+    pub(crate) site: Site,
+    /// SA-108 BCF coordination topics (serde-default for legacy JSON).
+    pub(crate) bcf_topics: Vec<BcfTopic>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -193,6 +222,10 @@ impl<'de> serde::Deserialize<'de> for Project {
             steel_members: Vec<SteelMember>,
             #[serde(default)]
             steel_connections: Vec<SteelConnection>,
+            #[serde(default)]
+            site: Site,
+            #[serde(default)]
+            bcf_topics: Vec<BcfTopic>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
@@ -212,6 +245,8 @@ impl<'de> serde::Deserialize<'de> for Project {
             rebar_sets: raw.rebar_sets,
             steel_members: raw.steel_members,
             steel_connections: raw.steel_connections,
+            site: raw.site,
+            bcf_topics: raw.bcf_topics,
         };
         // Same shared invariants as command validation: a corrupt or
         // hand-edited project file can never load into an invalid model.
@@ -242,6 +277,8 @@ impl Project {
             rebar_sets: Vec::new(),
             steel_members: Vec::new(),
             steel_connections: Vec::new(),
+            site: Site::default(),
+            bcf_topics: Vec::new(),
         }
     }
 
@@ -457,6 +494,38 @@ impl Project {
         match self.elements.iter_mut().find(|e| e.id == id) {
             Some(element) => {
                 element.set_parameter(key, value);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn bcf_topics(&self) -> &[BcfTopic] {
+        &self.bcf_topics
+    }
+
+    pub(crate) fn set_site(&mut self, site: Site) {
+        self.site = site;
+    }
+
+    pub(crate) fn add_bcf_topic(&mut self, topic: BcfTopic) {
+        self.bcf_topics.push(topic);
+    }
+
+    pub(crate) fn replace_bcf_topic(&mut self, topic: BcfTopic) -> bool {
+        match self.bcf_topics.iter_mut().find(|t| t.id == topic.id) {
+            Some(existing) => {
+                *existing = topic;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn remove_bcf_topic(&mut self, id: Uuid) -> bool {
+        match self.bcf_topics.iter().position(|t| t.id == id) {
+            Some(index) => {
+                self.bcf_topics.remove(index);
                 true
             }
             None => false,

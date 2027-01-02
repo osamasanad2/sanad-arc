@@ -108,6 +108,7 @@ fn setup() -> CommandHistory {
                 width: q(0.9),
                 height: q(2.1),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
         (

@@ -4,11 +4,13 @@ import { useCallback, useEffect, useState } from 'react';
 import type { ClashReport, CoreResponse } from '../model';
 import { pushError } from './errorStore';
 
-export default function ClashPanel({ lang, dispatch, onClose, onHighlight }: {
+export default function ClashPanel({ lang, dispatch, onClose, onHighlight, onCreateBcfTopic }: {
   lang: string;
   dispatch: (req: unknown) => CoreResponse | null;
   onClose: () => void;
   onHighlight: (ids: string[]) => void;
+  /** SA-108: create a BCF topic referencing both clashing elements. */
+  onCreateBcfTopic?: (aId: string, bId: string, title: string) => void;
 }): JSX.Element {
   const ar = lang === 'ar';
   const [report, setReport] = useState<ClashReport | null>(null);
@@ -94,6 +96,14 @@ export default function ClashPanel({ lang, dispatch, onClose, onHighlight }: {
                       {ar ? 'انقر لتحديد العنصرين في النموذج' : 'Click to select both in the model'}
                     </div>
                   </button>
+                  {onCreateBcfTopic && (
+                    <button className="mt-1 w-full rounded-lg border px-3 py-1.5 text-sm font-semibold"
+                      data-testid="clash-bcf-topic"
+                      onClick={() => onCreateBcfTopic(clash.a_id, clash.b_id,
+                        `${ar ? 'تعارض' : 'Clash'}: ${clash.a_name} × ${clash.b_name}`)}>
+                      {ar ? 'إنشاء موضوع BCF من هذا التعارض' : 'Create BCF topic from this clash'}
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>

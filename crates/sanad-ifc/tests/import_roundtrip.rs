@@ -57,6 +57,7 @@ fn exported_ifc_reimports_as_editable_bim() {
                 width: len(1.0),
                 height: len(2.1),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
         (
@@ -67,6 +68,7 @@ fn exported_ifc_reimports_as_editable_bim() {
                 height: len(1.2),
                 sill_height: len(0.9),
                 material_id: None,
+                spec: Default::default(),
             },
         ),
     ] {

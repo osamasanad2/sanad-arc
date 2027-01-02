@@ -79,6 +79,48 @@ export type ElementState = {
   name: string;
   kind: ElementKind;
   parameters: Record<string, unknown>;
+  /** SA-108 stable IFC GlobalId (stored foreign id or compressed UUID). */
+  ifc_global_id?: string;
+};
+/** SA-108 terrain height-field grid (core site model). */
+export type TerrainState = {
+  rows: number; cols: number; spacing_x: number; spacing_y: number;
+  origin: Point; heights: number[];
+};
+export type SiteInfoState = {
+  boundary: Point[]; north_angle_deg: number;
+  base_point: [number, number, number];
+  survey_point: [number, number, number];
+  latitude_deg: number | null; longitude_deg: number | null;
+  elevation_offset_m: number; datum_elevation_m: number;
+};
+export type SiteReportState = {
+  has_terrain: boolean; terrain: TerrainState | null; info: SiteInfoState;
+  surface_area_m2: number; plan_area_m2: number;
+  cut_volume_m3: number; fill_volume_m3: number; net_volume_m3: number;
+  min_height_m: number | null; max_height_m: number | null;
+  boundary_area_m2: number; boundary_perimeter_m: number;
+  contours: [number, number, number, number, number][];
+  contour_interval_m: number; note: string;
+};
+export type BcfCommentState = {
+  id: string; author: string; date: string; text: string;
+};
+export type BcfTopicState = {
+  id: string; title: string; status: string; priority: string;
+  assigned_to: string; description: string; author: string;
+  created: string; element_global_ids: string[];
+  comments: BcfCommentState[];
+};
+export type IdsReportState = {
+  passed: boolean; specification_count: number;
+  passed_count: number; failed_count: number;
+  specifications: {
+    name: string; entity: string; applicable_count: number;
+    passed_count: number; failed_count: number;
+    required_properties: string[]; failures: string[]; passed: boolean;
+  }[];
+  unsupported: string[]; note: string;
 };
 export type LevelState = { id: string; name: string; elevation: number };
 export type GridState = {
@@ -122,8 +164,10 @@ export type TypeKind =
   | { family: 'floor'; thickness: number; material_id: string | null;
       layers?: AssemblyLayer[] }
   | { family: 'column' | 'beam'; width: number; depth: number; material_id: string | null }
-  | { family: 'door'; width: number; height: number; material_id: string | null }
-  | { family: 'window'; width: number; height: number; sill_height: number; material_id: string | null }
+  | { family: 'door'; width: number; height: number; material_id: string | null;
+      spec?: DoorSpec }
+  | { family: 'window'; width: number; height: number; sill_height: number;
+      material_id: string | null; spec?: WindowSpec }
   | { family: 'stair'; width: number; material_id: string | null;
       desired_riser_height?: number; tread_depth?: number;
       railing_left?: boolean; railing_right?: boolean;
@@ -137,6 +181,53 @@ export type TypeKind =
   | { family: 'mesh'; material_id: string | null }
   | { family: 'discipline'; discipline: string; item: string; width: number;
       depth: number; height: number; diameter: number | null; material_id: string | null };
+/** SA-107 parametric door/window family specs (core openings.rs;
+ * absent on legacy types = single door / casement window). */
+export type DoorFamily = 'single' | 'double' | 'sliding' | 'folding' | 'pivot'
+  | 'glass' | 'panel' | 'flush' | 'arch';
+export type WindowFamily = 'casement' | 'sliding' | 'fixed' | 'awning'
+  | 'hopper' | 'bay' | 'corner' | 'floor_to_ceiling' | 'arch'
+  | 'curtain_panel' | 'qamariya';
+export type QamariyaShape = 'semicircular' | 'square' | 'rectangular'
+  | 'cylindrical' | 'arched' | 'pointed' | 'circular' | 'multi_lobed';
+export type FrameMaterial = 'aluminum' | 'black_steel' | 'steel' | 'wood'
+  | 'upvc' | 'gypsum';
+export type FrameProfile = 'slim' | 'standard' | 'deep' | 'traditional';
+export type LeafMaterial = 'wood' | 'painted_wood' | 'laminate' | 'metal'
+  | 'glass' | 'gypsum';
+export type GlassKind = 'clear' | 'frosted' | 'tinted' | 'colored'
+  | 'alabaster' | 'none';
+export type HandleStyle = 'lever' | 'knob' | 'pull_bar' | 'recessed' | 'none';
+export type OpeningDirection = 'left_in' | 'right_in' | 'left_out'
+  | 'right_out' | 'slide_left' | 'slide_right' | 'up' | 'down' | 'none';
+export type DoorSpec = {
+  family: DoorFamily; frame_material: FrameMaterial;
+  frame_profile: FrameProfile; frame_width: number;
+  leaf_material: LeafMaterial; glass: GlassKind; handle: HandleStyle;
+  direction: OpeningDirection; panel_count: number;
+  arch_radius?: number | null; threshold: boolean;
+};
+export type WindowSpec = {
+  family: WindowFamily; frame_material: FrameMaterial;
+  frame_profile: FrameProfile; frame_width: number;
+  leaf_material: LeafMaterial; glass: GlassKind; handle: HandleStyle;
+  direction: OpeningDirection; panel_count: number;
+  arch_radius?: number | null; sill_depth: number;
+  qamariya_shape?: QamariyaShape | null; glass_color?: string | null;
+};
+/** SA-107 core openings report (computed + per-family totals). */
+export type OpeningComputedState = {
+  element_id: string; kind: 'door' | 'window'; family: string;
+  qamariya_shape: string | null; width_m: number; height_m: number;
+  sill_m: number; area_m2: number; glass_area_m2: number;
+  frame_length_m: number; panel_count: number;
+};
+export type OpeningReportState = {
+  items: OpeningComputedState[];
+  totals: { kind: string; family: string; qamariya_shape: string | null;
+    count: number; area_m2: number; glass_area_m2: number;
+    frame_length_m: number }[];
+};
 export type TypeState = { id: string; name: string; kind: TypeKind;
   parameters?: Record<string, unknown> };
 export type Family = TypeKind['family'];
@@ -235,8 +326,14 @@ export type ProjectState = {
   disciplines?: DisciplineComputedState[];
   /** SA-105 MEP network report (core-computed). */
   mep?: MepReportState;
+  /** SA-107 door/window family report (core-computed). */
+  openings?: OpeningReportState;
   /** SA-106 rebar/BBS + steel sections/members/connections. */
   structure?: StructureReportState;
+  /** SA-108 terrain/site report (core-computed quantities). */
+  site?: SiteReportState;
+  /** SA-108 BCF coordination topics. */
+  bcf_topics?: BcfTopicState[];
   warnings?: { code: string; severity: string; element_id: string;
     element_name: string; message: string }[];
 };
@@ -402,11 +499,15 @@ export type StateDelta = {
   name?: string;
   warnings?: { replace: ProjectState['warnings'] };
   mep?: { replace: ProjectState['mep'] };
+  openings?: { replace: ProjectState['openings'] };
   structure?: { replace: ProjectState['structure'] };
+  site?: { replace: ProjectState['site'] };
   [field: string]: StateDeltaEntry | boolean | string | null
     | { replace: ProjectState['warnings'] }
     | { replace: ProjectState['mep'] }
-    | { replace: ProjectState['structure'] } | undefined;
+    | { replace: ProjectState['openings'] }
+    | { replace: ProjectState['structure'] }
+    | { replace: ProjectState['site'] } | undefined;
 };
 export type CoreResponse = {
   contract_version: number;
@@ -449,6 +550,12 @@ export type CoreResponse = {
   adk?: AdkStairReport[];
   aisc?: AiscSteelReport[];
   sbc1101?: Sbc1101StairReport[];
+  /** SA-108 BCF .bcfzip base64 (export_bcf only). */
+  bcf_base64?: string;
+  /** SA-108 IDS XML (export_ids only). */
+  ids?: string;
+  /** SA-108 IDS validation report (validate_ids only). */
+  ids_report?: IdsReportState;
   can_undo: boolean;
   can_redo: boolean;
 };
