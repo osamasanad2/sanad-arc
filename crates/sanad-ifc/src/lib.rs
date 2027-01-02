@@ -31,6 +31,14 @@
 //!   types/elements export as `IfcCurtainWallType`/`IfcCurtainWall`
 //!   with grid spacings in a `SanadCurtainWall` property set —
 //!   panels/mullions are not separate elements (stated in the pset).
+//! - SA-106 structure: rebar sets as `IfcReinforcingBar` (swept-disk
+//!   geometry + `SanadRebarSet` pset, aggregated to the host), steel
+//!   members as `IfcBeam`/`IfcColumn`/`IfcMember` with parametric
+//!   profile definitions (I/U/L/T/hollow/circle) + `SanadSteelMember`
+//!   pset, descriptive bolted/welded connections as
+//!   `IfcMechanicalFastener`/`IfcFastener`/`IfcPlate` +
+//!   `IfcRelConnectsWithRealizingElements` + `SanadSteelConnection`
+//!   pset. Descriptive only — no capacity/code claim is exported.
 //! - SA-105 MEP: pipe/duct/cable-carrier segments (above) grouped
 //!   per system into `IfcDistributionSystem` +
 //!   `IfcRelAssignsToGroup` (predefined type from the system:
@@ -1066,6 +1074,446 @@ impl Writer {
                         ),
                     );
                 }
+            }
+        }
+
+        // SA-106 rebar / steel members / descriptive connections.
+        self.export_structure(project, &entity_by_index, &storeys, &default_storey_key);
+    }
+
+
+    /// SA-106: rebar sets as IfcReinforcingBar (swept-disk bar
+    /// geometry, capped; full quantities in the SanadRebarSet pset),
+    /// steel members as IfcBeam/IfcColumn/IfcMember with parametric
+    /// profile definitions, and descriptive connections as
+    /// IfcMechanicalFastener (bolt) / IfcFastener (weld) / IfcPlate
+    /// joined by IfcRelConnectsWithRealizingElements. No capacity or
+    /// code claim is exported — psets carry the user inputs verbatim
+    /// so Sanad can re-import them.
+    fn export_structure(
+        &mut self,
+        project: &Project,
+        entity_by_index: &BTreeMap<usize, usize>,
+        storeys: &BTreeMap<String, StoreyInfo>,
+        default_storey_key: &str,
+    ) {
+        use sanad_core::structure::SectionShape;
+        let report = project.structure_report();
+        if report.rebar_sets.is_empty()
+            && report.steel_members.is_empty()
+            && report.connections.is_empty()
+        {
+            return;
+        }
+        let mut contained_objects: Vec<usize> = Vec::new();
+        let text = |v: &str| ParameterValue::Text(v.to_string());
+        let num = ParameterValue::Number;
+
+        // --- rebar sets ---
+        for (set, computed) in project.rebar_sets().iter().zip(report.rebar_sets.iter()) {
+            let mut solids = Vec::new();
+            for segment in computed.segments.iter().take(100) {
+                let a = self.point3(segment[0][0], segment[0][1], segment[0][2]);
+                let b = self.point3(segment[1][0], segment[1][1], segment[1][2]);
+                let directrix = self.add("IFCPOLYLINE", refs(&[a, b]));
+                solids.push(self.add(
+                    "IFCSWEPTDISKSOLID",
+                    format!(
+                        "#{directrix},{},$,$,$",
+                        step_real(computed.diameter_mm / 2000.0)
+                    ),
+                ));
+            }
+            let shape = if solids.is_empty() {
+                "$".to_string()
+            } else {
+                format!("#{}", self.body_shape_items(&solids))
+            };
+            let placement = self.placement(None, (0.0, 0.0, 0.0), None);
+            let predefined = if computed.role == "stirrup_tie" {
+                ".LIGATURE."
+            } else {
+                ".MAIN."
+            };
+            let grade = if computed.steel_grade.trim().is_empty() {
+                "$".to_string()
+            } else {
+                step_string(&computed.steel_grade)
+            };
+            let entity = self.add(
+                "IFCREINFORCINGBAR",
+                format!(
+                    "{},#{},{},'Sanad Arc rebar set (descriptive, not code design)',$,#{placement},{shape},{},{},{},{},{},{predefined},.NOTDEFINED.",
+                    self.gid(set.id.value()),
+                    self.owner,
+                    step_string(&computed.name),
+                    step_string(&computed.name),
+                    grade,
+                    step_real(computed.diameter_mm / 1000.0),
+                    step_real(
+                        std::f64::consts::PI * (computed.diameter_mm / 1000.0).powi(2) / 4.0
+                    ),
+                    step_real(computed.bar_length_m),
+                ),
+            );
+            contained_objects.push(entity);
+            let mut params = Parameters::new();
+            params.insert("host_name".into(), text(&computed.host_name));
+            params.insert("host_kind".into(), text(&computed.host_kind));
+            params.insert("role".into(), text(&computed.role));
+            params.insert("shape".into(), text(&computed.shape));
+            params.insert("diameter_mm".into(), num(computed.diameter_mm));
+            params.insert("spacing_mm".into(), num(set.spacing_mm.unwrap_or(0.0)));
+            params.insert(
+                "explicit_count".into(),
+                num(set.count.map(|n| n as f64).unwrap_or(0.0)),
+            );
+            params.insert("cover_mm".into(), num(computed.cover_mm));
+            params.insert("hook_mm".into(), num(computed.hook_mm));
+            params.insert("layers".into(), num(computed.layers as f64));
+            params.insert("layer_pitch_mm".into(), num(set.layer_pitch_mm));
+            params.insert("density_kg_m3".into(), num(computed.density_kg_m3));
+            params.insert("steel_grade".into(), text(&computed.steel_grade));
+            params.insert("bar_count".into(), num(computed.count as f64));
+            params.insert("bar_length_m".into(), num(computed.bar_length_m));
+            params.insert("total_mass_kg".into(), num(computed.total_mass_kg));
+            if let Some(pset) =
+                self.property_set(set.id.value(), "pset:rebar", "SanadRebarSet", &params)
+            {
+                self.rel_defines_by_properties(set.id.value(), "rel:pset-rebar", entity, pset);
+            }
+            // Host aggregation: the set belongs to its concrete host.
+            if let Some(host_entity) = project
+                .elements()
+                .iter()
+                .position(|e| e.id() == set.host)
+                .and_then(|i| entity_by_index.get(&i).copied())
+            {
+                self.aggregate(set.id.value(), "rel:host-rebar", host_entity, &[entity]);
+            }
+        }
+
+        // --- steel members ---
+        let mut member_entities: BTreeMap<String, usize> = BTreeMap::new();
+        for member in &report.steel_members {
+            let section = &member.section;
+            let (d, w, tw, tf, t, dia) = (
+                section.depth_mm / 1000.0,
+                section.width_mm / 1000.0,
+                section.web_mm / 1000.0,
+                section.flange_mm / 1000.0,
+                section.thickness_mm / 1000.0,
+                section.diameter_mm / 1000.0,
+            );
+            let profile_pos = |writer: &mut Self, x: f64, y: f64| {
+                let loc = writer.point2(x, y);
+                writer.add("IFCAXIS2PLACEMENT2D", format!("#{loc},$"))
+            };
+            let profile = match section.shape {
+                SectionShape::I => {
+                    let pos = profile_pos(self, 0.0, 0.0);
+                    self.add(
+                        "IFCISHAPEPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{},{},{},$,$,$",
+                            step_string(&section.name),
+                            step_real(w),
+                            step_real(d),
+                            step_real(tw),
+                            step_real(tf)
+                        ),
+                    )
+                }
+                SectionShape::Channel => {
+                    let pos = profile_pos(self, -w / 2.0, 0.0);
+                    self.add(
+                        "IFCUSHAPEPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{},{},{},$,$,$",
+                            step_string(&section.name),
+                            step_real(d),
+                            step_real(w),
+                            step_real(tw),
+                            step_real(tf)
+                        ),
+                    )
+                }
+                SectionShape::Angle => {
+                    let pos = profile_pos(self, -w / 2.0, -d / 2.0);
+                    self.add(
+                        "IFCLSHAPEPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{},{},$,$,$",
+                            step_string(&section.name),
+                            step_real(d),
+                            step_real(w),
+                            step_real(t)
+                        ),
+                    )
+                }
+                SectionShape::Tee => {
+                    let pos = profile_pos(self, 0.0, -d / 2.0);
+                    self.add(
+                        "IFCTSHAPEPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{},{},{},$,$,$,$,$",
+                            step_string(&section.name),
+                            step_real(d),
+                            step_real(w),
+                            step_real(tw),
+                            step_real(tf)
+                        ),
+                    )
+                }
+                SectionShape::RectangularHollow => {
+                    let pos = profile_pos(self, 0.0, 0.0);
+                    self.add(
+                        "IFCRECTANGLEHOLLOWPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{},{},$,$",
+                            step_string(&section.name),
+                            step_real(w),
+                            step_real(d),
+                            step_real(t)
+                        ),
+                    )
+                }
+                SectionShape::CircularHollow => {
+                    let pos = profile_pos(self, 0.0, 0.0);
+                    self.add(
+                        "IFCCIRCLEHOLLOWPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{},{}",
+                            step_string(&section.name),
+                            step_real(dia / 2.0),
+                            step_real(t)
+                        ),
+                    )
+                }
+                SectionShape::FlatPlate => self.rect_profile(w, t, (0.0, 0.0)),
+                SectionShape::RoundBar => {
+                    let pos = profile_pos(self, 0.0, 0.0);
+                    self.add(
+                        "IFCCIRCLEPROFILEDEF",
+                        format!(
+                            ".AREA.,{},#{pos},{}",
+                            step_string(&section.name),
+                            step_real(dia / 2.0)
+                        ),
+                    )
+                }
+            };
+            // Solid position: local Z along the member axis, local X
+            // horizontal across it (profile width), so the profile
+            // depth stays vertical for horizontal members.
+            let axis = [
+                (member.end[0] - member.start[0]) / member.length_m,
+                (member.end[1] - member.start[1]) / member.length_m,
+                (member.end[2] - member.start[2]) / member.length_m,
+            ];
+            let mut x_dir = [-axis[1], axis[0], 0.0];
+            let x_len = (x_dir[0] * x_dir[0] + x_dir[1] * x_dir[1]).sqrt();
+            if x_len < 1e-6 {
+                x_dir = [1.0, 0.0, 0.0];
+            } else {
+                x_dir = [x_dir[0] / x_len, x_dir[1] / x_len, 0.0];
+            }
+            let roll = member.rotation_deg.to_radians();
+            if roll.abs() > 1e-9 {
+                // Roll profile X around the axis (Rodrigues).
+                let y_dir = [
+                    axis[1] * x_dir[2] - axis[2] * x_dir[1],
+                    axis[2] * x_dir[0] - axis[0] * x_dir[2],
+                    axis[0] * x_dir[1] - axis[1] * x_dir[0],
+                ];
+                x_dir = [
+                    x_dir[0] * roll.cos() + y_dir[0] * roll.sin(),
+                    x_dir[1] * roll.cos() + y_dir[1] * roll.sin(),
+                    x_dir[2] * roll.cos() + y_dir[2] * roll.sin(),
+                ];
+            }
+            let pos = self.axis3(
+                (member.start[0], member.start[1], member.start[2]),
+                Some((axis[0], axis[1], axis[2])),
+                Some((x_dir[0], x_dir[1], x_dir[2])),
+            );
+            let shape = self.body_shape(profile, pos, member.length_m);
+            let placement = self.placement(None, (0.0, 0.0, 0.0), None);
+            let (entity_name, predefined) = match member.role.as_str() {
+                "beam" => ("IFCBEAM", ".BEAM."),
+                "column" => ("IFCCOLUMN", ".COLUMN."),
+                "brace" => ("IFCMEMBER", ".BRACE."),
+                "truss_chord" => ("IFCMEMBER", ".CHORD."),
+                _ => ("IFCMEMBER", ".MEMBER."),
+            };
+            let entity = self.add(
+                entity_name,
+                format!(
+                    "{},#{},{},'Sanad Arc steel member (descriptive, not code design)',$,#{placement},#{shape},$,{predefined}",
+                    self.gid(member.id.value()),
+                    self.owner,
+                    step_string(&member.name),
+                ),
+            );
+            contained_objects.push(entity);
+            member_entities.insert(member.id.value().to_string(), entity);
+            let mut params = Parameters::new();
+            params.insert("role".into(), text(&member.role));
+            params.insert("section_shape".into(), text(section.shape.tag()));
+            params.insert("section_name".into(), text(&section.name));
+            params.insert("depth_mm".into(), num(section.depth_mm));
+            params.insert("width_mm".into(), num(section.width_mm));
+            params.insert("web_mm".into(), num(section.web_mm));
+            params.insert("flange_mm".into(), num(section.flange_mm));
+            params.insert("thickness_mm".into(), num(section.thickness_mm));
+            params.insert("diameter_mm".into(), num(section.diameter_mm));
+            params.insert("start_x".into(), num(member.start[0]));
+            params.insert("start_y".into(), num(member.start[1]));
+            params.insert("start_z".into(), num(member.start[2]));
+            params.insert("end_x".into(), num(member.end[0]));
+            params.insert("end_y".into(), num(member.end[1]));
+            params.insert("end_z".into(), num(member.end[2]));
+            params.insert("rotation_deg".into(), num(member.rotation_deg));
+            params.insert("area_mm2".into(), num(member.properties.area_mm2));
+            params.insert("ix_mm4".into(), num(member.properties.ix_mm4));
+            params.insert("iy_mm4".into(), num(member.properties.iy_mm4));
+            params.insert("mass_kg".into(), num(member.mass_kg));
+            if let Some(pset) = self.property_set(
+                member.id.value(),
+                "pset:steel-member",
+                "SanadSteelMember",
+                &params,
+            ) {
+                self.rel_defines_by_properties(
+                    member.id.value(),
+                    "rel:pset-steel-member",
+                    entity,
+                    pset,
+                );
+            }
+        }
+
+        // --- descriptive connections ---
+        for connection in &report.connections {
+            let mut realizing: Vec<usize> = Vec::new();
+            let placement = self.placement(
+                None,
+                (connection.position[0], connection.position[1], connection.position[2]),
+                None,
+            );
+            if connection.bolt_count > 0 {
+                realizing.push(self.add(
+                    "IFCMECHANICALFASTENER",
+                    format!(
+                        "{},#{},{},'Sanad Arc bolted connection (descriptive, no capacity checked)',$,#{placement},$,$,.BOLT.,{},$",
+                        self.gid(derived(connection.id.value(), "bolts")),
+                        self.owner,
+                        step_string(&format!("{} bolts", connection.name)),
+                        step_real(connection.bolt_diameter_mm / 1000.0),
+                    ),
+                ));
+            }
+            if connection.weld_length_mm > 0.0 {
+                realizing.push(self.add(
+                    "IFCFASTENER",
+                    format!(
+                        "{},#{},{},'Sanad Arc welded connection (descriptive, no capacity checked)',$,#{placement},$,$,.WELD.",
+                        self.gid(derived(connection.id.value(), "weld")),
+                        self.owner,
+                        step_string(&format!("{} weld", connection.name)),
+                    ),
+                ));
+            }
+            if connection.plate_thickness_mm > 0.0 {
+                let profile = self.rect_profile(
+                    connection.plate_width_mm / 1000.0,
+                    connection.plate_length_mm / 1000.0,
+                    (0.0, 0.0),
+                );
+                let pos = self.identity_solid_position((0.0, 0.0, 0.0));
+                let shape = self.body_shape(
+                    profile,
+                    pos,
+                    connection.plate_thickness_mm / 1000.0,
+                );
+                realizing.push(self.add(
+                    "IFCPLATE",
+                    format!(
+                        "{},#{},{},'Sanad Arc connection plate (descriptive)',$,#{placement},#{shape},$,.SHEET.",
+                        self.gid(derived(connection.id.value(), "plate")),
+                        self.owner,
+                        step_string(&format!("{} plate", connection.name)),
+                    ),
+                ));
+            }
+            contained_objects.extend(realizing.iter().copied());
+            let mut params = Parameters::new();
+            params.insert("kind".into(), text(&connection.kind));
+            params.insert("a_name".into(), text(&connection.a_name));
+            params.insert(
+                "b_name".into(),
+                text(connection.b_name.as_deref().unwrap_or("")),
+            );
+            params.insert("position_x".into(), num(connection.position[0]));
+            params.insert("position_y".into(), num(connection.position[1]));
+            params.insert("position_z".into(), num(connection.position[2]));
+            params.insert("bolt_count".into(), num(connection.bolt_count as f64));
+            params.insert("bolt_diameter_mm".into(), num(connection.bolt_diameter_mm));
+            params.insert("bolt_grade".into(), text(&connection.bolt_grade));
+            params.insert("plate_thickness_mm".into(), num(connection.plate_thickness_mm));
+            params.insert("plate_width_mm".into(), num(connection.plate_width_mm));
+            params.insert("plate_length_mm".into(), num(connection.plate_length_mm));
+            params.insert("weld_type".into(), text(&connection.weld_type));
+            params.insert("weld_size_mm".into(), num(connection.weld_size_mm));
+            params.insert("weld_length_mm".into(), num(connection.weld_length_mm));
+            params.insert("note".into(), text(&connection.note));
+            if let (Some(pset), Some(first)) = (
+                self.property_set(
+                    connection.id.value(),
+                    "pset:steel-connection",
+                    "SanadSteelConnection",
+                    &params,
+                ),
+                realizing.first(),
+            ) {
+                self.rel_defines_by_properties(
+                    connection.id.value(),
+                    "rel:pset-steel-connection",
+                    *first,
+                    pset,
+                );
+            }
+            if let (Some(a_entity), Some(b_entity)) = (
+                member_entities.get(&connection.a.value().to_string()),
+                connection
+                    .b
+                    .and_then(|b| member_entities.get(&b.value().to_string())),
+            ) {
+                self.add(
+                    "IFCRELCONNECTSWITHREALIZINGELEMENTS",
+                    format!(
+                        "{},#{},{},'Descriptive connection (no capacity checked)',$,#{a_entity},#{b_entity},{},$",
+                        self.gid(derived(connection.id.value(), "rel:connects")),
+                        self.owner,
+                        step_string(&connection.name),
+                        refs(&realizing),
+                    ),
+                );
+            }
+        }
+
+        if !contained_objects.is_empty() {
+            if let Some(storey) = storeys.get(default_storey_key) {
+                self.add(
+                    "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+                    format!(
+                        "{},#{},$,$,{},#{}",
+                        self.gid(derived(project.id(), "rel:contained-structure")),
+                        self.owner,
+                        refs(&contained_objects),
+                        storey.entity
+                    ),
+                );
             }
         }
     }

@@ -235,6 +235,8 @@ export type ProjectState = {
   disciplines?: DisciplineComputedState[];
   /** SA-105 MEP network report (core-computed). */
   mep?: MepReportState;
+  /** SA-106 rebar/BBS + steel sections/members/connections. */
+  structure?: StructureReportState;
   warnings?: { code: string; severity: string; element_id: string;
     element_name: string; message: string }[];
 };
@@ -289,6 +291,53 @@ export type MepReportState = {
   warnings: { code: string; element_id: string | null; message: string }[];
   connections: { id: string; a: string; a_port: string; b: string; b_port: string }[];
   connect_tolerance_m: number;
+  note: string;
+};
+/** SA-106 structure report (descriptive only, not code design). */
+export type SteelSectionState = {
+  shape: string; name: string; depth_mm: number; width_mm: number;
+  web_mm: number; flange_mm: number; thickness_mm: number; diameter_mm: number;
+};
+export type SectionPropertiesState = {
+  area_mm2: number; centroid_x_mm: number; centroid_y_mm: number;
+  ix_mm4: number; iy_mm4: number; sx_mm3: number; sy_mm3: number;
+  rx_mm: number; ry_mm: number; mass_per_m_kg: number;
+  outline_m: [number, number][];
+};
+export type RebarSetState = {
+  id: string; host: string; host_name: string; host_kind: string;
+  name: string; role: string; shape: string; diameter_mm: number;
+  spacing_mm: number | null; actual_spacing_mm: number | null;
+  cover_mm: number; hook_mm: number; layers: number; count: number;
+  bar_length_m: number; total_length_m: number; unit_mass_kg_m: number;
+  total_mass_kg: number; density_kg_m3: number; steel_grade: string;
+  segments: [[number, number, number], [number, number, number]][];
+  segments_truncated: boolean;
+};
+export type StructureReportState = {
+  rebar_sets: RebarSetState[];
+  bbs: { mark: string; host_name: string; role: string; shape: string;
+    diameter_mm: number; count: number; length_each_m: number;
+    total_length_m: number; unit_mass_kg_m: number; total_mass_kg: number }[];
+  steel_catalog: { section: SteelSectionState;
+    properties: SectionPropertiesState }[];
+  steel_members: { id: string; name: string; role: string;
+    section: SteelSectionState; properties: SectionPropertiesState;
+    start: [number, number, number]; end: [number, number, number];
+    length_m: number; mass_kg: number; rotation_deg: number }[];
+  connections: { id: string; name: string; kind: string; a: string;
+    a_name: string; b: string | null; b_name: string | null;
+    position: [number, number, number]; bolt_count: number;
+    bolt_diameter_mm: number; bolt_grade: string;
+    plate_thickness_mm: number; plate_width_mm: number;
+    plate_length_mm: number; plate_mass_kg: number; weld_type: string;
+    weld_size_mm: number; weld_length_mm: number;
+    distance_to_a_m: number; distance_to_b_m: number | null;
+    note: string }[];
+  rebar_total_mass_kg: number; rebar_total_length_m: number;
+  steel_total_mass_kg: number; total_bolts: number;
+  total_weld_length_m: number;
+  warnings: { code: string; entity_id: string | null; message: string }[];
   note: string;
 };
 export type QuantityTotal = {
@@ -353,9 +402,11 @@ export type StateDelta = {
   name?: string;
   warnings?: { replace: ProjectState['warnings'] };
   mep?: { replace: ProjectState['mep'] };
+  structure?: { replace: ProjectState['structure'] };
   [field: string]: StateDeltaEntry | boolean | string | null
     | { replace: ProjectState['warnings'] }
-    | { replace: ProjectState['mep'] } | undefined;
+    | { replace: ProjectState['mep'] }
+    | { replace: ProjectState['structure'] } | undefined;
 };
 export type CoreResponse = {
   contract_version: number;

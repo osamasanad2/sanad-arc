@@ -28,6 +28,7 @@ use crate::bim::{
 };
 use crate::mesh::{MeshVertex, MAX_MESH_FACES, MAX_MESH_VERTICES};
 use crate::model::ElementId;
+use crate::structure::{RebarSet, SteelConnection, SteelMember};
 use crate::sevc::sha256_hex;
 use crate::units::{Angle, Length, Quantity};
 
@@ -74,6 +75,13 @@ pub struct ImportPlan {
     pub materials: Vec<Material>,
     pub types: Vec<ElementType>,
     pub elements: Vec<ImportedElement>,
+    /// SA-106 structure entities recovered from Sanad IFC psets.
+    #[serde(default)]
+    pub rebar_sets: Vec<RebarSet>,
+    #[serde(default)]
+    pub steel_members: Vec<SteelMember>,
+    #[serde(default)]
+    pub steel_connections: Vec<SteelConnection>,
     pub report: ImportReport,
 }
 
@@ -218,7 +226,21 @@ pub fn parse_import(
             .entry(element.kind.tag().to_string())
             .or_default() += 1;
     }
-    if plan.elements.is_empty() {
+    if !plan.rebar_sets.is_empty() {
+        *plan.report.by_kind.entry("rebar_set".into()).or_default() += plan.rebar_sets.len();
+    }
+    if !plan.steel_members.is_empty() {
+        *plan.report.by_kind.entry("steel_member".into()).or_default() += plan.steel_members.len();
+    }
+    if !plan.steel_connections.is_empty() {
+        *plan.report.by_kind.entry("steel_connection".into()).or_default() +=
+            plan.steel_connections.len();
+    }
+    if plan.elements.is_empty()
+        && plan.rebar_sets.is_empty()
+        && plan.steel_members.is_empty()
+        && plan.steel_connections.is_empty()
+    {
         return Err(format!(
             "import.no_geometry: no importable elements found in {source_name}. {}",
             plan.report
@@ -239,6 +261,9 @@ pub(crate) struct PlanBuilder {
     pub materials: Vec<Material>,
     pub types: Vec<ElementType>,
     pub elements: Vec<ImportedElement>,
+    pub rebar_sets: Vec<RebarSet>,
+    pub steel_members: Vec<SteelMember>,
+    pub steel_connections: Vec<SteelConnection>,
     pub report: ImportReport,
     level_id: LevelId,
     default_level_id: LevelId,
@@ -268,6 +293,9 @@ impl PlanBuilder {
             materials: Vec::new(),
             types: Vec::new(),
             elements: Vec::new(),
+            rebar_sets: Vec::new(),
+            steel_members: Vec::new(),
+            steel_connections: Vec::new(),
             report: ImportReport::default(),
             level_id,
             default_level_id: level_id,
@@ -437,6 +465,9 @@ impl PlanBuilder {
             materials: self.materials,
             types: self.types,
             elements: self.elements,
+            rebar_sets: self.rebar_sets,
+            steel_members: self.steel_members,
+            steel_connections: self.steel_connections,
             report: self.report,
         }
     }

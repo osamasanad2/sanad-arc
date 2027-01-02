@@ -55,5 +55,15 @@ export function applyStateDelta(
   }
   if (delta.warnings) next.warnings = delta.warnings.replace;
   if (delta.mep) next.mep = delta.mep.replace;
+  if (delta.structure?.replace) {
+    // SA-106: delta payloads omit the static steel catalog; keep
+    // the one from the first full state.
+    next.structure = {
+      ...delta.structure.replace,
+      steel_catalog: delta.structure.replace.steel_catalog?.length
+        ? delta.structure.replace.steel_catalog
+        : (prev.structure?.steel_catalog ?? []),
+    };
+  }
   return next;
 }

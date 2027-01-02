@@ -541,7 +541,35 @@ impl IfcImporter {
                 }
             }
         }
+        // SA-106: structure entities are recovered in a dedicated
+        // pass (import_structure); skip them here so steel beams do
+        // not also become concrete beams / meshes.
+        let connection_bases: std::collections::HashSet<String> = ids
+            .iter()
+            .filter(|id| self.has_pset(**id, "SanadSteelConnection"))
+            .map(|id| {
+                let name = self.name_of(*id, &self.entities[id]);
+                [" bolts", " weld", " plate"]
+                    .iter()
+                    .find_map(|suffix| name.strip_suffix(suffix).map(str::to_string))
+                    .unwrap_or(name)
+            })
+            .collect();
+        let is_structure_entity = |importer: &Self, id: usize| {
+            let kind = importer.entities[&id].kind.as_str();
+            matches!(kind, "IFCREINFORCINGBAR" | "IFCFASTENER" | "IFCMECHANICALFASTENER")
+                || importer.has_pset(id, "SanadSteelMember")
+                || importer.has_pset(id, "SanadSteelConnection")
+                || (kind == "IFCPLATE"
+                    && connection_bases.iter().any(|base| {
+                        importer.name_of(id, &importer.entities[&id])
+                            == format!("{base} plate")
+                    }))
+        };
         for id in &ids {
+            if is_structure_entity(self, *id) {
+                continue;
+            }
             let kind = self.entities[id].kind.clone();
             match kind.as_str() {
                 "IFCWALL" | "IFCWALLSTANDARDCASE" | "IFCCURTAINWALL" | "IFCDOOR"
@@ -571,8 +599,9 @@ impl IfcImporter {
                 self.import_wall_opening(*id, &wall_geometry);
             }
         }
+        self.import_structure();
         self.builder.report.guidance.push(
-            "IFC import: walls (incl. curtain walls)/slabs/roofs/ceilings/columns/beams/doors/windows/openings/spaces are editable BIM, with compound material layer sets preserved as assembly layers; other geometry-bearing products are editable Mesh. Check the unmapped list for anything not carried over."
+            "IFC import: walls (incl. curtain walls)/slabs/roofs/ceilings/columns/beams/doors/windows/openings/spaces are editable BIM, with compound material layer sets preserved as assembly layers; other geometry-bearing products are editable Mesh; Sanad rebar sets/steel members/descriptive connections are recovered from their property sets. Check the unmapped list for anything not carried over."
                 .into(),
         );
     }
@@ -1256,6 +1285,278 @@ impl IfcImporter {
             merge(&mut params, props, false);
         }
         params
+    }
+
+
+    fn has_pset(&self, id: usize, name: &str) -> bool {
+        self.property_sets
+            .get(&id)
+            .map(|props| props.iter().any(|(pset, _, _)| pset == name))
+            .unwrap_or(false)
+    }
+
+    fn pset_map(
+        &self,
+        id: usize,
+        name: &str,
+    ) -> std::collections::BTreeMap<String, ParameterValue> {
+        self.property_sets
+            .get(&id)
+            .map(|props| {
+                props
+                    .iter()
+                    .filter(|(pset, _, _)| pset == name)
+                    .map(|(_, key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// SA-106: recover rebar sets / steel members / descriptive
+    /// connections from Sanad IFC property sets (the exporter writes
+    /// the user inputs verbatim). Foreign reinforcing bars/fasteners
+    /// without a Sanad pset are reported unmapped with the reason —
+    /// a host/member is never guessed.
+    fn import_structure(&mut self) {
+        use crate::structure::{
+            BarShape, ConnectionKind, RebarRole, RebarSet, RebarSetId, SectionShape,
+            SteelConnection, SteelConnectionId, SteelMember, SteelMemberId, SteelMemberRole,
+            SteelSection, WeldType,
+        };
+        let text = |map: &std::collections::BTreeMap<String, ParameterValue>, key: &str| {
+            match map.get(key) {
+                Some(ParameterValue::Text(v)) => v.clone(),
+                _ => String::new(),
+            }
+        };
+        let num = |map: &std::collections::BTreeMap<String, ParameterValue>, key: &str| {
+            match map.get(key) {
+                Some(ParameterValue::Number(v)) => *v,
+                Some(ParameterValue::Length(q)) => q.value(),
+                _ => 0.0,
+            }
+        };
+        let ids: Vec<usize> = self.entities.keys().copied().collect();
+
+        // Steel members first (connections reference them by name).
+        for id in &ids {
+            if !self.has_pset(*id, "SanadSteelMember") {
+                continue;
+            }
+            let entity = self.entities[id].clone();
+            let map = self.pset_map(*id, "SanadSteelMember");
+            let shape = match text(&map, "section_shape").as_str() {
+                "channel" => SectionShape::Channel,
+                "angle" => SectionShape::Angle,
+                "tee" => SectionShape::Tee,
+                "rectangular_hollow" => SectionShape::RectangularHollow,
+                "circular_hollow" => SectionShape::CircularHollow,
+                "flat_plate" => SectionShape::FlatPlate,
+                "round_bar" => SectionShape::RoundBar,
+                _ => SectionShape::I,
+            };
+            let role = match text(&map, "role").as_str() {
+                "column" => SteelMemberRole::Column,
+                "brace" => SteelMemberRole::Brace,
+                "truss_chord" => SteelMemberRole::TrussChord,
+                "generic" => SteelMemberRole::Generic,
+                _ => SteelMemberRole::Beam,
+            };
+            self.builder.steel_members.push(SteelMember {
+                id: SteelMemberId::new(import_id(
+                    &self.namespace,
+                    &format!("steel_member:{id}"),
+                )),
+                name: self.name_of(*id, &entity),
+                role,
+                section: SteelSection {
+                    shape,
+                    name: text(&map, "section_name"),
+                    depth_mm: num(&map, "depth_mm"),
+                    width_mm: num(&map, "width_mm"),
+                    web_mm: num(&map, "web_mm"),
+                    flange_mm: num(&map, "flange_mm"),
+                    thickness_mm: num(&map, "thickness_mm"),
+                    diameter_mm: num(&map, "diameter_mm"),
+                },
+                start: pt(num(&map, "start_x"), num(&map, "start_y")),
+                end: pt(num(&map, "end_x"), num(&map, "end_y")),
+                start_z: num(&map, "start_z"),
+                end_z: num(&map, "end_z"),
+                rotation_deg: num(&map, "rotation_deg"),
+                density_kg_m3: None,
+            });
+        }
+
+        // Rebar sets: host matched by unique imported element name.
+        for id in &ids {
+            if self.entities[id].kind != "IFCREINFORCINGBAR" {
+                continue;
+            }
+            let entity = self.entities[id].clone();
+            let name = self.name_of(*id, &entity);
+            if !self.has_pset(*id, "SanadRebarSet") {
+                self.unmapped(
+                    &entity,
+                    name,
+                    "reinforcing bar without a SanadRebarSet property set: host element and spacing cannot be recovered without guessing",
+                );
+                continue;
+            }
+            let map = self.pset_map(*id, "SanadRebarSet");
+            let host_name = text(&map, "host_name");
+            let hosts: Vec<ElementId> = self
+                .builder
+                .elements
+                .iter()
+                .filter(|e| e.name == host_name)
+                .map(|e| e.id)
+                .collect();
+            if hosts.len() != 1 {
+                self.unmapped(
+                    &entity,
+                    name,
+                    &format!(
+                        "rebar host '{host_name}' matched {} imported elements (need exactly one)",
+                        hosts.len()
+                    ),
+                );
+                continue;
+            }
+            let role = match text(&map, "role").as_str() {
+                "stirrup_tie" => RebarRole::StirrupTie,
+                "mesh_x" => RebarRole::MeshX,
+                "mesh_y" => RebarRole::MeshY,
+                "vertical" => RebarRole::Vertical,
+                "horizontal" => RebarRole::Horizontal,
+                "distribution" => RebarRole::Distribution,
+                _ => RebarRole::Longitudinal,
+            };
+            let shape = match text(&map, "shape").as_str() {
+                "l" => BarShape::L,
+                "u" => BarShape::U,
+                "closed_stirrup" => BarShape::ClosedStirrup,
+                _ => BarShape::Straight,
+            };
+            let spacing = num(&map, "spacing_mm");
+            let explicit = num(&map, "explicit_count");
+            let bar_count = num(&map, "bar_count");
+            self.builder.rebar_sets.push(RebarSet {
+                id: RebarSetId::new(import_id(&self.namespace, &format!("rebar_set:{id}"))),
+                host: hosts[0],
+                name,
+                role,
+                shape,
+                diameter_mm: num(&map, "diameter_mm"),
+                spacing_mm: if spacing > 0.0 { Some(spacing) } else { None },
+                count: if explicit > 0.0 {
+                    Some(explicit as u32)
+                } else if spacing <= 0.0 && bar_count > 0.0 {
+                    Some(bar_count as u32)
+                } else {
+                    None
+                },
+                cover_mm: num(&map, "cover_mm"),
+                hook_mm: num(&map, "hook_mm"),
+                layers: (num(&map, "layers") as u32).max(1),
+                layer_pitch_mm: {
+                    let pitch = num(&map, "layer_pitch_mm");
+                    if pitch > 0.0 { pitch } else { 50.0 }
+                },
+                density_kg_m3: {
+                    let density = num(&map, "density_kg_m3");
+                    if density > 0.0 { Some(density) } else { None }
+                },
+                steel_grade: text(&map, "steel_grade"),
+            });
+        }
+
+        // Descriptive connections (pset rides the first realizing
+        // entity; members matched by unique name).
+        for id in &ids {
+            if !self.has_pset(*id, "SanadSteelConnection") {
+                continue;
+            }
+            let entity = self.entities[id].clone();
+            let map = self.pset_map(*id, "SanadSteelConnection");
+            let member_by_name = |name: &str, builder: &PlanBuilder| {
+                let found: Vec<SteelMemberId> = builder
+                    .steel_members
+                    .iter()
+                    .filter(|m| m.name == name)
+                    .map(|m| m.id)
+                    .collect();
+                if found.len() == 1 {
+                    Some(found[0])
+                } else {
+                    None
+                }
+            };
+            let a_name = text(&map, "a_name");
+            let b_name = text(&map, "b_name");
+            let Some(a) = member_by_name(&a_name, &self.builder) else {
+                self.unmapped(
+                    &entity,
+                    self.name_of(*id, &entity),
+                    &format!("steel connection member '{a_name}' not found uniquely among imported steel members"),
+                );
+                continue;
+            };
+            let b = if b_name.trim().is_empty() {
+                None
+            } else {
+                match member_by_name(&b_name, &self.builder) {
+                    Some(b) => Some(b),
+                    None => {
+                        self.unmapped(
+                            &entity,
+                            self.name_of(*id, &entity),
+                            &format!("steel connection member '{b_name}' not found uniquely among imported steel members"),
+                        );
+                        continue;
+                    }
+                }
+            };
+            let kind = match text(&map, "kind").as_str() {
+                "welded" => ConnectionKind::Welded,
+                "bolted_and_welded" => ConnectionKind::BoltedAndWelded,
+                _ => ConnectionKind::Bolted,
+            };
+            let weld_type = match text(&map, "weld_type").as_str() {
+                "butt" => WeldType::Butt,
+                "plug" => WeldType::Plug,
+                _ => WeldType::Fillet,
+            };
+            // Connection name: strip the realizing-entity suffix.
+            let raw_name = self.name_of(*id, &entity);
+            let name = [" bolts", " weld", " plate"]
+                .iter()
+                .find_map(|suffix| raw_name.strip_suffix(suffix))
+                .unwrap_or(&raw_name)
+                .to_string();
+            self.builder.steel_connections.push(SteelConnection {
+                id: SteelConnectionId::new(import_id(
+                    &self.namespace,
+                    &format!("steel_connection:{id}"),
+                )),
+                name,
+                kind,
+                a,
+                b,
+                position: pt(num(&map, "position_x"), num(&map, "position_y")),
+                z: num(&map, "position_z"),
+                bolt_count: num(&map, "bolt_count") as u32,
+                bolt_diameter_mm: num(&map, "bolt_diameter_mm"),
+                bolt_grade: text(&map, "bolt_grade"),
+                plate_thickness_mm: num(&map, "plate_thickness_mm"),
+                plate_width_mm: num(&map, "plate_width_mm"),
+                plate_length_mm: num(&map, "plate_length_mm"),
+                weld_type,
+                weld_size_mm: num(&map, "weld_size_mm"),
+                weld_length_mm: num(&map, "weld_length_mm"),
+                note: text(&map, "note"),
+            });
+        }
     }
 
     fn unmapped(&mut self, entity: &Entity, name: String, reason: &str) {

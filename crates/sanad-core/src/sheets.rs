@@ -714,8 +714,80 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                 rows,
             ))
         }
+        // SA-106: bar bending schedule + steel member/connection
+        // quantities (descriptive, from the structure report).
+        "rebar" => {
+            let report = project.structure_report();
+            let rows = report
+                .bbs
+                .iter()
+                .map(|row| {
+                    vec![
+                        row.mark.clone(),
+                        row.host_name.clone(),
+                        row.role.clone(),
+                        row.shape.clone(),
+                        fmt(row.diameter_mm),
+                        row.count.to_string(),
+                        fmt(row.length_each_m),
+                        fmt(row.total_length_m),
+                        fmt(row.total_mass_kg),
+                    ]
+                })
+                .collect();
+            Ok(table(
+                "Bar Bending Schedule",
+                &[
+                    "Mark",
+                    "Host",
+                    "Role",
+                    "Shape",
+                    "Diameter (mm)",
+                    "Count",
+                    "Length Each (m)",
+                    "Total Length (m)",
+                    "Mass (kg)",
+                ],
+                rows,
+            ))
+        }
+        "steel" => {
+            let report = project.structure_report();
+            let mut rows: Vec<Vec<String>> = report
+                .steel_members
+                .iter()
+                .map(|member| {
+                    vec![
+                        member.name.clone(),
+                        member.role.clone(),
+                        member.section.name.clone(),
+                        fmt(member.length_m),
+                        fmt(member.properties.mass_per_m_kg),
+                        fmt(member.mass_kg),
+                    ]
+                })
+                .collect();
+            for connection in &report.connections {
+                rows.push(vec![
+                    connection.name.clone(),
+                    connection.kind.clone(),
+                    format!(
+                        "{} bolts / {} mm weld",
+                        connection.bolt_count, connection.weld_length_mm
+                    ),
+                    "—".into(),
+                    "—".into(),
+                    fmt(connection.plate_mass_kg),
+                ]);
+            }
+            Ok(table(
+                "Steel Schedule",
+                &["Name", "Role/Kind", "Section", "Length (m)", "Mass/m (kg)", "Mass (kg)"],
+                rows,
+            ))
+        }
         other => Err(format!(
-            "sheet.unknown_schedule: '{other}' (walls|doors|windows|openings|components|rooms|materials|elements)"
+            "sheet.unknown_schedule: '{other}' (walls|doors|windows|openings|components|rooms|materials|elements|rebar|steel)"
         )),
     }
 }

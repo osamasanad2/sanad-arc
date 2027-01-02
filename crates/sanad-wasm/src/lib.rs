@@ -451,6 +451,58 @@ enum CommandDto {
     DeleteConstraint {
         id: Uuid,
     },
+    // Additive within contract v1 (SA-105 MEP networks).
+    AddMepRoute {
+        ids: Vec<Uuid>,
+        name: String,
+        type_id: Uuid,
+        level: Uuid,
+        system: sanad_core::mep::MepSystem,
+        points: Vec<Point2>,
+        elevation_offset: f64,
+        #[serde(default)]
+        slope_percent: f64,
+        #[serde(default)]
+        velocity_limit_mps: Option<f64>,
+    },
+    ConnectMep {
+        id: Uuid,
+        a: Uuid,
+        a_port: sanad_core::mep::MepPort,
+        b: Uuid,
+        b_port: sanad_core::mep::MepPort,
+    },
+    DisconnectMep {
+        id: Uuid,
+    },
+    // Additive within contract v1 (SA-106 rebar/steel/connections).
+    AddRebarSet {
+        set: sanad_core::structure::RebarSet,
+    },
+    UpdateRebarSet {
+        set: sanad_core::structure::RebarSet,
+    },
+    RemoveRebarSet {
+        id: Uuid,
+    },
+    AddSteelMember {
+        member: sanad_core::structure::SteelMember,
+    },
+    UpdateSteelMember {
+        member: sanad_core::structure::SteelMember,
+    },
+    RemoveSteelMember {
+        id: Uuid,
+    },
+    AddSteelConnection {
+        connection: sanad_core::structure::SteelConnection,
+    },
+    UpdateSteelConnection {
+        connection: sanad_core::structure::SteelConnection,
+    },
+    RemoveSteelConnection {
+        id: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
@@ -876,6 +928,62 @@ impl From<CommandDto> for Command {
             CommandDto::DeleteConstraint { id } => Command::DeleteConstraint {
                 id: sanad_core::constraints::ConstraintId::new(id),
             },
+            CommandDto::AddMepRoute {
+                ids,
+                name,
+                type_id,
+                level,
+                system,
+                points,
+                elevation_offset,
+                slope_percent,
+                velocity_limit_mps,
+            } => Command::AddMepRoute {
+                ids: ids.into_iter().map(ElementId::new).collect(),
+                name,
+                type_id: TypeId::new(type_id),
+                level: LevelId::new(level),
+                system,
+                points,
+                elevation_offset,
+                slope_percent,
+                velocity_limit_mps,
+            },
+            CommandDto::ConnectMep {
+                id,
+                a,
+                a_port,
+                b,
+                b_port,
+            } => Command::ConnectMep {
+                id: sanad_core::mep::MepConnectionId::new(id),
+                a: ElementId::new(a),
+                a_port,
+                b: ElementId::new(b),
+                b_port,
+            },
+            CommandDto::DisconnectMep { id } => Command::DisconnectMep {
+                id: sanad_core::mep::MepConnectionId::new(id),
+            },
+            CommandDto::AddRebarSet { set } => Command::AddRebarSet { set },
+            CommandDto::UpdateRebarSet { set } => Command::UpdateRebarSet { set },
+            CommandDto::RemoveRebarSet { id } => Command::RemoveRebarSet {
+                id: sanad_core::structure::RebarSetId::new(id),
+            },
+            CommandDto::AddSteelMember { member } => Command::AddSteelMember { member },
+            CommandDto::UpdateSteelMember { member } => Command::UpdateSteelMember { member },
+            CommandDto::RemoveSteelMember { id } => Command::RemoveSteelMember {
+                id: sanad_core::structure::SteelMemberId::new(id),
+            },
+            CommandDto::AddSteelConnection { connection } => {
+                Command::AddSteelConnection { connection }
+            }
+            CommandDto::UpdateSteelConnection { connection } => {
+                Command::UpdateSteelConnection { connection }
+            }
+            CommandDto::RemoveSteelConnection { id } => Command::RemoveSteelConnection {
+                id: sanad_core::structure::SteelConnectionId::new(id),
+            },
         }
     }
 }
@@ -933,6 +1041,10 @@ struct StateDto {
     /// SA-035 discipline catalog + computed instances.
     discipline_catalog: Vec<DisciplineCatalogEntry>,
     disciplines: Vec<DisciplineComputed>,
+    /// SA-105 MEP network report (systems/segments/fittings/flow).
+    mep: sanad_core::mep::MepReport,
+    /// SA-106 rebar/BBS + steel sections/members/connections report.
+    structure: sanad_core::structure::StructureReport,
     /// SA-047 engineering warnings (execute-but-warn).
     warnings: Vec<sanad_core::warnings::EngineeringWarning>,
 }
@@ -1917,6 +2029,31 @@ fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde
             delta.insert(field.to_string(), Value::Object(entry));
         }
     }
+    if base.get("mep") != next.get("mep") {
+        delta.insert(
+            "mep".into(),
+            json!({ "replace": next.get("mep").cloned().unwrap_or(Value::Null) }),
+        );
+    }
+    // SA-106: structure report replaces wholesale; the static steel
+    // catalog rides the first full state (client preserves it), so
+    // it is excluded from the comparison and the payload.
+    {
+        let strip_catalog = |v: Option<&Value>| {
+            let mut value = v.cloned().unwrap_or(Value::Null);
+            if let Some(object) = value.as_object_mut() {
+                object.remove("steel_catalog");
+            }
+            value
+        };
+        let next_structure = strip_catalog(next.get("structure"));
+        if strip_catalog(base.get("structure")) != next_structure {
+            delta.insert(
+                "structure".into(),
+                json!({ "replace": next_structure }),
+            );
+        }
+    }
     if base.get("warnings") != next.get("warnings") {
         delta.insert(
             "warnings".into(),
@@ -1984,6 +2121,14 @@ fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
             Vec::new()
         },
         disciplines: project.disciplines_computed(),
+        mep: project.mep_report(),
+        structure: {
+            let mut report = project.structure_report();
+            if !catalogs {
+                report.steel_catalog.clear();
+            }
+            report
+        },
         warnings: project.engineering_warnings(),
         room_tags: project.room_tags().to_vec(),
         constraints: project.constraints().to_vec(),

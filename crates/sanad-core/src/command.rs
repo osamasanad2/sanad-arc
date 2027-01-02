@@ -16,6 +16,9 @@ use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive
 use crate::mep::{build_route_elements, MepConnection, MepConnectionId, MepPort, MepSystem};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
+use crate::structure::{
+    RebarSet, RebarSetId, SteelConnection, SteelConnectionId, SteelMember, SteelMemberId,
+};
 use crate::units::{Angle, Length, Quantity};
 
 /// Outcome of validating a command before any mutation occurs.
@@ -496,6 +499,42 @@ pub enum Command {
     DisconnectMep {
         id: MepConnectionId,
     },
+    /// SA-106 add a rebar set hosted on a concrete element.
+    AddRebarSet {
+        set: RebarSet,
+    },
+    /// SA-106 replace a rebar set (same id).
+    UpdateRebarSet {
+        set: RebarSet,
+    },
+    /// SA-106 remove a rebar set by id.
+    RemoveRebarSet {
+        id: RebarSetId,
+    },
+    /// SA-106 add a steel member (parametric section, 3D axis).
+    AddSteelMember {
+        member: SteelMember,
+    },
+    /// SA-106 replace a steel member (same id).
+    UpdateSteelMember {
+        member: SteelMember,
+    },
+    /// SA-106 remove a steel member (its connections cascade away).
+    RemoveSteelMember {
+        id: SteelMemberId,
+    },
+    /// SA-106 add a descriptive bolted/welded connection record.
+    AddSteelConnection {
+        connection: SteelConnection,
+    },
+    /// SA-106 replace a descriptive connection record (same id).
+    UpdateSteelConnection {
+        connection: SteelConnection,
+    },
+    /// SA-106 remove a descriptive connection record by id.
+    RemoveSteelConnection {
+        id: SteelConnectionId,
+    },
 }
 
 /// Build every element a `BakeFlow` command would add, or the stable
@@ -687,6 +726,27 @@ fn baked_flow_elements(
 /// type references remapped), new definitions are added, then the
 /// imported elements. Returns the candidate and the remapped
 /// elements (for idempotent-replay comparison).
+/// SA-106: merge imported structure entities that are not present
+/// yet (idempotent re-import). Host/member references use the plan's
+/// deterministic element/member ids.
+fn merge_plan_structure(candidate: &mut Project, plan: &ImportPlan) {
+    for set in &plan.rebar_sets {
+        if !candidate.rebar_sets().iter().any(|x| x.id == set.id) {
+            candidate.add_rebar_set(set.clone());
+        }
+    }
+    for member in &plan.steel_members {
+        if !candidate.steel_members().iter().any(|x| x.id == member.id) {
+            candidate.add_steel_member(member.clone());
+        }
+    }
+    for connection in &plan.steel_connections {
+        if !candidate.steel_connections().iter().any(|x| x.id == connection.id) {
+            candidate.add_steel_connection(connection.clone());
+        }
+    }
+}
+
 fn import_candidate(
     project: &Project,
     plan: &ImportPlan,
@@ -694,7 +754,11 @@ fn import_candidate(
     if !project.is_initialized() {
         return Err("project.not_initialized: create a project before importing".into());
     }
-    if plan.elements.is_empty() {
+    if plan.elements.is_empty()
+        && plan.rebar_sets.is_empty()
+        && plan.steel_members.is_empty()
+        && plan.steel_connections.is_empty()
+    {
         return Err("import.empty: import plan contains no elements".into());
     }
     let mut candidate = project.clone();
@@ -975,6 +1039,8 @@ fn validate_candidate(project: &Project, mutate: impl FnOnce(&mut Project)) -> V
     mutate(&mut candidate);
     // SA-105: MEP connectors to removed elements cascade away.
     candidate.prune_mep_connections();
+    // SA-106: rebar sets / steel connections cascade the same way.
+    candidate.prune_structure();
     match candidate.validate() {
         Ok(()) => ValidationResult::Ok,
         Err(message) => invalid(message),
@@ -2334,8 +2400,16 @@ fn pin_guard(command: &Command, project: &Project) -> Option<ValidationResult> {
         | Command::DeleteConstraint { .. }
         | Command::AddMepRoute { .. }
         | Command::DisconnectMep { .. }
+        | Command::RemoveRebarSet { .. }
+        | Command::AddSteelMember { .. }
+        | Command::UpdateSteelMember { .. }
+        | Command::RemoveSteelMember { .. }
+        | Command::AddSteelConnection { .. }
+        | Command::UpdateSteelConnection { .. }
+        | Command::RemoveSteelConnection { .. }
         | Command::ImportBatch { .. } => Vec::new(),
         Command::ConnectMep { a, b, .. } => vec![*a, *b],
+        Command::AddRebarSet { set } | Command::UpdateRebarSet { set } => vec![set.host],
         Command::AddConstraint { kind, .. } => kind
             .edge()
             .map(|(_, driven)| vec![driven])
@@ -3365,27 +3439,28 @@ impl Command {
                     .iter()
                     .filter(|el| project.elements().iter().any(|e| e.id() == el.id()))
                     .count();
-                if present == elements.len() {
+                if present == elements.len() && !elements.is_empty() {
                     let identical = elements
                         .iter()
                         .all(|el| project.elements().iter().any(|e| e == el));
-                    return if identical {
-                        ValidationResult::Ok
-                    } else {
-                        invalid(
+                    if !identical {
+                        return invalid(
                             "id.duplicate: import ids already exist with different data; rename or delete the earlier import first"
                                 .into(),
-                        )
-                    };
+                        );
+                    }
                 }
-                if present > 0 {
+                if present > 0 && present < elements.len() {
                     return invalid(
                         "id.duplicate: some import ids already exist; batch not applied".into(),
                     );
                 }
                 for element in elements {
-                    candidate.add_element(element);
+                    if !candidate.elements().iter().any(|e| e.id() == element.id()) {
+                        candidate.add_element(element);
+                    }
                 }
+                merge_plan_structure(&mut candidate, plan);
                 match candidate.validate() {
                     Ok(()) => ValidationResult::Ok,
                     Err(message) => invalid(message),
@@ -3559,6 +3634,142 @@ impl Command {
                     invalid("mep.connection_not_found: MEP connection not found".into())
                 }
             }
+
+            Command::AddRebarSet { set } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if set.id.is_nil() {
+                    return invalid("structure.id_nil: rebar set id must not be nil".into());
+                }
+                if let Some(existing) = project.rebar_sets().iter().find(|x| x.id == set.id) {
+                    return if existing == set {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: rebar set id already exists with different data".into())
+                    };
+                }
+                if project.id_exists(set.id.value()) {
+                    return invalid(format!("id.duplicate: id {} is already used in this project", set.id.value()));
+                }
+                if project.element(set.host).is_none() {
+                    return invalid(format!(
+                        "structure.host_not_found: host element {} does not exist",
+                        set.host.value()
+                    ));
+                }
+                let set = set.clone();
+                validate_candidate(project, |c| c.add_rebar_set(set))
+            }
+            Command::UpdateRebarSet { set } => {
+                if !project.rebar_sets().iter().any(|x| x.id == set.id) {
+                    return invalid("structure.rebar_set_not_found: rebar set not found".into());
+                }
+                if project.element(set.host).is_none() {
+                    return invalid(format!(
+                        "structure.host_not_found: host element {} does not exist",
+                        set.host.value()
+                    ));
+                }
+                let set = set.clone();
+                validate_candidate(project, |c| { c.replace_rebar_set(set); })
+            }
+            Command::RemoveRebarSet { id } => {
+                if project.rebar_sets().iter().any(|x| x.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("structure.rebar_set_not_found: rebar set not found".into())
+                }
+            }
+            Command::AddSteelMember { member } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if member.id.is_nil() {
+                    return invalid("structure.id_nil: steel member id must not be nil".into());
+                }
+                if let Some(existing) = project.steel_members().iter().find(|x| x.id == member.id) {
+                    return if existing == member {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: steel member id already exists with different data".into())
+                    };
+                }
+                if project.id_exists(member.id.value()) {
+                    return invalid(format!("id.duplicate: id {} is already used in this project", member.id.value()));
+                }
+                let member = member.clone();
+                validate_candidate(project, |c| c.add_steel_member(member))
+            }
+            Command::UpdateSteelMember { member } => {
+                if !project.steel_members().iter().any(|x| x.id == member.id) {
+                    return invalid("structure.steel_member_not_found: steel member not found".into());
+                }
+                let member = member.clone();
+                validate_candidate(project, |c| { c.replace_steel_member(member); })
+            }
+            Command::RemoveSteelMember { id } => {
+                if project.steel_members().iter().any(|x| x.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("structure.steel_member_not_found: steel member not found".into())
+                }
+            }
+            Command::AddSteelConnection { connection } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if connection.id.is_nil() {
+                    return invalid("structure.id_nil: connection id must not be nil".into());
+                }
+                if let Some(existing) = project.steel_connections().iter().find(|x| x.id == connection.id) {
+                    return if existing == connection {
+                        ValidationResult::Ok
+                    } else {
+                        invalid("id.duplicate: connection id already exists with different data".into())
+                    };
+                }
+                if project.id_exists(connection.id.value()) {
+                    return invalid(format!("id.duplicate: id {} is already used in this project", connection.id.value()));
+                }
+                if !project.steel_members().iter().any(|m| m.id == connection.a)
+                    || connection.b.map_or(false, |b| {
+                        !project.steel_members().iter().any(|m| m.id == b)
+                    })
+                {
+                    return invalid(
+                        "structure.connection_member_not_found: connection references a missing steel member"
+                            .into(),
+                    );
+                }
+                let connection = connection.clone();
+                validate_candidate(project, |c| c.add_steel_connection(connection))
+            }
+            Command::UpdateSteelConnection { connection } => {
+                if !project.steel_connections().iter().any(|x| x.id == connection.id) {
+                    return invalid("structure.steel_connection_not_found: steel connection not found".into());
+                }
+                if !project.steel_members().iter().any(|m| m.id == connection.a)
+                    || connection.b.map_or(false, |b| {
+                        !project.steel_members().iter().any(|m| m.id == b)
+                    })
+                {
+                    return invalid(
+                        "structure.connection_member_not_found: connection references a missing steel member"
+                            .into(),
+                    );
+                }
+                let connection = connection.clone();
+                validate_candidate(project, |c| { c.replace_steel_connection(connection); })
+            }
+            Command::RemoveSteelConnection { id } => {
+                if project.steel_connections().iter().any(|x| x.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("structure.steel_connection_not_found: steel connection not found".into())
+                }
+            }
+
             // SA-078 variants are handled by modify_plan_for above.
             Command::ScaleElements { .. }
             | Command::StretchElements { .. }
@@ -3595,6 +3806,7 @@ impl CommandBus {
             let result = Self::apply_inner(command, project);
             if result == ValidationResult::Ok {
                 project.prune_mep_connections();
+                project.prune_structure();
             }
             return result;
         }
@@ -3604,6 +3816,7 @@ impl CommandBus {
             return result;
         }
         project.prune_mep_connections();
+        project.prune_structure();
         match propagate(project).and_then(|()| project.validate()) {
             Ok(()) => ValidationResult::Ok,
             Err(message) => {
@@ -4164,15 +4377,12 @@ impl CommandBus {
             Command::ImportBatch { plan } => {
                 let (mut candidate, elements) = import_candidate(project, plan)
                     .expect("validation guaranteed the import merges");
-                if elements
-                    .iter()
-                    .all(|el| project.elements().iter().any(|e| e.id() == el.id()))
-                {
-                    return ValidationResult::Ok; // idempotent re-import
-                }
                 for element in elements {
-                    candidate.add_element(element);
+                    if !candidate.elements().iter().any(|e| e.id() == element.id()) {
+                        candidate.add_element(element);
+                    }
                 }
+                merge_plan_structure(&mut candidate, plan);
                 *project = candidate;
                 ValidationResult::Ok
             }
@@ -4255,6 +4465,48 @@ impl CommandBus {
             Command::DisconnectMep { id } => {
                 let removed = project.remove_mep_connection(*id);
                 debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::AddRebarSet { set } => {
+                if !project.rebar_sets().iter().any(|x| x.id == set.id) {
+                    project.add_rebar_set(set.clone());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateRebarSet { set } => {
+                project.replace_rebar_set(set.clone());
+                ValidationResult::Ok
+            }
+            Command::RemoveRebarSet { id } => {
+                project.remove_rebar_set(*id);
+                ValidationResult::Ok
+            }
+            Command::AddSteelMember { member } => {
+                if !project.steel_members().iter().any(|x| x.id == member.id) {
+                    project.add_steel_member(member.clone());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateSteelMember { member } => {
+                project.replace_steel_member(member.clone());
+                ValidationResult::Ok
+            }
+            Command::RemoveSteelMember { id } => {
+                project.remove_steel_member(*id);
+                ValidationResult::Ok
+            }
+            Command::AddSteelConnection { connection } => {
+                if !project.steel_connections().iter().any(|x| x.id == connection.id) {
+                    project.add_steel_connection(connection.clone());
+                }
+                ValidationResult::Ok
+            }
+            Command::UpdateSteelConnection { connection } => {
+                project.replace_steel_connection(connection.clone());
+                ValidationResult::Ok
+            }
+            Command::RemoveSteelConnection { id } => {
+                project.remove_steel_connection(*id);
                 ValidationResult::Ok
             }
             // SA-078 variants are handled by modify_plan_for above.
