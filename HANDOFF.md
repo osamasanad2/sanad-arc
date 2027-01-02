@@ -2,6 +2,13 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-104 — Constraints/dependency graph + live sections/schedules/sheets
+
+- Kernel constraints (`constraints.rs`, stored on project + SEVC entity): align / lock-distance / equal-length / hosted-follow / lock-position / level-lock; dependency graph with cycle + same-DOF conflict rejection in `Project::validate`; every command transactional while constraints exist (apply → topological propagation, hosted openings slide along host wall → re-validate, rollback untouched on `constraint.*` error, one undo). Delete refuses constrained elements; join/explode cascade-removes dangling constraints.
+- Web EN/AR Constraints panel (View + Sanad Flow ribbon): add/list/remove for selected pair (first drives), errors in bottom list with Arabic explanations.
+- Live sections/elevations: sheet re-projects on every model revision; section view drops A-A′ marker into plan (persisted, click reopens live section). Schedules: doors/windows/materials categories added (materials = takeoff by material+measure), live on read, CSV export. Sheets: plan+elevation+section viewports composed with schedule + title block; **vector PDF** export (hand-written PDF 1.4, real paths/text, A3 landscape; Latin glyphs only — Arabic on screen, schedule capped 11 rows in PDF).
+- Checks: cargo workspace all pass (299, incl. 5 new constraints known-answers); WASM regenerated 5,953,009 B; tsc/build clean; headless Chromium laptop 1400 EN (constraint add + propagation snap Wall C x 6→5 in saved model, composed section/plan/elevation, material schedule, CSV + vector PDF downloads verified, marker click) + phone 390 AR RTL, no page errors; screenshots inspected. Record: `docs/development/tasks/SA-104.md`. Honest limits there (anchor plan relations only, prism silhouettes, one sheet/marker). Owner visual confirmation pending.
+
 ## SA-103 — Compound assemblies + curtain wall basics (BIM depth)
 
 - Kernel: `TypeKind::Wall/Floor/Roof/Ceiling` gain `layers: Vec<AssemblyLayer>` {material, thickness, function structure/substrate/thermal_air/membrane/finish/core_boundary} (serde default, legacy saves unchanged); wall `curtain: Option<CurtainGrid>` {mullion/transom spacing, panel material}. Validation: positive, ≤32, sum == type total (`type.layers_sum_mismatch`); total stays geometry/hosting input so joins/openings/rooms unchanged.

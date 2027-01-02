@@ -52,7 +52,8 @@ import MaterialsPanel from './shell/MaterialsPanel';
 import InlineRename from './shell/InlineRename';
 import AnalysisPanel from './shell/AnalysisPanel';
 import AdkPanel from './shell/AdkPanel';
-import SheetsPanel from './shell/SheetsPanel';
+import SheetsPanel, { type SectionMarker } from './shell/SheetsPanel';
+import ConstraintsPanel, { constraintErrorAr } from './shell/ConstraintsPanel';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import WallOpeningEditor from './shell/WallOpeningEditor';
@@ -861,6 +862,14 @@ export default function App(): JSX.Element {
   const [flagship, setFlagship] = useState<'flow' | 'clash' | 'sheets' | 'analysis' | 'planning' | 'adk' | null>(null);
   const [analysisOverlay, setAnalysisOverlay] = useState<AnalysisOverlay | null>(null);
   const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
+  // SA-104 parametric constraints panel + plan section marker A-A'.
+  const [constraintsOpen, setConstraintsOpen] = useState(false);
+  const [sectionMarker, setSectionMarker] = useState<SectionMarker | null>(() => {
+    try {
+      const raw = window.localStorage.getItem('sanad-arc-section-marker');
+      return raw ? JSON.parse(raw) as SectionMarker : null;
+    } catch { return null; }
+  });
   const [env, setEnv] = useState<EnvSettings>(() => loadEnv());
   const [componentsPanel, setComponentsPanel] = useState<
     { mode: PanelMode; category?: string } | null>(null);
@@ -4161,6 +4170,11 @@ export default function App(): JSX.Element {
     if (action === 'materials:open') { if (state?.initialized) setMaterialsOpen(true); else setHint(s.needProject); return; }
     if (action === 'flow:open' || action === 'clash:open' || action === 'analysis:open' || action === 'planning:open' || action === 'adk:open') {
       if (state?.initialized) setFlagship(action === 'flow:open' ? 'flow' : action === 'clash:open' ? 'clash' : action === 'planning:open' ? 'planning' : action === 'adk:open' ? 'adk' : 'analysis');
+      else setHint(s.needProject);
+      return;
+    }
+    if (action === 'constraints:open') {
+      if (state?.initialized) setConstraintsOpen(true);
       else setHint(s.needProject);
       return;
     }
@@ -8353,6 +8367,36 @@ export default function App(): JSX.Element {
                     );
                   })}
 
+                  {/* SA-104 section marker A-A': cut line + view
+                      direction arrows; click opens the live section. */}
+                  {sectionMarker && (() => {
+                    const vertical = sectionMarker.axis === 'x';
+                    const a = vertical
+                      ? toScreen({ x: sectionMarker.position, y: -14 })
+                      : toScreen({ x: -14, y: sectionMarker.position });
+                    const b = vertical
+                      ? toScreen({ x: sectionMarker.position, y: 14 })
+                      : toScreen({ x: 14, y: sectionMarker.position });
+                    const label = vertical
+                      ? toScreen({ x: sectionMarker.position, y: 14.6 })
+                      : toScreen({ x: 14.6, y: sectionMarker.position });
+                    return (
+                      <g data-testid="section-marker" style={{ cursor: 'pointer' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSheetView('section');
+                          setFlagship('sheets');
+                        }}>
+                        <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="#dc2626"
+                          strokeWidth={2.2} strokeDasharray="14 5 3 5" />
+                        <circle cx={label.x} cy={label.y} r={13} fill="#dc2626" />
+                        <text x={label.x} y={label.y + 4} textAnchor="middle"
+                          fontSize={11} fontWeight="bold" fill="#ffffff">A</text>
+                        <text x={a.x} y={a.y - 6} textAnchor="middle"
+                          fontSize={11} fontWeight="bold" fill="#dc2626">A'</text>
+                      </g>
+                    );
+                  })()}
                   {(state?.rooms ?? []).map((room) => {
                     const el = state!.elements.find((e) => e.id === room.element_id);
                     if (!el || !room.boundary) return null;
@@ -9594,9 +9638,30 @@ export default function App(): JSX.Element {
         <PlanningPanel lang={lang} dispatch={dispatch} onClose={() => setFlagship(null)}
           onSelectBuilt={(ids) => setSelection(ids)} />
       )}
+      {constraintsOpen && (
+        <ConstraintsPanel response={response} lang={lang} execute={execute}
+          selectedIds={selectedIds.length ? selectedIds : (selectedId ? [selectedId] : [])}
+          onClose={() => setConstraintsOpen(false)}
+          onError={(message) => {
+            const arMsg = lang === 'ar' ? constraintErrorAr(message) : null;
+            pushError('error', arMsg ? `${arMsg} (${message})` : message,
+              lang === 'ar' ? 'القيود' : 'Constraints');
+            setHint(arMsg ?? message);
+          }} />
+      )}
       {flagship === 'sheets' && (
         <SheetsPanel response={response} lang={lang} dispatch={dispatch}
-          initialView={sheetView} onClose={() => setFlagship(null)} />
+          initialView={sheetView} onClose={() => setFlagship(null)}
+          onSectionMarker={(marker) => {
+            setSectionMarker(marker);
+            if (marker) {
+              window.localStorage.setItem('sanad-arc-section-marker', JSON.stringify(marker));
+              setFlagship(null);
+              setHint(lang === 'ar'
+                ? "علامة القطاع A-A' في المسقط — انقرها لفتح القطاع الحي"
+                : "Section marker A-A' in plan — click it to open the live section");
+            }
+          }} />
       )}
       {aiMode && response && (
         <AiPanel response={response} lang={lang} author={author} initialMode={aiMode}

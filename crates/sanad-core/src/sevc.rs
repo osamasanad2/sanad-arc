@@ -475,6 +475,7 @@ impl Repository {
             ("type", "types"),
             ("dimension", "dimensions"),
             ("room_tag", "room_tags"),
+            ("constraint", "constraints"),
         ] {
             if let Some(items) = raw.get(field).and_then(Value::as_array) {
                 for (order, item) in items.iter().enumerate() {
@@ -546,6 +547,7 @@ impl Repository {
                 "type" => arrays.entry("types").or_default().push(item),
                 "dimension" => arrays.entry("dimensions").or_default().push(item),
                 "room_tag" => arrays.entry("room_tags").or_default().push(item),
+                "constraint" => arrays.entry("constraints").or_default().push(item),
                 other => return Err(err("unknown_entity_kind", other)),
             }
             let _ = key;
@@ -558,6 +560,7 @@ impl Repository {
             "types",
             "dimensions",
             "room_tags",
+            "constraints",
         ] {
             let mut items = arrays.remove(field).unwrap_or_default();
             // Creation order first; id tie-break keeps merged trees

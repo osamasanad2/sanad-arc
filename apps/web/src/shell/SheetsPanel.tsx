@@ -1,9 +1,14 @@
-// SA-037 sheets: plan/elevation/section viewport + schedule table on
-// a printable sheet with title block. All outlines and numbers are
-// core-projected (sheet_view / schedule ops); Print uses the browser
-// PDF path with print CSS isolating the sheet.
-import { useEffect, useMemo, useState } from 'react';
+// SA-037 sheets + SA-104: plan/elevation/section viewports composed
+// on one sheet with a live schedule table and title block. All
+// outlines and numbers are core-projected (sheet_view / schedule
+// ops) and re-fetched whenever the model revision changes, so the
+// sheet is always live. Export: vector PDF (shell/vectorPdf — real
+// paths/text, not a screenshot), schedule CSV, plus browser Print.
+import { useEffect, useState } from 'react';
 import type { CoreResponse, ScheduleTable, SheetProjection } from '../model';
+import { downloadBytes, scheduleCsv, sheetPdf } from './vectorPdf';
+
+export type SectionMarker = { axis: 'x' | 'y'; position: number };
 
 const KIND_COLORS: Record<string, string> = {
   wall: '#334155', floor: '#94a3b8', column: '#b45309', beam: '#92400e',
@@ -13,10 +18,11 @@ const KIND_COLORS: Record<string, string> = {
 
 type ViewKind = 'plan' | 'elevation' | 'section';
 
-export default function SheetsPanel({ response, lang, dispatch, onClose, initialView }: {
+export default function SheetsPanel({ response, lang, dispatch, onClose, initialView, onSectionMarker }: {
   response: CoreResponse | null; lang: string;
   dispatch: (req: unknown) => CoreResponse | null;
   onClose: () => void; initialView?: ViewKind;
+  onSectionMarker?: (marker: SectionMarker | null) => void;
 }): JSX.Element {
   const ar = lang === 'ar';
   const state = response?.state;
@@ -30,6 +36,9 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
   const [title, setTitle] = useState('Ground Floor Plan');
   const [scale, setScale] = useState('1:100');
   const [projection, setProjection] = useState<SheetProjection | null>(null);
+  // SA-104 sheet composition: extra viewports beside the main one.
+  const [extraViews, setExtraViews] = useState<Record<string, SheetProjection | null>>({});
+  const [include, setInclude] = useState({ plan: true, elevation: true, section: true });
   const [table, setTable] = useState<ScheduleTable | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -52,21 +61,105 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
     }
     const sched = dispatch({ contract_version: 1, op: 'schedule', category });
     if (sched?.status === 'ok' && sched.schedule_table) setTable(sched.schedule_table);
-  }, [dispatch, viewKind, levelId, direction, axis, position, category]);
+    // SA-104 composed viewports (the kinds not shown as the main one).
+    const extras: Record<string, SheetProjection | null> = {};
+    const wanted: [ViewKind, unknown][] = [
+      ['plan', levelId ? { view: 'plan', level: levelId } : null],
+      ['elevation', { view: 'elevation', direction }],
+      ['section', { view: 'section', axis, position }],
+    ];
+    for (const [kind, extraView] of wanted) {
+      if (kind === viewKind || !include[kind] || !extraView) continue;
+      const res = dispatch({ contract_version: 1, op: 'sheet_view', view: extraView });
+      extras[kind] = res?.status === 'ok' ? (res.sheet ?? null) : null;
+    }
+    setExtraViews(extras);
+    // SA-104 live: re-project whenever the model revision moves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dispatch, viewKind, levelId, direction, axis, position, category, include, response?.revision]);
 
-  const viewport = useMemo(() => {
-    if (!projection) return null;
-    const [minU, minV, maxU, maxV] = projection.bounds;
+
+  const selectCls = 'rounded-lg border px-2 py-1.5 text-sm';
+  const today = new Date().toISOString().slice(0, 10);
+
+  const viewTitle = (kind: ViewKind) => (kind === 'plan'
+    ? `${ar ? 'مسقط' : 'Plan'} — ${state?.levels.find((l) => l.id === levelId)?.name ?? ''}`
+    : kind === 'elevation'
+      ? `${ar ? 'واجهة' : 'Elevation'} — ${direction}`
+      : `${ar ? 'قطاع' : 'Section'} A-A' (${axis} = ${position} m)`);
+
+  const exportCsv = () => {
+    if (!table) return;
+    downloadBytes(new TextEncoder().encode(scheduleCsv(table)),
+      `${sheetNo}-${category}-schedule.csv`, 'text/csv;charset=utf-8');
+  };
+  const exportPdf = () => {
+    if (!projection) return;
+    const viewports = [
+      { title: viewTitle(viewKind), projection, showLevels: viewKind !== 'plan' },
+      ...(['plan', 'elevation', 'section'] as ViewKind[])
+        .filter((kind) => kind !== viewKind && extraViews[kind])
+        .map((kind) => ({
+          title: viewTitle(kind),
+          projection: extraViews[kind] as SheetProjection,
+          showLevels: kind !== 'plan',
+        })),
+    ];
+    downloadBytes(sheetPdf({
+      projectName: state?.name ?? '', sheetNo, title, scale,
+      date: today, viewports, schedule: table,
+    }), `${sheetNo}.pdf`, 'application/pdf');
+  };
+
+  // One composed viewport (main or extra) as inline SVG.
+  const renderViewport = (proj: SheetProjection, kind: ViewKind, height: number) => {
+    const [minU, minV, maxU, maxV] = proj.bounds;
     const pad = Math.max(maxU - minU, maxV - minV, 1) * 0.08 + 0.5;
     const w = Math.max(maxU - minU, 1) + 2 * pad;
     const h = Math.max(maxV - minV, 1) + 2 * pad;
     const X = (u: number) => ((u - minU + pad) / w) * 820;
-    const Y = (v: number) => 500 - ((v - minV + pad) / h) * 500;
-    return { X, Y };
-  }, [projection]);
-
-  const selectCls = 'rounded-lg border px-2 py-1.5 text-sm';
-  const today = new Date().toISOString().slice(0, 10);
+    const Y = (v: number) => height - ((v - minV + pad) / h) * height;
+    return (
+      <figure className="min-w-0 flex-1">
+        <figcaption className="mb-1 text-xs font-bold" dir="auto">{viewTitle(kind)}</figcaption>
+        <svg viewBox={`0 0 820 ${height}`} className="w-full border border-slate-300 bg-white"
+          role="img" aria-label={viewTitle(kind)}>
+          {kind !== 'plan' && proj.levels.map(([name, z]) => (
+            <g key={name}>
+              <line x1={0} x2={820} y1={Y(z)} y2={Y(z)}
+                stroke="#0284c7" strokeDasharray="8 4" strokeWidth={1} />
+              <text x={6} y={Y(z) - 4} fontSize={12} fill="#0284c7">
+                {name} {z.toFixed(2)}
+              </text>
+            </g>
+          ))}
+          {kind !== 'plan' && proj.grids.map(([name, u]) => (
+            <g key={name}>
+              <line x1={X(u)} x2={X(u)} y1={0} y2={height}
+                stroke="#94a3b8" strokeDasharray="10 4 2 4" strokeWidth={1} />
+              <circle cx={X(u)} cy={16} r={10} fill="white" stroke="#475569" />
+              <text x={X(u)} y={20} fontSize={11} textAnchor="middle" fill="#334155">{name}</text>
+            </g>
+          ))}
+          {proj.shapes.map((shape) => (
+            <polygon key={shape.element_id}
+              points={shape.polygon.map(([u, v]) => `${X(u)},${Y(v)}`).join(' ')}
+              fill={KIND_COLORS[shape.kind] ?? '#475569'}
+              fillOpacity={shape.cut ? 0.85 : 0.35}
+              stroke={KIND_COLORS[shape.kind] ?? '#475569'}
+              strokeWidth={shape.cut ? 2.5 : 1.2}>
+              <title>{shape.name} ({shape.kind})</title>
+            </polygon>
+          ))}
+          {proj.shapes.length === 0 && (
+            <text x={410} y={height / 2} textAnchor="middle" fontSize={16} fill="#64748b">
+              {ar ? 'لا عناصر في هذا العرض' : 'No elements in this view'}
+            </text>
+          )}
+        </svg>
+      </figure>
+    );
+  };
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col overflow-y-auto shadow-2xl"
@@ -106,11 +199,39 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
         )}
         <select value={category} onChange={(e) => setCategory(e.target.value)}
           className={selectCls} aria-label="Schedule">
-          {['walls', 'openings', 'components', 'rooms', 'elements'].map((c) => (
-            <option key={c} value={c}>{c}</option>
+          {([
+            ['walls', 'Walls', 'الجدران'], ['doors', 'Doors', 'الأبواب'],
+            ['windows', 'Windows', 'النوافذ'], ['openings', 'Openings', 'الفتحات'],
+            ['rooms', 'Rooms', 'الغرف'], ['materials', 'Materials', 'المواد'],
+            ['components', 'Components', 'المكونات'], ['elements', 'Elements', 'العناصر'],
+          ] as const).map(([value, en, arLabel]) => (
+            <option key={value} value={value}>{ar ? arLabel : en}</option>
           ))}
         </select>
-        <div className="ms-auto flex gap-2">
+        {(['plan', 'elevation', 'section'] as const).map((kind) => (
+          <label key={kind} className="flex items-center gap-1 text-xs">
+            <input type="checkbox" checked={include[kind]}
+              onChange={(e) => setInclude({ ...include, [kind]: e.target.checked })} />
+            {kind === 'plan' ? (ar ? 'مسقط' : 'Plan')
+              : kind === 'elevation' ? (ar ? 'واجهة' : 'Elevation')
+              : (ar ? 'قطاع' : 'Section')}
+          </label>
+        ))}
+        <div className="ms-auto flex flex-wrap gap-2">
+          {viewKind === 'section' && onSectionMarker && (
+            <button onClick={() => onSectionMarker({ axis: axis as 'x' | 'y', position })}
+              className="rounded-lg border px-3 py-1.5 text-sm font-bold">
+              {ar ? 'إظهار علامة القطاع في المسقط' : 'Show section marker in plan'}
+            </button>
+          )}
+          <button onClick={exportCsv} disabled={!table}
+            className="rounded-lg border px-3 py-1.5 text-sm font-bold disabled:opacity-40">
+            {ar ? 'تصدير CSV' : 'Export CSV'}
+          </button>
+          <button onClick={exportPdf} disabled={!projection}
+            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-bold text-white disabled:opacity-40">
+            {ar ? 'PDF متجهي' : 'Vector PDF'}
+          </button>
           <button onClick={() => window.print()}
             className="rounded-lg bg-sky-600 px-3 py-1.5 text-sm font-bold text-white">
             {ar ? 'طباعة / PDF' : 'Print / PDF'}
@@ -126,44 +247,28 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
             <span className="text-lg font-bold">{title}</span>
             <span className="text-sm">{sheetNo} · {scale}</span>
           </div>
-          {projection && viewport ? (
-            <svg viewBox="0 0 820 500" className="w-full border border-slate-300 bg-white"
-              role="img" aria-label={title}>
-              {viewKind !== 'plan' && projection.levels.map(([name, z]) => (
-                <g key={name}>
-                  <line x1={0} x2={820} y1={viewport.Y(z)} y2={viewport.Y(z)}
-                    stroke="#0284c7" strokeDasharray="8 4" strokeWidth={1} />
-                  <text x={6} y={viewport.Y(z) - 4} fontSize={12} fill="#0284c7">
-                    {name} {z.toFixed(2)}
-                  </text>
-                </g>
-              ))}
-              {viewKind !== 'plan' && projection.grids.map(([name, u]) => (
-                <g key={name}>
-                  <line x1={viewport.X(u)} x2={viewport.X(u)} y1={0} y2={500}
-                    stroke="#94a3b8" strokeDasharray="10 4 2 4" strokeWidth={1} />
-                  <circle cx={viewport.X(u)} cy={16} r={10} fill="white" stroke="#475569" />
-                  <text x={viewport.X(u)} y={20} fontSize={11} textAnchor="middle" fill="#334155">
-                    {name}
-                  </text>
-                </g>
-              ))}
-              {projection.shapes.map((shape) => (
-                <polygon key={shape.element_id}
-                  points={shape.polygon.map(([u, v]) => `${viewport.X(u)},${viewport.Y(v)}`).join(' ')}
-                  fill={KIND_COLORS[shape.kind] ?? '#475569'}
-                  fillOpacity={shape.cut ? 0.85 : 0.35}
-                  stroke={KIND_COLORS[shape.kind] ?? '#475569'}
-                  strokeWidth={shape.cut ? 2.5 : 1.2}>
-                  <title>{shape.name} ({shape.kind})</title>
-                </polygon>
-              ))}
-              {projection.shapes.length === 0 && (
-                <text x={410} y={250} textAnchor="middle" fontSize={16} fill="#64748b">
-                  {ar ? 'لا عناصر في هذا العرض' : 'No elements in this view'}
-                </text>
-              )}
-            </svg>
+          {projection ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-3 lg:flex-row">
+                {renderViewport(projection, viewKind, 500)}
+                {(['plan', 'elevation', 'section'] as ViewKind[])
+                  .filter((kind) => kind !== viewKind && extraViews[kind])
+                  .slice(0, 1)
+                  .map((kind) => (
+                    <div key={kind} className="contents">
+                      {renderViewport(extraViews[kind] as SheetProjection, kind, 500)}
+                    </div>
+                  ))}
+              </div>
+              {(['plan', 'elevation', 'section'] as ViewKind[])
+                .filter((kind) => kind !== viewKind && extraViews[kind])
+                .slice(1)
+                .map((kind) => (
+                  <div key={kind} className="flex">
+                    {renderViewport(extraViews[kind] as SheetProjection, kind, 340)}
+                  </div>
+                ))}
+            </div>
           ) : (
             <p className="p-8 text-center text-slate-500">
               {ar ? 'أنشئ مشروعًا وعناصر أولًا' : 'Create a project and elements first'}
@@ -225,8 +330,8 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
         </div>
         <p className="mt-2 text-xs opacity-70">
           {ar
-            ? 'المسقط والواجهة والقطاع والجدول كلها إسقاطات من النواة على نفس النموذج. الطباعة تحفظ PDF من المتصفح.'
-            : 'Plan, elevation, section and schedule are all core projections of the one model. Print saves a PDF via the browser.'}
+            ? 'المسقط والواجهة والقطاع والجدول إسقاطات حية من النواة على نفس النموذج. PDF المتجهي يرسم خطوطًا ونصًا حقيقيًا (حروف لاتينية فقط — العربية تبقى على الشاشة)؛ CSV يصدّر الجدول كاملاً.'
+            : 'Plan, elevation, section and schedule are live core projections of the one model. Vector PDF draws real paths/text (Latin glyphs only — Arabic stays on screen); CSV exports the full schedule.'}
         </p>
       </div>
     </div>

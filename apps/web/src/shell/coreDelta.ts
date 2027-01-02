@@ -10,7 +10,7 @@ import type { ProjectState, StateDelta, StateDeltaEntry } from '../model';
 
 const KEYED: Record<string, string> = {
   elements: 'id', levels: 'id', grids: 'id', materials: 'id',
-  types: 'id', dimensions: 'id', room_tags: 'id',
+  types: 'id', dimensions: 'id', room_tags: 'id', constraints: 'id',
   wall_footprints: 'element_id', rooms: 'element_id',
   stairs: 'element_id', roofs: 'element_id', ramps: 'element_id',
   ceilings: 'element_id', components: 'element_id',

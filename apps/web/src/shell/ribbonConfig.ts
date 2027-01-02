@@ -294,6 +294,7 @@ export const RIBBON: RibbonTab[] = [
       live('section', 'section', 'sheets:section'),
       live('schedule', 'schedule', 'sheets:plan'),
       live('sheet', 'sheet', 'sheets:plan', 'SHEET'),
+      live('constraintsTool', 'constraint', 'constraints:open', 'CONSTR'),
     ] },
     { id: 'graphics', tools: [
       live('catWalls', 'wall', 'toggle:walls'), live('catFloors', 'floor', 'toggle:floors'),
@@ -328,6 +329,7 @@ export const RIBBON: RibbonTab[] = [
       live('elevation', 'elevation', 'sheets:elevation'),
       live('section', 'section', 'sheets:section'),
       live('scheduleTool', 'schedule', 'sheets:plan'),
+      live('constraintsTool', 'constraint', 'constraints:open', 'CONSTR'),
     ] },
     modifyPanel,
   ] },

@@ -63,6 +63,7 @@ const P: Record<string, ReactNode> = {
   eye: <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z M12 12h.01" />,
   sheet: <path d="M5 3h14v18H5z M8 7h8 M8 17h8 M8 20h5" />,
   schedule: <path d="M4 4h16v16H4z M4 9h16 M4 14h16 M10 4v16" />,
+  constraint: <path d="M9 15l6-6 M10.5 5.5l2-2a3.5 3.5 0 0 1 5 5l-2 2 M13.5 18.5l-2 2a3.5 3.5 0 0 1-5-5l2-2" />,
   section: <path d="M4 20L20 4 M7 4h6 M11 20h6 M5 11l2-2 M17 15l2-2" />,
   elevation: <path d="M4 21h16 M6 21V8l6-4 6 4v13 M10 21v-5h4v5" />,
   material: <circle cx="12" cy="12" r="8" />,

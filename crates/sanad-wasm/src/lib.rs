@@ -443,6 +443,14 @@ enum CommandDto {
         boundary_end: Point2,
         mode: sanad_core::modify::TrimMode,
     },
+    // Additive within contract v1 (SA-104 parametric constraints).
+    AddConstraint {
+        id: Uuid,
+        kind: sanad_core::constraints::ConstraintKind,
+    },
+    DeleteConstraint {
+        id: Uuid,
+    },
 }
 
 #[derive(Deserialize)]
@@ -861,6 +869,13 @@ impl From<CommandDto> for Command {
                 boundary_end,
                 mode,
             },
+            CommandDto::AddConstraint { id, kind } => Command::AddConstraint {
+                id: sanad_core::constraints::ConstraintId::new(id),
+                kind,
+            },
+            CommandDto::DeleteConstraint { id } => Command::DeleteConstraint {
+                id: sanad_core::constraints::ConstraintId::new(id),
+            },
         }
     }
 }
@@ -903,6 +918,8 @@ struct StateDto {
     /// SA-023 derived room values/boundaries.
     rooms: Vec<RoomComputed>,
     room_tags: Vec<RoomTag>,
+    /// SA-104 parametric constraints (stored graph, core-solved).
+    constraints: Vec<sanad_core::constraints::Constraint>,
     /// SA-030 derived stair/roof/ramp/ceiling values + railing geometry.
     stairs: Vec<StairComputed>,
     roofs: Vec<RoofComputed>,
@@ -1821,6 +1838,7 @@ fn state_delta_json(base: &serde_json::Value, next: &serde_json::Value) -> serde
         ("types", "id"),
         ("dimensions", "id"),
         ("room_tags", "id"),
+        ("constraints", "id"),
         ("wall_footprints", "element_id"),
         ("rooms", "element_id"),
         ("stairs", "element_id"),
@@ -1968,6 +1986,7 @@ fn state_dto_with_catalogs(project: &Project, catalogs: bool) -> StateDto {
         disciplines: project.disciplines_computed(),
         warnings: project.engineering_warnings(),
         room_tags: project.room_tags().to_vec(),
+        constraints: project.constraints().to_vec(),
     }
 }
 
