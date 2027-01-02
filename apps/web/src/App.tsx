@@ -54,6 +54,11 @@ import AnalysisPanel from './shell/AnalysisPanel';
 import AdkPanel from './shell/AdkPanel';
 import SheetsPanel, { type SectionMarker } from './shell/SheetsPanel';
 import ConstraintsPanel, { constraintErrorAr } from './shell/ConstraintsPanel';
+import { MepEditor, isMepElement } from './shell/MepEditor';
+import {
+  isMepSegmentItem, mepSystemLabel, mepSystemMeta, systemsForItem,
+  type MepSystemTag,
+} from './shell/mep';
 import { ImportPanel, type ImportOutcome } from './shell/ImportPanel';
 import { StairShapePicker, STAIR_SHAPES } from './shell/StairShapePicker';
 import WallOpeningEditor from './shell/WallOpeningEditor';
@@ -939,6 +944,14 @@ export default function App(): JSX.Element {
   const [pendingDiscipline, setPendingDiscipline] = useState<
     { entry: DisciplineCatalogEntry; system?: string } | null>(null);
   const [disciplinePoints, setDisciplinePoints] = useState<Point[]>([]);
+  // SA-105 MEP route options (system/size/slope/user velocity limit)
+  // + explicit-connector pick mode.
+  const [mepOpts, setMepOpts] = useState({
+    system: 'domestic_water' as MepSystemTag,
+    sizeMm: 50, widthMm: 400, depthMm: 250, trayMm: 300,
+    slopePercent: 2, velocityLimit: 2, offsetM: 0.3,
+  });
+  const [mepConnectFrom, setMepConnectFrom] = useState<string | null>(null);
   const [author, setAuthor] = useState(() => window.localStorage.getItem(AUTHOR_KEY) ?? '');
   const [openViews, setOpenViews] = useState<ViewDef[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
@@ -1246,6 +1259,34 @@ export default function App(): JSX.Element {
     if (!key) recordedWarningsRef.current = '';
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveState?.warnings]);
+
+  // SA-105: MEP warnings (disconnected / over your velocity limit /
+  // no source / rising drainage) into the bottom error list, once
+  // per appearance; resolved warnings can reappear later.
+  const recordedMepWarningsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const warnings = liveState?.mep?.warnings ?? [];
+    const current = new Set(warnings.map((w) => `${w.code}:${w.element_id ?? ''}`));
+    for (const w of warnings) {
+      const key = `${w.code}:${w.element_id ?? ''}`;
+      if (recordedMepWarningsRef.current.has(key)) continue;
+      const arMsg: Record<string, string> = {
+        'mep.disconnected': 'قطاع MEP غير متصل بمصدر',
+        'mep.terminal_disconnected': 'طرف MEP غير متصل بمصدر',
+        'mep.over_velocity': 'السرعة تتجاوز حدّك (فحص أساسي، ليس تصميمًا كوديًا)',
+        'mep.no_source': 'نظام MEP بلا مصدر محدد — لا يمكن تجميع التدفق/الحمل',
+        'mep.drainage_rising': 'الصرف يرتفع عكس اتجاه الرسم — راجع الميل نحو المخرج',
+        'mep.loop': 'حلقة مغلقة — الفحص الأساسي لا يقسّم التدفق (غير مفحوص)',
+        'mep.invalid_system': 'نظام MEP غير معروف',
+        'mep.system_item_mismatch': 'النظام لا يناسب نوع العنصر',
+      };
+      pushError('warning',
+        lang === 'ar' && arMsg[w.code] ? `${arMsg[w.code]} (${w.message})` : w.message,
+        lang === 'ar' ? 'شبكة MEP' : 'MEP network', w.element_id);
+    }
+    recordedMepWarningsRef.current = current;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveState?.mep?.warnings]);
 
   const defaults = useMemo(() => {
     if (!state) return null;
@@ -2915,6 +2956,63 @@ export default function App(): JSX.Element {
     return res?.status === 'ok';
   }, [pendingDiscipline, state, activeLevelId, baseLevelId, defaults, execute, t]);
 
+  // SA-105 MEP route: polyline -> connected segments in one core
+  // command (one undo). Size comes from the options bar; a type with
+  // exactly that size is reused or created in the core first.
+  const placeMepRoute = useCallback((points: Point[]) => {
+    if (!pendingDiscipline || !state?.initialized || points.length < 2) return false;
+    const levelId = activeLevelId ?? baseLevelId ?? defaults?.l0?.id;
+    if (!levelId) { setHint(t.hintDefaultsFirst); return false; }
+    const { entry } = pendingDiscipline;
+    const item = entry.item;
+    const round = entry.diameter_m !== null;
+    const diameter = round ? Math.max(1, mepOpts.sizeMm) / 1000 : null;
+    const width = item === 'cable_tray' ? Math.max(1, mepOpts.trayMm) / 1000
+      : round ? diameter! : Math.max(1, mepOpts.widthMm) / 1000;
+    const depth = round ? diameter!
+      : item === 'cable_tray' ? entry.depth_m
+      : Math.max(1, mepOpts.depthMm) / 1000;
+    const height = round ? diameter! : depth;
+    let type = state.types.find((ty) => ty.kind.family === 'discipline'
+      && ty.kind.item === item
+      && Math.abs(ty.kind.width - width) < 1e-9
+      && Math.abs(ty.kind.depth - depth) < 1e-9
+      && (diameter === null
+        ? ty.kind.diameter === null
+        : ty.kind.diameter !== null && Math.abs(ty.kind.diameter - diameter) < 1e-9));
+    if (!type) {
+      const typeId = crypto.randomUUID();
+      const sizeName = diameter !== null ? `Ø${Math.round(diameter * 1000)}`
+        : item === 'cable_tray' ? `${Math.round(width * 1000)}`
+        : `${Math.round(width * 1000)}×${Math.round(depth * 1000)}`;
+      const baseName = item === 'pipe' || item === 'network_pipe' ? 'Pipe'
+        : item.startsWith('duct') ? 'Duct'
+        : item === 'cable_tray' ? 'Cable tray' : 'Conduit';
+      const res = execute({ type: 'CreateType', id: typeId,
+        name: `${baseName} ${sizeName}`,
+        kind: { family: 'discipline', discipline: entry.discipline, item,
+          width, depth, height, diameter, material_id: null } });
+      if (res?.status !== 'ok') return false;
+      type = { id: typeId, name: `${baseName} ${sizeName}`,
+        kind: { family: 'discipline', discipline: entry.discipline, item,
+          width, depth, height, diameter, material_id: null } };
+    }
+    const res = execute({ type: 'AddMepRoute',
+      ids: points.slice(1).map(() => crypto.randomUUID()),
+      name: `${mepSystemLabel(mepOpts.system, lang === 'ar')} ${entry.name}`,
+      type_id: type.id, level: levelId, system: mepOpts.system,
+      points, elevation_offset: mepOpts.offsetM,
+      slope_percent: mepOpts.system === 'drainage' ? mepOpts.slopePercent : 0,
+      velocity_limit_mps: mepOpts.system !== 'electrical' && mepOpts.velocityLimit > 0
+        ? mepOpts.velocityLimit : null });
+    if (res?.status === 'ok') {
+      setHint(lang === 'ar'
+        ? 'أُنشئ المسار — حدّد مصدرًا وطلبات الأطراف من الخصائص (فحص أساسي، ليس تصميمًا كوديًا)'
+        : 'Route created — mark a source and terminal demands in Properties (basic check, not code design)');
+    }
+    return res?.status === 'ok';
+  }, [pendingDiscipline, state, activeLevelId, baseLevelId, defaults, execute, t, mepOpts, lang]);
+
   const saveNow = useCallback(() => {
     const json = freshProjectJson();
     if (!json) return;
@@ -4146,12 +4244,33 @@ export default function App(): JSX.Element {
       setDialog(what as DialogKind);
       return;
     }
-    if (action.startsWith('discipline:')) {
-      const [key, system] = action.slice(11).split(':');
+    if (action.startsWith('mep:') || action.startsWith('discipline:')) {
+      const [key, system] = action.slice(action.indexOf(':') + 1).split(':');
       const entry = (state?.discipline_catalog ?? []).find((e) => e.key === key);
       if (!entry) { setHint(s.needProject); return; }
       setPendingDiscipline({ entry, system });
       setDisciplinePoints([]);
+      if (isMepSegmentItem(entry.item)) {
+        // SA-105 route options follow the chosen system/size.
+        const legacy: Record<string, MepSystemTag> = {
+          sewer: 'drainage', water: 'domestic_water',
+          supply_air: 'hvac_supply', return_air: 'hvac_return',
+        };
+        const sys = (system && (legacy[system] ?? system)) as MepSystemTag | undefined;
+        setMepOpts((o) => ({
+          ...o,
+          system: sys && systemsForItem(entry.item).some((x) => x.tag === sys)
+            ? sys : systemsForItem(entry.item)[0].tag,
+          sizeMm: entry.diameter_m ? Math.round(entry.diameter_m * 1000) : o.sizeMm,
+          widthMm: Math.round(entry.width_m * 1000),
+          depthMm: Math.round(entry.depth_m * 1000),
+          trayMm: Math.round(entry.width_m * 1000),
+          offsetM: entry.elevation_offset_m,
+        }));
+        setHint(lang === 'ar'
+          ? 'انقر نقاط المسار ثم ✓ إنهاء (Enter) — الوصلات عند الانحناءات تلقائيًا'
+          : 'Click route points, then ✓ Finish (Enter) — fittings at bends are derived');
+      }
       activateTool('discipline');
       return;
     }
@@ -4332,9 +4451,9 @@ export default function App(): JSX.Element {
       case 'VOICE': setVoiceOpen(true); break;
       case 'IMG2BIM': case 'IMAGE': setAiMode('image'); break;
       case 'ARVIEW': dispatchAction('ar:open'); break;
-      case 'CT': dispatchAction('discipline:cable_tray'); break;
-      case 'DU': dispatchAction('discipline:duct_rectangular'); break;
-      case 'PI': dispatchAction('discipline:pipe'); break;
+      case 'CT': dispatchAction('mep:cable_tray:electrical'); break;
+      case 'DU': dispatchAction('mep:duct_rectangular:hvac_supply'); break;
+      case 'PI': dispatchAction('mep:pipe:domestic_water'); break;
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
       case 'STUDIO': case 'CREATECOMPONENT': case 'CREATE':
         setTypePickerOpen(true); break;
@@ -4388,6 +4507,11 @@ export default function App(): JSX.Element {
     }
     if (tool === 'inPlace' && inPlacePoints.length >= 2) { finishInPlace(); }
     else if (floorPoints.length >= 3) { closeFloor(); }
+    else if (tool === 'discipline' && pendingDiscipline
+        && isMepSegmentItem(pendingDiscipline.entry.item)
+        && disciplinePoints.length >= 2) {
+      if (placeMepRoute(disciplinePoints)) setDisciplinePoints([]);
+    }
     else if (tool === 'discipline' && disciplinePoints.length >= 3) {
       if (placeDiscipline(disciplinePoints)) setDisciplinePoints([]);
     }
@@ -4397,7 +4521,7 @@ export default function App(): JSX.Element {
     setSketchAnchor(null); setArcClicks([]);
     activateTool('select');
     setHint(lang === 'ar' ? 'انتهى الأمر — أداة التحديد' : 'Command finished — Select tool');
-  }, [floorPoints, tool, disciplinePoints, placeDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull, finishSketch]);
+  }, [floorPoints, tool, disciplinePoints, placeDiscipline, placeMepRoute, pendingDiscipline, closeFloor, activateTool, lang, inPlacePoints, finishInPlace, pushPull, commitPushPull, finishSketch]);
   const cancelStep = useCallback(() => {
     if (sketchCtxRef.current) {
       // Esc steps back: disarm Modify → pop click → undo segment →
@@ -4408,6 +4532,7 @@ export default function App(): JSX.Element {
       cancelSketch();
       return;
     }
+    if (mepConnectFrom) { setMepConnectFrom(null); return; }
     if (modifyPick) {
       // Esc cancels paint/measure/any Modify pick fully → Select.
       setModifyPick(null); setPickFirst(null); setPickTargetId(null);
@@ -4453,7 +4578,7 @@ export default function App(): JSX.Element {
     setHint(lang === 'ar' ? 'أُلغي الأمر — أداة التحديد' : 'Command cancelled — Select tool');
   }, [modifyPick, floorPoints, disciplinePoints, inPlacePoints, wallStart, gridStart, sepStart, dimPicks,
     mirrorAxis, trimTarget, activateTool, lang, arcClicks, sketchAnchor, pushPull,
-    sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch, meshMode]);
+    sketchModifyArm, sketchClicks.length, sketchChains.length, undoSketchSegment, cancelSketch, meshMode, mepConnectFrom]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -5020,6 +5145,39 @@ export default function App(): JSX.Element {
       return;
     }
     if (sketchCtxRef.current) { sketchClick(snap(raw, e.shiftKey), raw); return; }
+    // SA-105 explicit connector: click the other MEP element; the
+    // nearest ports of the two elements are joined in the core.
+    if (mepConnectFrom) {
+      const portsOf = (id: string): { port: string; point: Point }[] => {
+        const el = state.elements.find((x) => x.id === id);
+        if (!el || el.kind.kind !== 'discipline') return [];
+        if (el.kind.shape.shape === 'segment') return [
+          { port: 'start', point: el.kind.shape.start },
+          { port: 'end', point: el.kind.shape.end }];
+        if (el.kind.shape.shape === 'point')
+          return [{ port: 'point', point: el.kind.shape.position }];
+        return [];
+      };
+      const hit = hitTest(raw);
+      const fromPorts = portsOf(mepConnectFrom);
+      const toPorts = hit && hit.id !== mepConnectFrom ? portsOf(hit.id) : [];
+      if (!hit || !fromPorts.length || !toPorts.length) {
+        setHint(lang === 'ar'
+          ? 'انقر عنصر MEP آخر للوصيل (Esc للإلغاء)'
+          : 'Click another MEP element to connect (Esc cancels)');
+        return;
+      }
+      let best: { a: string; b: string; d: number } | null = null;
+      for (const a of fromPorts) for (const b of toPorts) {
+        const d = dist(a.point, b.point);
+        if (!best || d < best.d) best = { a: a.port, b: b.port, d };
+      }
+      execute({ type: 'ConnectMep', id: crypto.randomUUID(),
+        a: mepConnectFrom, a_port: best!.a, b: hit.id, b_port: best!.b });
+      setMepConnectFrom(null);
+      setHint(lang === 'ar' ? 'تم الوصيل 🔗' : 'Connected 🔗');
+      return;
+    }
     // SA-089 double-tap (phone) = double-click edit sketch.
     if ((tool === 'select' || tool === 'move') && e.detail < 2 && meshMode === 'object') {
       const hit0 = hitTest(raw);
@@ -5241,6 +5399,12 @@ export default function App(): JSX.Element {
       const shapeKind = pendingDiscipline.entry.shape_kind;
       if (shapeKind === 'point') { placeDiscipline([p]); return; }
       if (shapeKind === 'segment') {
+        // SA-105: MEP segments draw as a click-click route with
+        // Finish; other segment items keep two-click placement.
+        if (isMepSegmentItem(pendingDiscipline.entry.item)) {
+          setDisciplinePoints((pts) => [...pts, p]);
+          return;
+        }
         if (!disciplinePoints.length) { setDisciplinePoints([p]); return; }
         if (placeDiscipline([disciplinePoints[0], p])) setDisciplinePoints([]);
         return;
@@ -6261,6 +6425,23 @@ export default function App(): JSX.Element {
       }
       const circuit = (selected.parameters as Record<string, { value?: unknown }>)?.circuit;
       if (circuit?.value) rows.push(['Circuit', String(circuit.value)]);
+      // SA-105 MEP values (core report).
+      const mepSeg = (state?.mep?.segments ?? [])
+        .find((sg) => sg.element_id === selected.id);
+      if (mepSeg) {
+        rows.push([lang === 'ar' ? 'نظام MEP' : 'MEP system',
+          mepSystemLabel(mepSeg.system, lang === 'ar')]);
+        rows.push([lang === 'ar' ? 'المقاس' : 'Size', mepSeg.size_label]);
+        if (mepSeg.flow_lps !== null)
+          rows.push([lang === 'ar' ? 'التدفق' : 'Flow', `${mepSeg.flow_lps.toFixed(2)} L/s`]);
+        if (mepSeg.load_w !== null)
+          rows.push([lang === 'ar' ? 'الحمل' : 'Load', `${mepSeg.load_w.toFixed(0)} W`]);
+        if (mepSeg.velocity_mps !== null)
+          rows.push([lang === 'ar' ? 'السرعة' : 'Velocity',
+            `${mepSeg.velocity_mps.toFixed(2)} m/s${mepSeg.over_velocity ? ' ⚠' : ''}`]);
+        rows.push([lang === 'ar' ? 'متصل بالمصدر' : 'Connected to source',
+          mepSeg.connected_to_source ? '✓' : '✗']);
+      }
       rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
     }
     if (k.kind === 'ceiling') {
@@ -6273,7 +6454,7 @@ export default function App(): JSX.Element {
       rows.push([t.props.offset, uLen(k.elevation_offset)]);
     }
     return rows;
-  }, [selected, typeById, levelById, t, s, state]);
+  }, [selected, typeById, levelById, t, s, state, lang]);
 
   // SA-020 render list: dragged element shows its preview kind; a copy
   // drag adds a translucent ghost while the original stays in place.
@@ -6519,7 +6700,20 @@ export default function App(): JSX.Element {
       activeViewName={activeView ? viewName(activeView) : s.none}
       scaleLabel={scalePreset.label} />
   );
-  const propertiesContent = selectedAssemblyType && selectedAssemblyKind ? (
+  const propertiesContent = selected && state && isMepElement(state, selected) ? (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto max-[1100px]:w-72 max-[1100px]:max-w-[85vw] max-[1100px]:flex-none [&>aside]:w-full [&>aside]:shrink-0 [&>aside]:overflow-visible"
+      style={{ background: 'var(--sa-surface)' }}>
+      {propertiesPalette}
+      <MepEditor state={state} selected={selected} ar={lang === 'ar'}
+        onExecute={(command) => execute(command)}
+        onConnectPick={(id) => {
+          setMepConnectFrom(id);
+          setHint(lang === 'ar'
+            ? 'انقر عنصر MEP آخر للوصيل (Esc للإلغاء)'
+            : 'Click another MEP element to connect (Esc cancels)');
+        }} />
+    </div>
+  ) : selectedAssemblyType && selectedAssemblyKind ? (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto max-[1100px]:w-72 max-[1100px]:max-w-[85vw] max-[1100px]:flex-none [&>aside]:w-full [&>aside]:shrink-0 [&>aside]:overflow-visible"
       style={{ background: 'var(--sa-surface)' }}>
       {propertiesPalette}
@@ -7714,6 +7908,90 @@ export default function App(): JSX.Element {
             )}
           </>
         )}
+        {hasProject && viewMode === '2d' && tool === 'discipline'
+          && pendingDiscipline && isMepSegmentItem(pendingDiscipline.entry.item) && (<>
+          <label className="flex items-center gap-1.5">
+            <span className="text-slate-500">{lang === 'ar' ? 'النظام' : 'System'}:</span>
+            <select data-testid="mep-route-system" value={mepOpts.system}
+              aria-label={lang === 'ar' ? 'نظام MEP' : 'MEP system'}
+              onChange={(e) => setMepOpts((o) => ({
+                ...o, system: e.target.value as MepSystemTag }))}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5">
+              {systemsForItem(pendingDiscipline.entry.item).map((sys) => (
+                <option key={sys.tag} value={sys.tag}>
+                  {lang === 'ar' ? sys.ar : sys.en}
+                </option>
+              ))}
+            </select>
+          </label>
+          {pendingDiscipline.entry.diameter_m !== null ? (
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">Ø (mm):</span>
+              <input data-testid="mep-route-size" type="number" min={1} step={5} dir="ltr"
+                value={mepOpts.sizeMm} aria-label="Diameter mm"
+                onChange={(e) => setMepOpts((o) => ({ ...o, sizeMm: Number(e.target.value) }))}
+                className="w-[4.5rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+          ) : pendingDiscipline.entry.item === 'cable_tray' ? (
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">{lang === 'ar' ? 'العرض' : 'Width'} (mm):</span>
+              <input data-testid="mep-route-size" type="number" min={1} step={50} dir="ltr"
+                value={mepOpts.trayMm} aria-label="Tray width mm"
+                onChange={(e) => setMepOpts((o) => ({ ...o, trayMm: Number(e.target.value) }))}
+                className="w-[4.5rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+          ) : (<>
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">W (mm):</span>
+              <input data-testid="mep-route-width" type="number" min={1} step={50} dir="ltr"
+                value={mepOpts.widthMm} aria-label="Duct width mm"
+                onChange={(e) => setMepOpts((o) => ({ ...o, widthMm: Number(e.target.value) }))}
+                className="w-[4.5rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">H (mm):</span>
+              <input data-testid="mep-route-depth" type="number" min={1} step={50} dir="ltr"
+                value={mepOpts.depthMm} aria-label="Duct height mm"
+                onChange={(e) => setMepOpts((o) => ({ ...o, depthMm: Number(e.target.value) }))}
+                className="w-[4.5rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+          </>)}
+          {mepOpts.system === 'drainage' && (
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">{lang === 'ar' ? 'الميل %' : 'Slope %'}:</span>
+              <input data-testid="mep-route-slope" type="number" step={0.5} dir="ltr"
+                value={mepOpts.slopePercent} aria-label="Drainage slope percent"
+                onChange={(e) => setMepOpts((o) => ({ ...o, slopePercent: Number(e.target.value) }))}
+                className="w-[4rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+          )}
+          {mepOpts.system !== 'electrical' && (
+            <label className="flex items-center gap-1.5">
+              <span className="text-slate-500">
+                {lang === 'ar' ? 'حد السرعة (م/ث)' : 'Your velocity limit (m/s)'}:</span>
+              <input data-testid="mep-route-velocity" type="number" min={0} step={0.5} dir="ltr"
+                value={mepOpts.velocityLimit} aria-label="Velocity limit m/s"
+                onChange={(e) => setMepOpts((o) => ({ ...o, velocityLimit: Number(e.target.value) }))}
+                className="w-[4rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+            </label>
+          )}
+          <label className="flex items-center gap-1.5">
+            <span className="text-slate-500">{lang === 'ar' ? 'الارتفاع (م)' : 'Offset (m)'}:</span>
+            <input data-testid="mep-route-offset" type="number" step={0.1} dir="ltr"
+              value={mepOpts.offsetM} aria-label="Elevation offset m"
+              onChange={(e) => setMepOpts((o) => ({ ...o, offsetM: Number(e.target.value) }))}
+              className="w-[4rem] rounded border border-slate-300 bg-white px-1.5 py-0.5" />
+          </label>
+          <button type="button" data-testid="mep-route-finish"
+            disabled={disciplinePoints.length < 2}
+            onClick={() => finishCommand()}
+            className="rounded-full bg-emerald-600 px-3.5 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40">
+            ✓ {lang === 'ar' ? `إنهاء المسار (${disciplinePoints.length} نقطة)` : `Finish route (${disciplinePoints.length} pts)`}
+          </button>
+          <span className="text-slate-500">
+            {lang === 'ar' ? 'فحص أساسي — ليس تصميمًا كوديًا' : 'Basic check — not code design'}
+          </span>
+        </>)}
         {hasProject && viewMode === '2d' && (
           <label className="flex items-center gap-1.5 rounded-lg border-2 border-cyan-600 bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-900">
             <span>{s.activeLevel}:</span>
@@ -8793,7 +9071,14 @@ export default function App(): JSX.Element {
                         electrical: '#d97706', mechanical: '#0284c7', plumbing: '#0891b2',
                         civil: '#65a30d', infrastructure: '#7c3aed', structure: '#475569',
                       };
-                      const color = isSel ? '#dc2626' : (colors[computed.discipline] ?? '#334155');
+                      // SA-105: MEP segments colour by system; red
+                      // when over your velocity limit.
+                      const mepSeg = (state!.mep?.segments ?? [])
+                        .find((sg) => sg.element_id === el.id);
+                      const color = isSel ? '#dc2626'
+                        : mepSeg?.over_velocity ? '#dc2626'
+                        : mepSeg ? (mepSystemMeta(mepSeg.system)?.color ?? '#334155')
+                        : (colors[computed.discipline] ?? '#334155');
                       const pts = computed.footprint.map((pt) => toScreen(pt))
                         .map((pt) => `${pt.x},${pt.y}`).join(' ');
                       const labelPt = computed.footprint.length
@@ -8807,8 +9092,33 @@ export default function App(): JSX.Element {
                             <line {...(() => { const a = toScreen(k.shape.start);
                               const b = toScreen(k.shape.end);
                               return { x1: a.x, y1: a.y, x2: b.x, y2: b.y }; })()}
-                              stroke={color} strokeWidth={1.6} strokeDasharray="6 3" />
+                              stroke={color} strokeWidth={mepSeg ? 2.4 : 1.6}
+                              strokeDasharray={mepSeg && !mepSeg.connected_to_source
+                                ? '3 4' : mepSeg ? undefined : '6 3'} />
                           )}
+                          {/* SA-105 flow-direction arrow + end connectors */}
+                          {mepSeg?.flow_from && mepSeg?.flow_to && (() => {
+                            const a = toScreen(mepSeg.flow_from);
+                            const b = toScreen(mepSeg.flow_to);
+                            const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+                            const ang = Math.atan2(b.y - a.y, b.x - a.x);
+                            const tip = { x: mx + Math.cos(ang) * 9, y: my + Math.sin(ang) * 9 };
+                            const left = { x: mx + Math.cos(ang + 2.5) * 8, y: my + Math.sin(ang + 2.5) * 8 };
+                            const right = { x: mx + Math.cos(ang - 2.5) * 8, y: my + Math.sin(ang - 2.5) * 8 };
+                            return (
+                              <polygon data-testid="mep-flow-arrow"
+                                points={`${tip.x},${tip.y} ${left.x},${left.y} ${right.x},${right.y}`}
+                                fill={color} />
+                            );
+                          })()}
+                          {mepSeg && k.shape.shape === 'segment' && (<>
+                            <circle {...circleProps(toScreen(k.shape.start))} r={3.5}
+                              fill={mepSeg.start_connected ? color : '#ffffff'}
+                              stroke={color} strokeWidth={1.6} />
+                            <circle {...circleProps(toScreen(k.shape.end))} r={3.5}
+                              fill={mepSeg.end_connected ? color : '#ffffff'}
+                              stroke={color} strokeWidth={1.6} />
+                          </>)}
                           {k.shape.shape === 'terrain' && k.shape.points.map((tp, i) => {
                             const c = toScreen(tp.position);
                             return <circle key={i} cx={c.x} cy={c.y} r={3} fill={color} />;
@@ -9192,6 +9502,57 @@ export default function App(): JSX.Element {
                       ))}
                     </g>
                   )}
+                  {/* SA-105 MEP route preview + derived fittings */}
+                  {tool === 'discipline' && disciplinePoints.length > 0
+                    && pendingDiscipline && isMepSegmentItem(pendingDiscipline.entry.item) && (
+                    <g pointerEvents="none" data-testid="mep-route-preview">
+                      <polyline
+                        points={[...disciplinePoints, ...(cursor ? [cursor] : [])]
+                          .map((p) => toScreen(p))
+                          .map((pt) => `${pt.x},${pt.y}`).join(' ')}
+                        fill="none"
+                        stroke={mepSystemMeta(mepOpts.system)?.color ?? '#0284c7'}
+                        strokeWidth={3} strokeLinejoin="round" strokeLinecap="round" />
+                      {disciplinePoints.map((p, i) => (
+                        <circle key={i} {...circleProps(toScreen(p))} r={i === 0 ? 6 : 4.5}
+                          fill={i === 0 ? '#16a34a' : '#ffffff'}
+                          stroke={mepSystemMeta(mepOpts.system)?.color ?? '#0284c7'}
+                          strokeWidth={2} />
+                      ))}
+                    </g>
+                  )}
+                  {(state?.mep?.fittings ?? []).map((fitting, i) => {
+                    const c = toScreen(fitting.position);
+                    const color = mepSystemMeta(fitting.system)?.color ?? '#334155';
+                    return (
+                      <g key={`fitting-${i}`} pointerEvents="none" data-testid="mep-fitting">
+                        <circle cx={c.x} cy={c.y} r={6} fill="#ffffff"
+                          stroke={color} strokeWidth={2} />
+                        <text x={c.x} y={c.y + 3.5} textAnchor="middle"
+                          fontSize={8} fontWeight={700} fill={color}>
+                          {fitting.kind === 'tee' ? 'T' : fitting.kind === 'cross' ? '+'
+                            : fitting.kind === 'coupling' ? 'C' : 'L'}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {(state?.mep?.terminals ?? []).map((terminal) => {
+                    const c = toScreen(terminal.position);
+                    const color = mepSystemMeta(terminal.system)?.color ?? '#334155';
+                    return (
+                      <g key={`terminal-${terminal.element_id}`} pointerEvents="none"
+                        data-testid="mep-terminal">
+                        <rect x={c.x - 6} y={c.y - 6} width={12} height={12}
+                          fill={terminal.role === 'source' ? color : '#ffffff'}
+                          stroke={color} strokeWidth={2} />
+                        <text x={c.x} y={c.y + 3.5} textAnchor="middle"
+                          fontSize={8} fontWeight={700}
+                          fill={terminal.role === 'source' ? '#ffffff' : color}>
+                          {terminal.role === 'source' ? 'S' : 'T'}
+                        </text>
+                      </g>
+                    );
+                  })}
                   {inPlacePoints.length > 0 && (
                     <g pointerEvents="none">
                       <polyline

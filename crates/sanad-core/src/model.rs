@@ -4,6 +4,7 @@ use uuid::Uuid;
 use crate::annotation::AlignedDimension;
 use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue, Parameters};
 use crate::constraints::Constraint;
+use crate::mep::MepConnection;
 use crate::rooms::RoomTag;
 
 /// Stable UUID identity for engineering elements.
@@ -148,6 +149,8 @@ pub struct Project {
     pub(crate) room_tags: Vec<RoomTag>,
     /// SA-104 parametric constraints (serde-default for legacy JSON).
     pub(crate) constraints: Vec<Constraint>,
+    /// SA-105 explicit MEP connectors (serde-default for legacy JSON).
+    pub(crate) mep_connections: Vec<MepConnection>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -175,6 +178,8 @@ impl<'de> serde::Deserialize<'de> for Project {
             room_tags: Vec<RoomTag>,
             #[serde(default)]
             constraints: Vec<Constraint>,
+            #[serde(default)]
+            mep_connections: Vec<MepConnection>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
@@ -190,6 +195,7 @@ impl<'de> serde::Deserialize<'de> for Project {
             dimensions: raw.dimensions,
             room_tags: raw.room_tags,
             constraints: raw.constraints,
+            mep_connections: raw.mep_connections,
         };
         // Same shared invariants as command validation: a corrupt or
         // hand-edited project file can never load into an invalid model.
@@ -216,6 +222,7 @@ impl Project {
             dimensions: Vec::new(),
             room_tags: Vec::new(),
             constraints: Vec::new(),
+            mep_connections: Vec::new(),
         }
     }
 

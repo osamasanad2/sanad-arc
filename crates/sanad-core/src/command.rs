@@ -13,6 +13,7 @@ use crate::constraints::{propagate, Constraint, ConstraintId, ConstraintKind};
 use crate::flow::{column_section_key, evaluate as evaluate_flow, FlowGeometry, FlowGraph};
 use crate::import::ImportPlan;
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
+use crate::mep::{build_route_elements, MepConnection, MepConnectionId, MepPort, MepSystem};
 use crate::model::{Element, ElementId, Project};
 use crate::rooms::{RoomTag, RoomTagId};
 use crate::units::{Angle, Length, Quantity};
@@ -465,6 +466,35 @@ pub enum Command {
     /// SA-104 remove a parametric constraint by id.
     DeleteConstraint {
         id: ConstraintId,
+    },
+    /// SA-105 draw an MEP route: polyline points become connected
+    /// discipline segments (pipe/duct/tray/conduit) in one system,
+    /// one undo step. `slope_percent` is the fall along the drawn
+    /// direction (drainage); fittings are derived at the bends.
+    AddMepRoute {
+        ids: Vec<ElementId>,
+        name: String,
+        type_id: TypeId,
+        level: LevelId,
+        system: MepSystem,
+        points: Vec<Point2>,
+        elevation_offset: f64,
+        slope_percent: f64,
+        velocity_limit_mps: Option<f64>,
+    },
+    /// SA-105 explicit connector between two MEP ports, joining
+    /// them regardless of plan distance (coincident same-system
+    /// ports already connect within the core tolerance).
+    ConnectMep {
+        id: MepConnectionId,
+        a: ElementId,
+        a_port: MepPort,
+        b: ElementId,
+        b_port: MepPort,
+    },
+    /// SA-105 remove an explicit MEP connector by id.
+    DisconnectMep {
+        id: MepConnectionId,
     },
 }
 
@@ -943,6 +973,8 @@ fn hosts_openings(project: &Project, id: ElementId) -> bool {
 fn validate_candidate(project: &Project, mutate: impl FnOnce(&mut Project)) -> ValidationResult {
     let mut candidate = project.clone();
     mutate(&mut candidate);
+    // SA-105: MEP connectors to removed elements cascade away.
+    candidate.prune_mep_connections();
     match candidate.validate() {
         Ok(()) => ValidationResult::Ok,
         Err(message) => invalid(message),
@@ -2300,7 +2332,10 @@ fn pin_guard(command: &Command, project: &Project) -> Option<ValidationResult> {
         | Command::OffsetProfile { .. }
         | Command::BakeFlow { .. }
         | Command::DeleteConstraint { .. }
+        | Command::AddMepRoute { .. }
+        | Command::DisconnectMep { .. }
         | Command::ImportBatch { .. } => Vec::new(),
+        Command::ConnectMep { a, b, .. } => vec![*a, *b],
         Command::AddConstraint { kind, .. } => kind
             .edge()
             .map(|(_, driven)| vec![driven])
@@ -3432,6 +3467,98 @@ impl Command {
                     invalid("constraint.not_found: constraint not found".into())
                 }
             }
+            Command::AddMepRoute {
+                ids,
+                name,
+                type_id,
+                level,
+                system,
+                points,
+                elevation_offset,
+                slope_percent,
+                velocity_limit_mps,
+            } => {
+                // Idempotent replay: every segment already present
+                // with the route name prefix.
+                if !ids.is_empty()
+                    && ids.iter().all(|id| project.element(*id).is_some())
+                {
+                    return ValidationResult::Ok;
+                }
+                match build_route_elements(
+                    project,
+                    ids,
+                    name,
+                    *type_id,
+                    *level,
+                    *system,
+                    points,
+                    *elevation_offset,
+                    *slope_percent,
+                    *velocity_limit_mps,
+                ) {
+                    Ok(elements) => validate_candidate(project, |c| {
+                        for element in elements {
+                            c.add_element(element);
+                        }
+                    }),
+                    Err(message) => invalid(message),
+                }
+            }
+            Command::ConnectMep {
+                id,
+                a,
+                a_port,
+                b,
+                b_port,
+            } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if id.is_nil() {
+                    return invalid("mep.id_nil: connection id must not be nil".into());
+                }
+                if let Some(existing) =
+                    project.mep_connections().iter().find(|c| c.id == *id)
+                {
+                    return if existing.a == *a
+                        && existing.a_port == *a_port
+                        && existing.b == *b
+                        && existing.b_port == *b_port
+                    {
+                        ValidationResult::Ok
+                    } else {
+                        invalid(
+                            "id.duplicate: connection id already exists with different data"
+                                .into(),
+                        )
+                    };
+                }
+                if project.id_exists(id.value()) {
+                    return invalid(format!(
+                        "id.duplicate: id {} is already used in this project",
+                        id.value()
+                    ));
+                }
+                let connection = MepConnection {
+                    id: *id,
+                    a: *a,
+                    a_port: *a_port,
+                    b: *b,
+                    b_port: *b_port,
+                };
+                validate_candidate(project, |c| c.add_mep_connection(connection))
+            }
+            Command::DisconnectMep { id } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.mep_connections().iter().any(|c| c.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("mep.connection_not_found: MEP connection not found".into())
+                }
+            }
             // SA-078 variants are handled by modify_plan_for above.
             Command::ScaleElements { .. }
             | Command::StretchElements { .. }
@@ -3465,13 +3592,18 @@ impl CommandBus {
         // (one undo step, no partial propagation). Constraint-free
         // projects keep the historical fast path untouched.
         if project.constraints().is_empty() && !matches!(command, Command::AddConstraint { .. }) {
-            return Self::apply_inner(command, project);
+            let result = Self::apply_inner(command, project);
+            if result == ValidationResult::Ok {
+                project.prune_mep_connections();
+            }
+            return result;
         }
         let backup = project.clone();
         let result = Self::apply_inner(command, project);
         if result != ValidationResult::Ok {
             return result;
         }
+        project.prune_mep_connections();
         match propagate(project).and_then(|()| project.validate()) {
             Ok(()) => ValidationResult::Ok,
             Err(message) => {
@@ -4067,6 +4199,61 @@ impl CommandBus {
             }
             Command::DeleteConstraint { id } => {
                 let removed = project.remove_constraint(*id);
+                debug_assert!(removed);
+                ValidationResult::Ok
+            }
+            Command::AddMepRoute {
+                ids,
+                name,
+                type_id,
+                level,
+                system,
+                points,
+                elevation_offset,
+                slope_percent,
+                velocity_limit_mps,
+            } => {
+                if ids.iter().all(|id| project.element(*id).is_some()) {
+                    return ValidationResult::Ok; // idempotent replay
+                }
+                let elements = build_route_elements(
+                    project,
+                    ids,
+                    name,
+                    *type_id,
+                    *level,
+                    *system,
+                    points,
+                    *elevation_offset,
+                    *slope_percent,
+                    *velocity_limit_mps,
+                )
+                .expect("validation guaranteed the route builds");
+                for element in elements {
+                    project.add_element(element);
+                }
+                ValidationResult::Ok
+            }
+            Command::ConnectMep {
+                id,
+                a,
+                a_port,
+                b,
+                b_port,
+            } => {
+                if !project.mep_connections().iter().any(|c| c.id == *id) {
+                    project.add_mep_connection(MepConnection {
+                        id: *id,
+                        a: *a,
+                        a_port: *a_port,
+                        b: *b,
+                        b_port: *b_port,
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::DisconnectMep { id } => {
+                let removed = project.remove_mep_connection(*id);
                 debug_assert!(removed);
                 ValidationResult::Ok
             }

@@ -31,6 +31,12 @@
 //!   types/elements export as `IfcCurtainWallType`/`IfcCurtainWall`
 //!   with grid spacings in a `SanadCurtainWall` property set —
 //!   panels/mullions are not separate elements (stated in the pset).
+//! - SA-105 MEP: pipe/duct/cable-carrier segments (above) grouped
+//!   per system into `IfcDistributionSystem` +
+//!   `IfcRelAssignsToGroup` (predefined type from the system:
+//!   domestic cold water / sewage / ventilation / exhaust /
+//!   electrical); fittings are derived counts in the core report,
+//!   not separate IFC elements (documented limit).
 //! - `Qto_*BaseQuantities` element quantities computed from the same
 //!   geometry as `sanad_core::quantities` (gross at intersections,
 //!   openings deducted from host wall net area/volume), and instance /
@@ -963,6 +969,13 @@ impl Writer {
             );
         }
 
+        // SA-105: element index -> exported entity, for MEP system
+        // grouping below (contained is consumed by the loop after).
+        let entity_by_index: BTreeMap<usize, usize> = contained
+            .values()
+            .flat_map(|items| items.iter().copied())
+            .collect();
+
         // Type assignment + spatial containment relationships.
         for (type_key, objects) in &by_type {
             if let Some(&type_entity) = type_entities.get(type_key) {
@@ -995,6 +1008,64 @@ impl Writer {
                         storey.entity
                     ),
                 );
+            }
+        }
+
+        // SA-105 MEP systems: IfcDistributionSystem per system with
+        // its segments + terminals assigned via IfcRelAssignsToGroup.
+        let report = project.mep_report();
+        if !report.systems.is_empty() {
+            let index_of = |id: sanad_core::model::ElementId| {
+                project.elements().iter().position(|e| e.id() == id)
+            };
+            for system in &report.systems {
+                let predefined = match system.system.as_str() {
+                    "domestic_water" => ".DOMESTIC_COLD_WATER.",
+                    "drainage" => ".SEWAGE.",
+                    "hvac_supply" => ".VENTILATION.",
+                    "hvac_return" => ".EXHAUST.",
+                    "electrical" => ".ELECTRICAL.",
+                    _ => ".NOTDEFINED.",
+                };
+                let base = derived(project.id(), &format!("mep-system:{}", system.system));
+                let system_entity = self.add(
+                    "IFCDISTRIBUTIONSYSTEM",
+                    format!(
+                        "{},#{},{},'Sanad Arc MEP system (basic check, not code design)',$,{},{}",
+                        self.gid(base),
+                        self.owner,
+                        step_string(&system.system),
+                        step_string(&system.system),
+                        predefined
+                    ),
+                );
+                let mut objects: Vec<usize> = Vec::new();
+                for segment in report.segments.iter().filter(|s| s.system == system.system) {
+                    if let Some(entity) = index_of(segment.element_id)
+                        .and_then(|i| entity_by_index.get(&i).copied())
+                    {
+                        objects.push(entity);
+                    }
+                }
+                for terminal in report.terminals.iter().filter(|t| t.system == system.system) {
+                    if let Some(entity) = index_of(terminal.element_id)
+                        .and_then(|i| entity_by_index.get(&i).copied())
+                    {
+                        objects.push(entity);
+                    }
+                }
+                if !objects.is_empty() {
+                    self.add(
+                        "IFCRELASSIGNSTOGROUP",
+                        format!(
+                            "{},#{},$,$,{},$,#{}",
+                            self.gid(derived(base, "rel:assigns")),
+                            self.owner,
+                            refs(&objects),
+                            system_entity
+                        ),
+                    );
+                }
             }
         }
     }
@@ -3017,6 +3088,11 @@ mod tests {
             "IFCFOOTING(",
             "IFCMEMBER(",
             "Qto_DisciplineBaseQuantities",
+            // SA-105 MEP system grouping.
+            "IFCDISTRIBUTIONSYSTEM(",
+            "IFCRELASSIGNSTOGROUP(",
+            ".DOMESTIC_COLD_WATER.",
+            ".ELECTRICAL.",
         ] {
             assert!(ifc.contains(needle), "missing {needle}");
         }

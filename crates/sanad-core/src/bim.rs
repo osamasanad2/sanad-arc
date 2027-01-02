@@ -1532,6 +1532,7 @@ impl Project {
             || self.dimensions().iter().any(|d| d.id.value() == id)
             || self.room_tags().iter().any(|t| t.id.value() == id)
             || self.constraints().iter().any(|c| c.id.value() == id)
+            || self.mep_connections().iter().any(|c| c.id.value() == id)
     }
 
     pub fn level(&self, id: LevelId) -> Option<&Level> {
@@ -1691,6 +1692,7 @@ impl Project {
                 || !self.dimensions().is_empty()
                 || !self.room_tags().is_empty()
                 || !self.constraints().is_empty()
+                || !self.mep_connections().is_empty()
             {
                 return Err(err(
                     "project.uninitialized_populated",
@@ -1973,6 +1975,9 @@ impl Project {
         for constraint in self.constraints() {
             claim(constraint.id.value(), "constraint")?;
         }
+        for connection in self.mep_connections() {
+            claim(connection.id.value(), "mep_connection")?;
+        }
         // Room numbers unique when set (instance parameter "number").
         let mut room_numbers = HashSet::new();
         for element in self.elements() {
@@ -1991,7 +1996,8 @@ impl Project {
         self.validate_openings()?;
         self.validate_room_tags()?;
         self.validate_dimensions()?;
-        self.validate_constraints()
+        self.validate_constraints()?;
+        self.validate_mep_connections()
     }
 
     fn require_level(&self, prefix: &str, id: LevelId) -> Result<&Level, String> {
