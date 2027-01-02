@@ -10,6 +10,7 @@ import {
 import type { ShellStrings } from './i18n-shell';
 import type { Strings } from '../i18n';
 import { displayUnitLabel, displayValue, parseDisplay, uQuantity } from '../units';
+import { fittingLabel, mepSystemLabel } from './mep';
 import {
   OPENING_SHAPES, openingArea, openingHeight, openingShapeLabel,
   openingWidth, presetShape, resizeShape, type OpeningShapeTag,
@@ -571,6 +572,39 @@ export default function PropertiesPalette(p: Props): JSX.Element {
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+            {/* SA-105 MEP quantities: length per system/size,
+                fitting + terminal counts, circuit loads (core). */}
+            {state?.mep && state?.mep.quantities.length > 0 && (
+              <div data-testid="mep-quantities-panel" className="mt-3">
+                <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                  {p.rtl ? 'كميات MEP (فحص أساسي — ليس تصميمًا كوديًا)'
+                    : 'MEP quantities (basic check — not code design)'}
+                </div>
+                <ul className="space-y-0.5 text-[12.5px] text-slate-700">
+                  {state?.mep.quantities.map((q, i) => (
+                    <li key={i} className="flex justify-between gap-2">
+                      <span>
+                        {mepSystemLabel(q.system, p.rtl)} ·{' '}
+                        {q.category === 'fitting'
+                          ? `${fittingLabel(q.label.split(' ')[0], p.rtl)} ${q.label.split(' ').slice(1).join(' ')}`
+                          : q.category === 'terminal' ? (p.rtl ? 'أطراف' : 'terminals')
+                          : q.category === 'source' ? (p.rtl ? 'مصادر' : 'sources')
+                          : q.label}
+                      </span>
+                      <span dir="ltr" className="font-mono">
+                        {q.measure === 'length' ? q.value.toFixed(2) : q.value.toFixed(0)} {q.unit}
+                      </span>
+                    </li>
+                  ))}
+                  {state?.mep.circuits.map((c) => (
+                    <li key={c.circuit} className="flex justify-between gap-2">
+                      <span>{p.rtl ? 'الدائرة' : 'Circuit'} {c.circuit} ({c.terminal_count})</span>
+                      <span dir="ltr" className="font-mono">{c.load_w.toFixed(0)} W</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
             <p className="mt-2 text-[11px] text-slate-400">{t.grossNote}</p>

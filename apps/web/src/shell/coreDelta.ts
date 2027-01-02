@@ -54,5 +54,6 @@ export function applyStateDelta(
     }
   }
   if (delta.warnings) next.warnings = delta.warnings.replace;
+  if (delta.mep) next.mep = delta.mep.replace;
   return next;
 }

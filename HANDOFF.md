@@ -2,6 +2,14 @@
 
 Root handoff is maintained by the project-level coordinator. Individual task records are maintained by their assigned agents. Update this file and the task record when handing work off.
 
+## SA-105 — MEP networks (systems/routing/fittings/basic flow-load)
+
+- Kernel `mep.rs`: segments reuse SA-035 discipline elements (pipe/network pipe/duct rect+round/cable tray/conduit); systems domestic_water/drainage/hvac_supply/hvac_return/electrical via `system` parameter. Connectors: same-system endpoints/terminals coincident in plan ≤0.05 m or explicit stored `MepConnection` (`ConnectMep`/`DisconnectMep`, SEVC `mep_connection`, cascade on delete). `AddMepRoute` polyline → connected segments (size from type, offset, drainage slope fall %, user velocity limit), one undo. Fittings derived from node degree/angle (elbow/coupling/tee/cross) — counted/located, not placed elements.
+- Basic check ONLY, not code design (labelled in UI/report/IFC): BFS accumulation of user terminal demands (flow L/s, fixture units × user's own factor, load W + circuit totals) to the marked source, velocity = Q/A vs USER limit, disconnected/no-source/over-velocity/rising-drainage/loop warnings. Quantities: length per system/size, fitting/terminal/source counts, circuit loads. Clash via existing discipline solids (sloped subdivided).
+- IFC4: pipe/duct/cable-carrier segments grouped per system into `IfcDistributionSystem` + `IfcRelAssignsToGroup`; fittings not separate IFC elements.
+- Web EN/AR: Pipe/Drainage/Duct/Return-Duct/Cable-Tray/Conduit Run ribbon tools, click-click route + preview + options bar (system/size/slope/limit/offset/Finish), plan system colours + flow arrows + connector dots + fitting/source/terminal markers, 3D tubes/oriented boxes by system, Properties MEP editor (role/source end/demand/limit/connect-to) + quantities panel lines, warnings in bottom error list.
+- Checks: cargo workspace **307 passed** (8 new mep known-answers); WASM regenerated 6,176,083 B (6 chunks); tsc/build clean; headless Chromium laptop 1400 EN + phone 390 AR 18/18 (route→elbow→editor→source+2 L/s→arrows/velocity 1.02 m/s→3D), screenshots inspected. Record: `docs/development/tasks/SA-105.md`. Honest limits there (endpoint connectors only, loop flow NotChecked, fittings derived). Owner visual confirmation pending.
+
 ## SA-104 — Constraints/dependency graph + live sections/schedules/sheets
 
 - Kernel constraints (`constraints.rs`, stored on project + SEVC entity): align / lock-distance / equal-length / hosted-follow / lock-position / level-lock; dependency graph with cycle + same-DOF conflict rejection in `Project::validate`; every command transactional while constraints exist (apply → topological propagation, hosted openings slide along host wall → re-validate, rollback untouched on `constraint.*` error, one undo). Delete refuses constrained elements; join/explode cascade-removes dangling constraints.

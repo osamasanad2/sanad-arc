@@ -233,6 +233,8 @@ export type ProjectState = {
   meshes?: MeshComputedState[];
   discipline_catalog?: DisciplineCatalogEntry[];
   disciplines?: DisciplineComputedState[];
+  /** SA-105 MEP network report (core-computed). */
+  mep?: MepReportState;
   warnings?: { code: string; severity: string; element_id: string;
     element_name: string; message: string }[];
 };
@@ -257,6 +259,37 @@ export type DisciplineComputedState = {
   element_id: string; discipline: string; item: string; shape_kind: string;
   length_m: number | null; area_m2: number | null; volume_m3: number | null;
   count: number; footprint: Point[]; terrain_triangles: [number, number, number][];
+};
+/** SA-105 MEP networks: core report (basic check, not code design). */
+export type MepSegmentState = {
+  element_id: string; name: string; system: string; item: string;
+  start: Point; end: Point; start_offset_m: number; end_offset_m: number;
+  length_m: number; plan_length_m: number; size_label: string;
+  diameter_m: number | null; width_m: number; depth_m: number;
+  area_m2: number | null; slope_percent: number;
+  flow_lps: number | null; load_w: number | null;
+  velocity_mps: number | null; velocity_limit_mps: number | null;
+  over_velocity: boolean; connected_to_source: boolean;
+  start_connected: boolean; end_connected: boolean;
+  flow_from: Point | null; flow_to: Point | null;
+};
+export type MepReportState = {
+  segments: MepSegmentState[];
+  fittings: { kind: string; system: string; size_label: string;
+    position: Point; segment_ids: string[] }[];
+  terminals: { element_id: string; name: string; system: string;
+    role: string; position: Point; flow_lps: number | null;
+    load_w: number | null; circuit: string | null; connected: boolean }[];
+  quantities: { system: string; category: string; label: string;
+    measure: string; value: number; unit: string }[];
+  circuits: { circuit: string; load_w: number; terminal_count: number }[];
+  systems: { system: string; segment_count: number; length_m: number;
+    terminal_count: number; source_count: number; fitting_count: number;
+    total_flow_lps: number; total_load_w: number }[];
+  warnings: { code: string; element_id: string | null; message: string }[];
+  connections: { id: string; a: string; a_port: string; b: string; b_port: string }[];
+  connect_tolerance_m: number;
+  note: string;
 };
 export type QuantityTotal = {
   type_id: string | null;
@@ -319,8 +352,10 @@ export type StateDelta = {
   id?: string | null;
   name?: string;
   warnings?: { replace: ProjectState['warnings'] };
+  mep?: { replace: ProjectState['mep'] };
   [field: string]: StateDeltaEntry | boolean | string | null
-    | { replace: ProjectState['warnings'] } | undefined;
+    | { replace: ProjectState['warnings'] }
+    | { replace: ProjectState['mep'] } | undefined;
 };
 export type CoreResponse = {
   contract_version: number;

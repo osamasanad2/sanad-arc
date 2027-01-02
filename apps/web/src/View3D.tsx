@@ -122,6 +122,9 @@ export type View3DState = {
   wall_footprints?: { element_id: string; polygon: Point[] }[];
   disciplines?: { element_id: string; discipline: string; item: string;
     footprint: Point[]; terrain_triangles: [number, number, number][] }[];
+  /** SA-105 MEP report (system colours in 3D). */
+  mep?: { segments: { element_id: string; system: string;
+    over_velocity: boolean }[] };
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -2999,7 +3002,17 @@ function buildModel(
         electrical: 0xd97706, mechanical: 0x0284c7, plumbing: 0x0891b2,
         civil: 0x65a30d, infrastructure: 0x7c3aed, structure: 0x64748b,
       };
-      const baseColor = colors[computed?.discipline ?? ''] ?? 0x334155;
+      // SA-105: MEP segments colour by system (red over your
+      // velocity limit); round = tube, rectangular = oriented box.
+      const mepSeg = (state.mep?.segments ?? [])
+        .find((sg) => sg.element_id === el.id);
+      const systemColors: Record<string, number> = {
+        domestic_water: 0x0284c7, drainage: 0x65a30d,
+        hvac_supply: 0x0891b2, hvac_return: 0x7c3aed, electrical: 0xd97706,
+      };
+      const baseColor = mepSeg?.over_velocity ? 0xdc2626
+        : mepSeg ? (systemColors[mepSeg.system] ?? 0x334155)
+        : colors[computed?.discipline ?? ''] ?? 0x334155;
       const mat = new THREE.MeshStandardMaterial({
         color: baseColor,
         roughness: 0.55, metalness: 0.25,
@@ -3033,6 +3046,21 @@ function buildModel(
         mesh.position.copy(a.clone().add(b).multiplyScalar(0.5));
         mesh.quaternion.setFromUnitVectors(
           new THREE.Vector3(0, 1, 0), b.clone().sub(a).normalize());
+        mesh.castShadow = true;
+        mesh.userData.elementId = el.id;
+        model.add(mesh);
+      } else if (k.shape.shape === 'segment' && dims && mepSeg) {
+        // Oriented box along the (possibly sloped) segment axis:
+        // width across, depth vertical, length along start->end.
+        const a = new THREE.Vector3(k.shape.start.x,
+          baseY + k.shape.start_offset + dims.depth / 2, -k.shape.start.y);
+        const b = new THREE.Vector3(k.shape.end.x,
+          baseY + k.shape.end_offset + dims.depth / 2, -k.shape.end.y);
+        const len = a.distanceTo(b);
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(dims.width, dims.depth, len), mat);
+        mesh.position.copy(a.clone().add(b).multiplyScalar(0.5));
+        mesh.lookAt(b);
         mesh.castShadow = true;
         mesh.userData.elementId = el.id;
         model.add(mesh);
