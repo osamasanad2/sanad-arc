@@ -9,6 +9,7 @@ use crate::bim::{
     MaterialCategory, ParameterValue, Parameters, Point2, TypeId, TypeKind,
 };
 use crate::components::catalog_entry;
+use crate::constraints::{propagate, Constraint, ConstraintId, ConstraintKind};
 use crate::flow::{column_section_key, evaluate as evaluate_flow, FlowGeometry, FlowGraph};
 use crate::import::ImportPlan;
 use crate::mesh::{apply_operation, build_primitive, MeshOperation, MeshPrimitive};
@@ -453,6 +454,17 @@ pub enum Command {
     /// duplicate batch is rejected untouched.
     ImportBatch {
         plan: ImportPlan,
+    },
+    /// SA-104 add a parametric constraint. Adding snaps the driven
+    /// element to satisfy it immediately (one undo step); cycles and
+    /// conflicting drivers are rejected untouched.
+    AddConstraint {
+        id: ConstraintId,
+        kind: ConstraintKind,
+    },
+    /// SA-104 remove a parametric constraint by id.
+    DeleteConstraint {
+        id: ConstraintId,
     },
 }
 
@@ -2287,7 +2299,12 @@ fn pin_guard(command: &Command, project: &Project) -> Option<ValidationResult> {
         | Command::ArrayCopies { .. }
         | Command::OffsetProfile { .. }
         | Command::BakeFlow { .. }
+        | Command::DeleteConstraint { .. }
         | Command::ImportBatch { .. } => Vec::new(),
+        Command::AddConstraint { kind, .. } => kind
+            .edge()
+            .map(|(_, driven)| vec![driven])
+            .unwrap_or_else(|| kind.element_refs()),
         Command::AddBimElement { kind, .. } => kind.host_wall().into_iter().collect(),
         Command::RemoveElement { id }
         | Command::DeleteElement { id }
@@ -2472,6 +2489,12 @@ impl Command {
                 if project.dimension_references(*id) {
                     return invalid(
                         "element.referenced_by_dimension: element is referenced by a dimension; delete the dimension first"
+                            .into(),
+                    );
+                }
+                if project.constraint_references(*id) {
+                    return invalid(
+                        "element.constrained: element is referenced by a constraint; delete the constraint first (Constraints panel)"
                             .into(),
                     );
                 }
@@ -3368,6 +3391,47 @@ impl Command {
                     c.set_type_parameter(type_id, key, value);
                 })
             }
+            Command::AddConstraint { id, kind } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if id.is_nil() {
+                    return invalid("constraint.id_nil: constraint id must not be nil".into());
+                }
+                if let Some(existing) = project.constraints().iter().find(|c| c.id == *id) {
+                    return if existing.kind == *kind {
+                        ValidationResult::Ok // idempotent replay
+                    } else {
+                        invalid(
+                            "id.duplicate: constraint id already exists with different data".into(),
+                        )
+                    };
+                }
+                if project.id_exists(id.value()) {
+                    return invalid(format!(
+                        "id.duplicate: id {} is already used in this project",
+                        id.value()
+                    ));
+                }
+                let constraint = Constraint {
+                    id: *id,
+                    kind: kind.clone(),
+                };
+                // Candidate validation covers refs, cycle and conflicts;
+                // satisfiability is proven by propagation in apply(),
+                // which rolls back untouched on failure.
+                validate_candidate(project, |c| c.add_constraint(constraint))
+            }
+            Command::DeleteConstraint { id } => {
+                if !project.is_initialized() {
+                    return invalid("project.not_initialized: project not initialized".into());
+                }
+                if project.constraints().iter().any(|c| c.id == *id) {
+                    ValidationResult::Ok
+                } else {
+                    invalid("constraint.not_found: constraint not found".into())
+                }
+            }
             // SA-078 variants are handled by modify_plan_for above.
             Command::ScaleElements { .. }
             | Command::StretchElements { .. }
@@ -3395,6 +3459,29 @@ impl CommandBus {
     /// Apply a validated command to the project. Returns validation result;
     /// on Invalid, the project is left unchanged.
     pub fn apply(command: &Command, project: &mut Project) -> ValidationResult {
+        // SA-104: with constraints present, every command is
+        // transactional — apply, propagate the dependency graph, and
+        // re-validate; any failure restores the exact prior state
+        // (one undo step, no partial propagation). Constraint-free
+        // projects keep the historical fast path untouched.
+        if project.constraints().is_empty() && !matches!(command, Command::AddConstraint { .. }) {
+            return Self::apply_inner(command, project);
+        }
+        let backup = project.clone();
+        let result = Self::apply_inner(command, project);
+        if result != ValidationResult::Ok {
+            return result;
+        }
+        match propagate(project).and_then(|()| project.validate()) {
+            Ok(()) => ValidationResult::Ok,
+            Err(message) => {
+                *project = backup;
+                ValidationResult::Invalid(message)
+            }
+        }
+    }
+
+    fn apply_inner(command: &Command, project: &mut Project) -> ValidationResult {
         let result = command.validate(project);
         if result != ValidationResult::Ok {
             return result;
@@ -3967,6 +4054,20 @@ impl CommandBus {
                 value,
             } => {
                 project.set_type_parameter(*type_id, key.clone(), value.clone());
+                ValidationResult::Ok
+            }
+            Command::AddConstraint { id, kind } => {
+                if !project.constraints().iter().any(|c| c.id == *id) {
+                    project.add_constraint(Constraint {
+                        id: *id,
+                        kind: kind.clone(),
+                    });
+                }
+                ValidationResult::Ok
+            }
+            Command::DeleteConstraint { id } => {
+                let removed = project.remove_constraint(*id);
+                debug_assert!(removed);
                 ValidationResult::Ok
             }
             // SA-078 variants are handled by modify_plan_for above.

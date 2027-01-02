@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::bim::{ElementKind, LevelId, TypeKind};
 use crate::clash::{discipline_of, project_solids, Solid};
 use crate::model::Project;
-use crate::quantities::{element_quantities, Measure};
+use crate::quantities::{element_quantities, project_takeoff, Measure};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "view", rename_all = "snake_case")]
@@ -427,8 +427,11 @@ fn type_name(project: &Project, element: &crate::model::Element) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-/// Schedule categories: "walls" | "openings" | "components" |
-/// "rooms" | "elements" (every placed element with discipline).
+/// Schedule categories: "walls" | "doors" | "windows" | "openings" |
+/// "components" | "rooms" | "materials" (takeoff grouped by material)
+/// | "elements" (every placed element with discipline). SA-104 added
+/// doors/windows/materials; tables are recomputed from the live model
+/// on every call, so they can never go stale.
 pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, String> {
     let table = |title: &str, columns: &[&str], rows: Vec<Vec<String>>| ScheduleTable {
         title: title.to_string(),
@@ -477,9 +480,17 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                 rows,
             ))
         }
-        "openings" => {
+        "openings" | "doors" | "windows" => {
             let mut rows = Vec::new();
             for element in project.elements() {
+                if category == "doors" && !matches!(element.kind(), ElementKind::Door { .. }) {
+                    continue;
+                }
+                if category == "windows"
+                    && !matches!(element.kind(), ElementKind::Window { .. })
+                {
+                    continue;
+                }
                 let (host_wall, offset) = match element.kind() {
                     ElementKind::Door {
                         host_wall,
@@ -555,7 +566,11 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                 ]);
             }
             Ok(table(
-                "Opening Schedule",
+                match category {
+                    "doors" => "Door Schedule",
+                    "windows" => "Window Schedule",
+                    _ => "Opening Schedule",
+                },
                 &[
                     "Name",
                     "Kind",
@@ -621,6 +636,63 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
                 rows,
             ))
         }
+        "materials" => {
+            // SA-104 material quantities: takeoff lines grouped by
+            // material + measure (compound layers contribute their
+            // own material, SA-103). Unmaterialed lines are grouped
+            // honestly under "(no material)" instead of dropped.
+            let mut groups: Vec<(String, &'static str, &'static str, f64, Vec<uuid::Uuid>)> =
+                Vec::new();
+            for line in project_takeoff(project) {
+                let name = line
+                    .material_id
+                    .and_then(|id| project.material(id))
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "(no material)".to_string());
+                let measure = match line.measure {
+                    Measure::Length => "length",
+                    Measure::Area => "area",
+                    Measure::Volume => "volume",
+                    Measure::Count => "count",
+                };
+                match groups
+                    .iter_mut()
+                    .find(|(n, m, _, _, _)| *n == name && *m == measure)
+                {
+                    Some(entry) => {
+                        entry.3 += line.value;
+                        if !entry.4.contains(&line.element_id.value()) {
+                            entry.4.push(line.element_id.value());
+                        }
+                    }
+                    None => groups.push((
+                        name,
+                        measure,
+                        line.unit,
+                        line.value,
+                        vec![line.element_id.value()],
+                    )),
+                }
+            }
+            groups.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(b.1)));
+            let rows = groups
+                .into_iter()
+                .map(|(name, measure, unit, value, elements)| {
+                    vec![
+                        name,
+                        measure.to_string(),
+                        fmt(value),
+                        unit.to_string(),
+                        elements.len().to_string(),
+                    ]
+                })
+                .collect();
+            Ok(table(
+                "Material Schedule",
+                &["Material", "Measure", "Quantity", "Unit", "Elements"],
+                rows,
+            ))
+        }
         "elements" => {
             let rows = project
                 .elements()
@@ -643,7 +715,7 @@ pub fn schedule(project: &Project, category: &str) -> Result<ScheduleTable, Stri
             ))
         }
         other => Err(format!(
-            "sheet.unknown_schedule: '{other}' (walls|openings|components|rooms|elements)"
+            "sheet.unknown_schedule: '{other}' (walls|doors|windows|openings|components|rooms|materials|elements)"
         )),
     }
 }

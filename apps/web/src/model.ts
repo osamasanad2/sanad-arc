@@ -162,6 +162,15 @@ export type RoomComputedState = {
   segments: { element_id: string; length_m: number }[];
 };
 export type RoomTagState = { id: string; room_id: string; position: Point; level: string };
+/** SA-104 parametric constraint (core-solved dependency graph). */
+export type ConstraintKind =
+  | { constraint: 'align'; driver: string; driven: string; axis: 'x' | 'y' }
+  | { constraint: 'lock_distance'; driver: string; driven: string; axis: 'x' | 'y'; distance: number }
+  | { constraint: 'equal_length'; driver: string; driven: string }
+  | { constraint: 'hosted_follow'; host: string; follower: string; offset: Point }
+  | { constraint: 'lock_position'; element: string; position: Point }
+  | { constraint: 'level_lock'; element: string; level: string };
+export type ConstraintState = { id: string; kind: ConstraintKind };
 /** SA-030 core-derived circulation values (UI renders, never computes). */
 export type Point3 = { x: number; y: number; z: number };
 export type RailingStyle = 'balusters' | 'posts' | 'glass' | 'cable';
@@ -214,6 +223,7 @@ export type ProjectState = {
   wall_footprints?: WallFootprintState[];
   rooms?: RoomComputedState[];
   room_tags?: RoomTagState[];
+  constraints?: ConstraintState[];
   stairs?: StairComputedState[];
   roofs?: RoofComputedState[];
   ramps?: RampComputedState[];
