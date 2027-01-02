@@ -54,6 +54,7 @@ import AnalysisPanel from './shell/AnalysisPanel';
 import AdkPanel from './shell/AdkPanel';
 import SheetsPanel, { type SectionMarker } from './shell/SheetsPanel';
 import ConstraintsPanel, { constraintErrorAr } from './shell/ConstraintsPanel';
+import StructurePanel, { structureErrorAr, type StructureTab } from './shell/StructurePanel';
 import { MepEditor, isMepElement } from './shell/MepEditor';
 import {
   isMepSegmentItem, mepSystemLabel, mepSystemMeta, systemsForItem,
@@ -869,6 +870,8 @@ export default function App(): JSX.Element {
   const [sheetView, setSheetView] = useState<'plan' | 'elevation' | 'section'>('plan');
   // SA-104 parametric constraints panel + plan section marker A-A'.
   const [constraintsOpen, setConstraintsOpen] = useState(false);
+  // SA-106 rebar/steel/connections panel (null = closed).
+  const [structureTab, setStructureTab] = useState<StructureTab | null>(null);
   const [sectionMarker, setSectionMarker] = useState<SectionMarker | null>(() => {
     try {
       const raw = window.localStorage.getItem('sanad-arc-section-marker');
@@ -1287,6 +1290,30 @@ export default function App(): JSX.Element {
     recordedMepWarningsRef.current = current;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveState?.mep?.warnings]);
+
+  // SA-106: structure warnings (bars overlap geometrically,
+  // connection far from a member axis, member without a connection
+  // record) into the bottom error list, once per appearance.
+  const recordedStructureWarningsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const warnings = liveState?.structure?.warnings ?? [];
+    const current = new Set(warnings.map((w) => `${w.code}:${w.entity_id ?? ''}`));
+    for (const w of warnings) {
+      const key = `${w.code}:${w.entity_id ?? ''}`;
+      if (recordedStructureWarningsRef.current.has(key)) continue;
+      const arMsg: Record<string, string> = {
+        'structure.bars_overlap': 'الأسياخ تتداخل هندسيًا (التباعد أقل من القطر)',
+        'structure.layers_tight': 'طبقتا الشبكة لا تتسعان في سمك البلاطة مع الغطاء المدخل',
+        'structure.connection_far': 'الوصلة بعيدة عن محور العضو — راجع موضعها (وصفي)',
+        'structure.member_no_connection': 'عضو فولاذي بلا سجل وصلة وصفي',
+      };
+      pushError('warning',
+        lang === 'ar' && arMsg[w.code] ? `${arMsg[w.code]} (${w.message})` : w.message,
+        lang === 'ar' ? 'التسليح والفولاذ' : 'Reinforcement & steel', null);
+    }
+    recordedStructureWarningsRef.current = current;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveState?.structure?.warnings]);
 
   const defaults = useMemo(() => {
     if (!state) return null;
@@ -4292,6 +4319,14 @@ export default function App(): JSX.Element {
       else setHint(s.needProject);
       return;
     }
+    if (action.startsWith('structure:')) {
+      if (state?.initialized) {
+        const tab = action.slice(10);
+        setStructureTab(tab === 'sections' || tab === 'member' || tab === 'connections'
+          ? (tab === 'member' ? 'members' : tab) as StructureTab : 'rebar');
+      } else setHint(s.needProject);
+      return;
+    }
     if (action === 'constraints:open') {
       if (state?.initialized) setConstraintsOpen(true);
       else setHint(s.needProject);
@@ -4454,6 +4489,8 @@ export default function App(): JSX.Element {
       case 'CT': dispatchAction('mep:cable_tray:electrical'); break;
       case 'DU': dispatchAction('mep:duct_rectangular:hvac_supply'); break;
       case 'PI': dispatchAction('mep:pipe:domestic_water'); break;
+      case 'RB': dispatchAction('structure:rebar'); break;
+      case 'SM': dispatchAction('structure:member'); break;
       case 'CMP': case 'COMPONENTS': setComponentsPanel({ mode: 'library' }); break;
       case 'STUDIO': case 'CREATECOMPONENT': case 'CREATE':
         setTypePickerOpen(true); break;
@@ -6452,6 +6489,13 @@ export default function App(): JSX.Element {
       }
       rows.push([t.props.level, levelById(k.level)?.name ?? '—']);
       rows.push([t.props.offset, uLen(k.elevation_offset)]);
+    }
+    // SA-106 rebar hosted on the selected concrete element.
+    const hostedSets = (state?.structure?.rebar_sets ?? [])
+      .filter((set) => set.host === selected.id);
+    for (const set of hostedSets) {
+      rows.push([lang === 'ar' ? 'تسليح' : 'Rebar',
+        `${set.name} Ø${set.diameter_mm}${set.actual_spacing_mm ? ` @${set.actual_spacing_mm.toFixed(0)}` : ''} · ${set.count} × ${set.bar_length_m.toFixed(2)} m · ${set.total_mass_kg.toFixed(1)} kg`]);
     }
     return rows;
   }, [selected, typeById, levelById, t, s, state, lang]);
@@ -9553,6 +9597,59 @@ export default function App(): JSX.Element {
                       </g>
                     );
                   })}
+                  {/* SA-106 rebar segments + steel members + connections */}
+                  {(state?.structure?.rebar_sets ?? []).flatMap((set) =>
+                    set.segments.slice(0, 300).map((segment, i) => {
+                      const a = toScreen({ x: segment[0][0], y: segment[0][1] });
+                      const b = toScreen({ x: segment[1][0], y: segment[1][1] });
+                      return (
+                        <line key={`rebar-${set.id}-${i}`} pointerEvents="none"
+                          data-testid="rebar-segment"
+                          x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                          stroke="#b45309" strokeWidth={1.6} strokeOpacity={0.85}
+                          strokeLinecap="round" />
+                      );
+                    }))}
+                  {(state?.structure?.steel_members ?? []).map((member) => {
+                    const a = toScreen({ x: member.start[0], y: member.start[1] });
+                    const b = toScreen({ x: member.end[0], y: member.end[1] });
+                    const vertical = Math.hypot(b.x - a.x, b.y - a.y) < 4;
+                    return (
+                      <g key={`steel-${member.id}`} pointerEvents="none"
+                        data-testid="steel-member">
+                        {vertical ? (
+                          <rect x={a.x - 6} y={a.y - 6} width={12} height={12}
+                            fill="none" stroke="#334155" strokeWidth={2.4} />
+                        ) : (
+                          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y}
+                            stroke="#334155" strokeWidth={4} strokeOpacity={0.8}
+                            strokeLinecap="round" />
+                        )}
+                        <text x={(a.x + b.x) / 2 + 6} y={(a.y + b.y) / 2 - 6}
+                          fontSize={10} fontWeight={700} fill="#334155">
+                          {member.name} · {member.section.name}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {(state?.structure?.connections ?? []).map((connection) => {
+                    const c = toScreen({
+                      x: connection.position[0], y: connection.position[1],
+                    });
+                    return (
+                      <g key={`conn-${connection.id}`} pointerEvents="none"
+                        data-testid="steel-connection">
+                        <rect x={c.x - 6} y={c.y - 6} width={12} height={12}
+                          transform={`rotate(45 ${c.x} ${c.y})`}
+                          fill="#ffffff" stroke="#7c3aed" strokeWidth={2} />
+                        <text x={c.x} y={c.y + 3.5} textAnchor="middle"
+                          fontSize={8} fontWeight={700} fill="#7c3aed">
+                          {connection.kind === 'welded' ? 'W'
+                            : connection.kind === 'bolted' ? 'B' : 'BW'}
+                        </text>
+                      </g>
+                    );
+                  })}
                   {inPlacePoints.length > 0 && (
                     <g pointerEvents="none">
                       <polyline
@@ -10007,6 +10104,17 @@ export default function App(): JSX.Element {
             const arMsg = lang === 'ar' ? constraintErrorAr(message) : null;
             pushError('error', arMsg ? `${arMsg} (${message})` : message,
               lang === 'ar' ? 'القيود' : 'Constraints');
+            setHint(arMsg ?? message);
+          }} />
+      )}
+      {structureTab && (
+        <StructurePanel response={response} lang={lang} execute={execute}
+          selectedId={selectedId} initialTab={structureTab}
+          onClose={() => setStructureTab(null)}
+          onError={(message) => {
+            const arMsg = lang === 'ar' ? structureErrorAr(message) : null;
+            pushError('error', arMsg ? `${arMsg} (${message})` : message,
+              lang === 'ar' ? 'التسليح والفولاذ' : 'Reinforcement & steel');
             setHint(arMsg ?? message);
           }} />
       )}

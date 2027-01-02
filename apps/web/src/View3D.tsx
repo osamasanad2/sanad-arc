@@ -125,6 +125,18 @@ export type View3DState = {
   /** SA-105 MEP report (system colours in 3D). */
   mep?: { segments: { element_id: string; system: string;
     over_velocity: boolean }[] };
+  /** SA-106 rebar segments + steel members + connections. */
+  structure?: {
+    rebar_sets: { id: string;
+      segments: [[number, number, number], [number, number, number]][] }[];
+    steel_members: { id: string; name: string;
+      start: [number, number, number]; end: [number, number, number];
+      length_m: number; rotation_deg: number;
+      properties: { outline_m: [number, number][] } }[];
+    connections: { id: string; position: [number, number, number];
+      plate_thickness_mm: number; plate_width_mm: number;
+      plate_length_mm: number }[];
+  };
 };
 
 // SA-023 material palette: warm-white plaster walls, wood doors,
@@ -3188,6 +3200,95 @@ function buildModel(
     mesh.position.y = elevation(el.kind.level) + 0.02;
     mesh.userData.elementId = room.element_id;
     model.add(mesh);
+  }
+  // SA-106: rebar bar segments (rust lines inside their hosts),
+  // steel members (core profile outline extruded along the axis),
+  // descriptive connections (violet marker + plate box).
+  const toThree = (p: [number, number, number]) =>
+    new THREE.Vector3(p[0], p[2], -p[1]);
+  const rebarVerts: number[] = [];
+  for (const set of state.structure?.rebar_sets ?? []) {
+    for (const segment of set.segments.slice(0, 300)) {
+      const a = toThree(segment[0]);
+      const b = toThree(segment[1]);
+      rebarVerts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+    }
+  }
+  if (rebarVerts.length) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position',
+      new THREE.Float32BufferAttribute(rebarVerts, 3));
+    const lines = new THREE.LineSegments(geometry,
+      new THREE.LineBasicMaterial({ color: 0xb45309 }));
+    lines.userData.saStructure = 'rebar';
+    model.add(lines);
+  }
+  for (const member of state.structure?.steel_members ?? []) {
+    const outline = member.properties.outline_m;
+    if (outline.length < 3 || member.length_m <= 0) continue;
+    const shape = new THREE.Shape();
+    outline.forEach((pt, i) =>
+      (i === 0 ? shape.moveTo(pt[0], pt[1]) : shape.lineTo(pt[0], pt[1])));
+    shape.closePath();
+    const geometry = new THREE.ExtrudeGeometry(shape, {
+      depth: member.length_m, bevelEnabled: false,
+    });
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x64748b, roughness: 0.35, metalness: 0.75,
+    });
+    mat.userData.saBaseColor = 0x64748b;
+    mat.userData.saSelColor = 0xdc2626;
+    const mesh = new THREE.Mesh(geometry, mat);
+    const start = toThree(member.start);
+    const axis = toThree(member.end).sub(start).normalize();
+    let xDir = new THREE.Vector3(-axis.z, 0, axis.x);
+    if (xDir.lengthSq() < 1e-8) xDir = new THREE.Vector3(1, 0, 0);
+    xDir.normalize();
+    const yDir = new THREE.Vector3().crossVectors(axis, xDir).normalize();
+    const roll = (member.rotation_deg * Math.PI) / 180;
+    if (Math.abs(roll) > 1e-9) {
+      const rolledX = xDir.clone().multiplyScalar(Math.cos(roll))
+        .add(yDir.clone().multiplyScalar(Math.sin(roll)));
+      const rolledY = yDir.clone().multiplyScalar(Math.cos(roll))
+        .sub(xDir.clone().multiplyScalar(Math.sin(roll)));
+      xDir = rolledX;
+      mesh.quaternion.setFromRotationMatrix(
+        new THREE.Matrix4().makeBasis(rolledX, rolledY, axis));
+    } else {
+      mesh.quaternion.setFromRotationMatrix(
+        new THREE.Matrix4().makeBasis(xDir, yDir, axis));
+    }
+    mesh.position.copy(start);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.userData.saStructure = 'steel-member';
+    mesh.userData.saStructureId = member.id;
+    model.add(mesh);
+  }
+  for (const connection of state.structure?.connections ?? []) {
+    const at = toThree(connection.position);
+    const marker = new THREE.Mesh(
+      new THREE.SphereGeometry(0.07, 14, 10),
+      new THREE.MeshStandardMaterial({
+        color: 0x7c3aed, roughness: 0.4, metalness: 0.3,
+      }));
+    marker.position.copy(at);
+    marker.userData.saStructure = 'connection';
+    model.add(marker);
+    if (connection.plate_thickness_mm > 0) {
+      const plate = new THREE.Mesh(
+        new THREE.BoxGeometry(
+          connection.plate_width_mm / 1000,
+          connection.plate_length_mm / 1000,
+          connection.plate_thickness_mm / 1000),
+        new THREE.MeshStandardMaterial({
+          color: 0x475569, roughness: 0.4, metalness: 0.7,
+        }));
+      plate.position.copy(at);
+      plate.castShadow = true;
+      plate.userData.saStructure = 'connection-plate';
+      model.add(plate);
+    }
   }
 }
 

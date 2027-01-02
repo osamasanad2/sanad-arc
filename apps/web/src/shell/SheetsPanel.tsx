@@ -204,6 +204,7 @@ export default function SheetsPanel({ response, lang, dispatch, onClose, initial
             ['windows', 'Windows', 'النوافذ'], ['openings', 'Openings', 'الفتحات'],
             ['rooms', 'Rooms', 'الغرف'], ['materials', 'Materials', 'المواد'],
             ['components', 'Components', 'المكونات'], ['elements', 'Elements', 'العناصر'],
+            ['rebar', 'Bar Bending (BBS)', 'تفريد الحديد'], ['steel', 'Steel', 'الفولاذ'],
           ] as const).map(([value, en, arLabel]) => (
             <option key={value} value={value}>{ar ? arLabel : en}</option>
           ))}

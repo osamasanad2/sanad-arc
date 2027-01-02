@@ -6,6 +6,7 @@ use crate::bim::{ElementKind, ElementType, Grid, Level, Material, ParameterValue
 use crate::constraints::Constraint;
 use crate::mep::MepConnection;
 use crate::rooms::RoomTag;
+use crate::structure::{RebarSet, SteelConnection, SteelMember};
 
 /// Stable UUID identity for engineering elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -151,6 +152,12 @@ pub struct Project {
     pub(crate) constraints: Vec<Constraint>,
     /// SA-105 explicit MEP connectors (serde-default for legacy JSON).
     pub(crate) mep_connections: Vec<MepConnection>,
+    /// SA-106 rebar sets hosted on concrete elements.
+    pub(crate) rebar_sets: Vec<RebarSet>,
+    /// SA-106 steel members (parametric sections).
+    pub(crate) steel_members: Vec<SteelMember>,
+    /// SA-106 descriptive bolted/welded connections.
+    pub(crate) steel_connections: Vec<SteelConnection>,
 }
 
 impl<'de> serde::Deserialize<'de> for Project {
@@ -180,6 +187,12 @@ impl<'de> serde::Deserialize<'de> for Project {
             constraints: Vec<Constraint>,
             #[serde(default)]
             mep_connections: Vec<MepConnection>,
+            #[serde(default)]
+            rebar_sets: Vec<RebarSet>,
+            #[serde(default)]
+            steel_members: Vec<SteelMember>,
+            #[serde(default)]
+            steel_connections: Vec<SteelConnection>,
         }
 
         let raw = ProjectRaw::deserialize(deserializer)?;
@@ -196,6 +209,9 @@ impl<'de> serde::Deserialize<'de> for Project {
             room_tags: raw.room_tags,
             constraints: raw.constraints,
             mep_connections: raw.mep_connections,
+            rebar_sets: raw.rebar_sets,
+            steel_members: raw.steel_members,
+            steel_connections: raw.steel_connections,
         };
         // Same shared invariants as command validation: a corrupt or
         // hand-edited project file can never load into an invalid model.
@@ -223,6 +239,9 @@ impl Project {
             room_tags: Vec::new(),
             constraints: Vec::new(),
             mep_connections: Vec::new(),
+            rebar_sets: Vec::new(),
+            steel_members: Vec::new(),
+            steel_connections: Vec::new(),
         }
     }
 

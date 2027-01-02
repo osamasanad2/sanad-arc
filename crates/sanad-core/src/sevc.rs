@@ -477,6 +477,9 @@ impl Repository {
             ("room_tag", "room_tags"),
             ("constraint", "constraints"),
             ("mep_connection", "mep_connections"),
+            ("rebar_set", "rebar_sets"),
+            ("steel_member", "steel_members"),
+            ("steel_connection", "steel_connections"),
         ] {
             if let Some(items) = raw.get(field).and_then(Value::as_array) {
                 for (order, item) in items.iter().enumerate() {
@@ -550,6 +553,9 @@ impl Repository {
                 "room_tag" => arrays.entry("room_tags").or_default().push(item),
                 "constraint" => arrays.entry("constraints").or_default().push(item),
                 "mep_connection" => arrays.entry("mep_connections").or_default().push(item),
+                "rebar_set" => arrays.entry("rebar_sets").or_default().push(item),
+                "steel_member" => arrays.entry("steel_members").or_default().push(item),
+                "steel_connection" => arrays.entry("steel_connections").or_default().push(item),
                 other => return Err(err("unknown_entity_kind", other)),
             }
             let _ = key;
@@ -564,6 +570,9 @@ impl Repository {
             "room_tags",
             "constraints",
             "mep_connections",
+            "rebar_sets",
+            "steel_members",
+            "steel_connections",
         ] {
             let mut items = arrays.remove(field).unwrap_or_default();
             // Creation order first; id tie-break keeps merged trees

@@ -1533,6 +1533,9 @@ impl Project {
             || self.room_tags().iter().any(|t| t.id.value() == id)
             || self.constraints().iter().any(|c| c.id.value() == id)
             || self.mep_connections().iter().any(|c| c.id.value() == id)
+            || self.rebar_sets().iter().any(|s| s.id.value() == id)
+            || self.steel_members().iter().any(|m| m.id.value() == id)
+            || self.steel_connections().iter().any(|c| c.id.value() == id)
     }
 
     pub fn level(&self, id: LevelId) -> Option<&Level> {
@@ -1693,6 +1696,9 @@ impl Project {
                 || !self.room_tags().is_empty()
                 || !self.constraints().is_empty()
                 || !self.mep_connections().is_empty()
+                || !self.rebar_sets().is_empty()
+                || !self.steel_members().is_empty()
+                || !self.steel_connections().is_empty()
             {
                 return Err(err(
                     "project.uninitialized_populated",
@@ -1978,6 +1984,15 @@ impl Project {
         for connection in self.mep_connections() {
             claim(connection.id.value(), "mep_connection")?;
         }
+        for set in self.rebar_sets() {
+            claim(set.id.value(), "rebar_set")?;
+        }
+        for member in self.steel_members() {
+            claim(member.id.value(), "steel_member")?;
+        }
+        for connection in self.steel_connections() {
+            claim(connection.id.value(), "steel_connection")?;
+        }
         // Room numbers unique when set (instance parameter "number").
         let mut room_numbers = HashSet::new();
         for element in self.elements() {
@@ -1997,7 +2012,8 @@ impl Project {
         self.validate_room_tags()?;
         self.validate_dimensions()?;
         self.validate_constraints()?;
-        self.validate_mep_connections()
+        self.validate_mep_connections()?;
+        self.validate_structure()
     }
 
     fn require_level(&self, prefix: &str, id: LevelId) -> Result<&Level, String> {

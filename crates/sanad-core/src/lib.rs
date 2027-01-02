@@ -28,5 +28,6 @@ pub mod sbc1101;
 pub mod sevc;
 pub mod sheets;
 pub mod sketch;
+pub mod structure;
 pub mod units;
 pub mod warnings;
